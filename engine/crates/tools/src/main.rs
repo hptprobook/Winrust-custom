@@ -126,6 +126,11 @@ fn main() -> ExitCode {
 
     #[cfg(target_os = "linux")]
     linux::init_logging();
+    // WinApril keeps the worker's stderr in engine.log.
+    #[cfg(windows)]
+    if env::var_os("WINAPRIL_MANAGED").is_some() {
+        tracing_subscriber::fmt().with_writer(std::io::stderr).with_max_level(tracing::Level::INFO).init();
+    }
 
     // Lossy, so that a file name that is not Unicode is reported as missing instead of a panic.
     let args: Vec<String> = env::args_os()

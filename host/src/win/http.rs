@@ -41,19 +41,17 @@ impl Http for WinHttp {
                 return Err(failed("WinHttpConnect"));
             }
             let connect = Handle(connect);
-            let handle = WinHttpOpenRequest(connect.0, wide(request.method).as_ptr(), wide(path).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE);
+            let handle = WinHttpOpenRequest(connect.0, wide("GET").as_ptr(), wide(path).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE);
             if handle.is_null() {
                 return Err(failed("WinHttpOpenRequest"));
             }
             let handle = Handle(handle);
-            // redirects are the caller's: it drops the token on the way to another host
+            // redirects are the caller's: it checks each address
             let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
             if WinHttpSetOption(handle.0, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const policy).cast(), 4) == 0 {
                 return Err(failed("redirect policy"));
             }
-            let body = request.body.as_bytes();
-            let data = if body.is_empty() { null() } else { body.as_ptr().cast() };
-            if WinHttpSendRequest(handle.0, headers.as_ptr(), u32::MAX, data, body.len() as u32, body.len() as u32, 0) == 0
+            if WinHttpSendRequest(handle.0, headers.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0
                 || WinHttpReceiveResponse(handle.0, std::ptr::null_mut()) == 0
             {
                 return Err(failed("request"));

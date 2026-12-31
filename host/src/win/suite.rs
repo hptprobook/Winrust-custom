@@ -8,13 +8,15 @@ use super::{
 use winapril::{
     capture::{self, Pen},
     hotkey::{self, Conflict},
-    plan::{Plan, Restarts, panel_video, plan},
+    plan::{EngineGate, Gate, Plan, Restarts, panel_video, plan},
     settings::{Settings, Taskbar},
 };
 use std::{
+    fs::{File, OpenOptions},
+    io::Write,
     os::windows::process::CommandExt,
-    path::PathBuf,
-    process::{Child, Command},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime},
 };
 use windows_sys::Win32::{
@@ -24,6 +26,7 @@ use windows_sys::Win32::{
 
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const LOG_LIMIT: u64 = 1 << 20;
 /// A runaway wallpaper is ended (and restarted within the limit) before it takes the machine.
 const ENGINE_MEMORY: usize = 2 << 30;
 
@@ -109,6 +112,21 @@ pub struct Part {
     args: Vec<String>,
     restarts: Restarts,
     failed: bool,
+    /// Where the part's messages and its ends are written, when it keeps a log.
+    log: Option<PathBuf>,
+}
+
+/// One line of the local log, which starts over once it is large.
+pub fn log_line(path: &Path, line: &str) {
+    if let Some(mut file) = open_log(path) {
+        let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+        let _ = writeln!(file, "[{time}] {line}");
+    }
+}
+
+fn open_log(path: &Path) -> Option<File> {
+    let large = std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT);
+    OpenOptions::new().create(true).write(true).truncate(large).append(!large).open(path).ok()
 }
 
 impl Part {
@@ -122,8 +140,11 @@ impl Part {
 
     /// Brings the part to `want`. Returns true when it has just been given up.
     fn keep(&mut self, exe: &PathBuf, want: Option<&[String]>, env: &[(&str, &str)], job: Option<&Job>) -> bool {
-        let exited = self.child.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
-        if exited {
+        let ended = self.child.as_mut().and_then(|c| c.try_wait().map_or(Some(None), |s| s.map(Some)));
+        if let Some(status) = ended {
+            if let Some(log) = &self.log {
+                log_line(log, &format!("ended: {}", status.map_or("?".into(), |s| s.to_string())));
+            }
             self.child = None;
         }
         let Some(args) = want else {
@@ -149,7 +170,15 @@ impl Part {
             if let Some(dir) = exe.parent() {
                 command.current_dir(dir);
             }
-            command.spawn().ok()
+            if let Some(file) = self.log.as_deref().and_then(open_log)
+                && let Ok(errors) = file.try_clone()
+            {
+                command.stdin(Stdio::null()).stdout(file).stderr(errors);
+            }
+            if let Some(log) = &self.log {
+                log_line(log, &format!("start: {}", args.join(" ")));
+            }
+            command.spawn().inspect_err(|e| if let Some(log) = &self.log { log_line(log, &format!("start failed: {e}")) }).ok()
         });
         match child.flatten() {
             Some(child) => {
@@ -185,15 +214,19 @@ pub struct Suite {
     capture_job: Job,
     /// Running captures and the pen each was started with.
     captures: Vec<(Child, Pen)>,
+    gate: EngineGate,
     image: Option<String>,
     /// The video behind the WinRust panels.
     frames: Option<Stream>,
     pub conflicts: Vec<String>,
+    /// Why the key just pressed was not taken.
+    pub key_notice: String,
 }
 
 impl Suite {
     pub fn new(paths: Paths) -> Suite {
         let _ = std::fs::create_dir_all(&paths.data);
+        let log = paths.data.join("engine.log");
         let text = std::fs::read_to_string(paths.settings()).ok();
         let mut settings = Settings::parse(text.as_deref().unwrap_or(""));
         // a pen chosen inside Flameshot before the panel had one stays
@@ -208,15 +241,18 @@ impl Suite {
             saved: None,
             bar: Part::default(),
             desktop: Part::default(),
-            engine: Part::default(),
+            engine: Part { log: Some(log), ..Part::default() },
             engine_job: Job::new(ENGINE_MEMORY, false),
             capture_job: Job::new(0, true),
             captures: Vec::new(),
+            gate: EngineGate::default(),
             image: None,
             frames: None,
             conflicts: Vec::new(),
+            key_notice: String::new(),
         };
-        if text.is_none() {
+        // 0.2.0 kept a sign-in client ID: writing the file again drops it and keeps every choice
+        if text.as_deref().is_none_or(|t| t.contains("github_client_id=")) {
             suite.save();
         } else {
             suite.saved = suite.modified();
@@ -280,38 +316,66 @@ impl Suite {
         }
     }
 
-    fn keys(&self) -> [&str; 4] {
+    fn keys(&self) -> [&str; 6] {
         let s = &self.settings;
-        [&s.capture_key, &s.screen_key, &s.pause_key, &s.panel_key]
+        [&s.capture_key, &s.screen_key, &s.pause_key, &s.panel_key,&s.gaming_key,&s.restore_key]
     }
 
     pub fn unregister_hotkeys(hwnd: HWND) {
-        for id in 1..=4 {
+        for id in 1..=6 {
             unsafe { UnregisterHotKey(hwnd, id) };
         }
     }
 
-    pub fn register_hotkeys(&mut self, hwnd: HWND) -> Vec<String> {
-        let lang = self.settings.language;
-        let winrust = (self.settings.taskbar == Taskbar::WinApril).then(|| {
+    /// WinRust's shortcut file, while its taskbar is wanted.
+    fn winrust_shortcuts(&self) -> Option<String> {
+        (self.settings.taskbar == Taskbar::WinApril).then(|| {
             let appdata = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default());
             std::fs::read_to_string(appdata.join(r"WinRust\shortcuts.txt")).unwrap_or_default()
-        });
-        let (keys, conflicts) = hotkey::resolve(self.keys(), winrust.as_deref());
-        let mut told: Vec<String> = conflicts
-            .into_iter()
-            .map(|c| match c {
-                Conflict::Invalid(k) => format!("{}: {k}", lang.pick("Phím tắt không hợp lệ", "Invalid shortcut")),
-                Conflict::Duplicate(k) => format!("{}: {k}", lang.pick("Hai lệnh dùng chung phím", "Two commands use the same key")),
-                Conflict::WinRust(k, id) => format!("{k} {} {id}", lang.pick("đã được WinRust dùng cho", "is used by WinRust for")),
-            })
-            .collect();
+        })
+    }
+
+    fn explain(&self, conflict: Conflict) -> String {
+        let lang = self.settings.language;
+        match conflict {
+            Conflict::Invalid(k) => format!("{}: {k}", lang.pick("Phím tắt không hợp lệ", "Invalid shortcut")),
+            Conflict::Duplicate(k) => format!("{}: {k}", lang.pick("Hai lệnh dùng chung phím", "Two commands use the same key")),
+            Conflict::WinRust(k, id) => format!("{k} {} {id}", lang.pick("đã được WinRust dùng cho", "is used by WinRust for")),
+        }
+    }
+
+    fn held(&self, key: &str) -> String {
+        format!("{key}: {}", self.settings.language.pick("Windows hoặc chương trình khác đang giữ phím này", "Windows or another program holds this key"))
+    }
+
+    /// Makes `text` shortcut `index` when no other command and no other program has it.
+    /// On failure the old keys stay in the settings. Leaves the global keys unregistered.
+    pub fn assign(&mut self, hwnd: HWND, index: usize, text: &str) -> Result<(), String> {
+        hotkey::check(index, text, &self.keys(), self.winrust_shortcuts().as_deref()).map_err(|c| self.explain(c))?;
+        Self::unregister_hotkeys(hwnd);
+        if let Ok(Some(key)) = hotkey::parse(text) {
+            let id = index as i32 + 1;
+            if unsafe { RegisterHotKey(hwnd, id, key.mods | MOD_NOREPEAT, key.vk) } == 0 {
+                return Err(self.held(text));
+            }
+            unsafe { UnregisterHotKey(hwnd, id) };
+        }
+        let s = &mut self.settings;
+        if let Some(slot) = [&mut s.capture_key, &mut s.screen_key, &mut s.pause_key, &mut s.panel_key,&mut s.gaming_key,&mut s.restore_key].into_iter().nth(index) {
+            *slot = text.into();
+        }
+        Ok(())
+    }
+
+    pub fn register_hotkeys(&mut self, hwnd: HWND) -> Vec<String> {
+        let (keys, conflicts) = hotkey::resolve(self.keys(), self.winrust_shortcuts().as_deref());
+        let mut told: Vec<String> = conflicts.into_iter().map(|c| self.explain(c)).collect();
         Self::unregister_hotkeys(hwnd);
         for (i, key) in keys.iter().enumerate() {
             if let Some(k) = key
                 && unsafe { RegisterHotKey(hwnd, i as i32 + 1, k.mods | MOD_NOREPEAT, k.vk) } == 0
             {
-                told.push(format!("{}: {}", self.keys()[i], lang.pick("chương trình khác đang giữ phím này", "another program holds this key")));
+                told.push(self.held(self.keys()[i]));
             }
         }
         self.conflicts = told.clone();
@@ -363,7 +427,19 @@ impl Suite {
             restore_wallpaper(&self.paths); // left over from a crash
         }
 
-        if self.engine.keep(&self.paths.engine, want.engine.as_deref(), &env, Some(&self.engine_job)) {
+        // the icon desktop lies over Explorer's: the engine draws in it, so it starts after it
+        let starting = self.desktop.state() == State::Running;
+        let window = if starting { sys::find_window("Progman", Some("rs-desktop")) as isize } else { 0 };
+        let engine = match self.gate.step(starting && want.engine.is_some(), window, Instant::now()) {
+            Gate::Wait => None,
+            gate => {
+                if gate == Gate::Restart && want.engine.is_some() {
+                    self.reset_engine();
+                }
+                want.engine.as_deref()
+            }
+        };
+        if self.engine.keep(&self.paths.engine, engine, &env, Some(&self.engine_job)) {
             problems.push(gave_up("frame-rust"));
         }
         self.reap_captures();
@@ -403,6 +479,9 @@ impl Suite {
                 // the old one first: both write the same memory
                 self.frames = None;
                 self.frames = Stream::start(&self.paths.engine.with_file_name("libmpv-2.dll"), path, paused, bg);
+                if self.frames.is_none() {
+                    log_line(&self.paths.data.join("engine.log"), &format!("panel video cannot start: {path}"));
+                }
             }
         }
     }
@@ -410,8 +489,7 @@ impl Suite {
     /// The user asked: try the failed parts again and replace the running wallpaper.
     pub fn restart(&mut self) {
         self.frames = None;
-        self.engine.stop();
-        self.engine = Part::default();
+        self.reset_engine();
         self.desktop.stop();
         self.desktop = Part::default();
         self.bar.stop();
@@ -419,10 +497,15 @@ impl Suite {
         restore_shell(&self.paths);
     }
 
-    /// Explorer came back: its windows, where the wallpaper lived, are new.
-    pub fn explorer_restarted(&mut self) {
+    /// Stops the engine and forgets its failures: the next tick starts it afresh.
+    fn reset_engine(&mut self) {
         self.engine.stop();
         self.engine.args.clear();
+    }
+
+    /// Explorer came back: its windows, where the wallpaper lived, are new.
+    pub fn explorer_restarted(&mut self) {
+        self.reset_engine();
     }
 
     pub fn capture(&mut self, whole_screen: bool) -> Result<(), String> {
@@ -444,6 +527,8 @@ impl Suite {
             .env("WINAPRIL_PEN_COLOR", format!("#{:06X}", pen.color))
             .env("WINAPRIL_PEN_SIZE", pen.thickness.to_string())
             .env("WINAPRIL_SAVE_DIR", &self.settings.save_folder)
+            // never a console window, whatever subsystem the editor was built for
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Flameshot: {e}"))?;
         self.capture_job.adopt(&child);

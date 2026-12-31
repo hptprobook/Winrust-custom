@@ -1,0 +1,239 @@
+use super::{panel, sys};
+use std::{cell::RefCell, collections::HashMap, sync::mpsc};
+use winapril::{
+    library::*,
+    profiles::{file, write},
+    settings::Settings,
+};
+use windows::Win32::{Foundation::SIZE, System::Com::*, UI::Shell::*};
+use windows_sys::Win32::Graphics::Gdi::DeleteObject;
+const STORE: &str = "wallpapers-v1.json";
+struct Bitmap(isize);
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                DeleteObject(self.0 as _);
+            }
+        }
+    }
+}
+struct Cache {
+    tx: mpsc::SyncSender<String>,
+    rx: mpsc::Receiver<(String, Bitmap)>,
+    images: HashMap<String, Option<Bitmap>>,
+}
+impl Cache {
+    fn new() -> Self {
+        let (tx, requests) = mpsc::sync_channel::<String>(12);
+        let (results, rx) = mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                return;
+            }
+            for path in requests {
+                let bitmap = thumbnail(&path).unwrap_or(Bitmap(0));
+                if results.send((path, bitmap)).is_err() {
+                    break;
+                }
+            }
+            CoUninitialize();
+        });
+        Self {
+            tx,
+            rx,
+            images: HashMap::new(),
+        }
+    }
+}
+fn thumbnail(path: &str) -> Option<Bitmap> {
+    unsafe {
+        let item: IShellItemImageFactory =
+            SHCreateItemFromParsingName(windows::core::PCWSTR(sys::wide(path).as_ptr()), None)
+                .ok()?;
+        let h = item
+            .GetImage(SIZE { cx: 240, cy: 150 }, SIIGBF_THUMBNAILONLY)
+            .ok()?;
+        Some(Bitmap(h.0 as isize))
+    }
+}
+thread_local! {
+static DATA:RefCell<Option<(Manifest,Shelf)>>=const{RefCell::new(None)};
+static CACHE:RefCell<Option<Cache>>=const{RefCell::new(None)};
+}
+pub fn init(s: &Settings) {
+    DATA.set(
+        Manifest::load(&file(STORE), s)
+            .ok()
+            .map(|m| (m, Shelf::default())),
+    )
+}
+pub fn leave() {
+    super::paint::clear_previews();
+    CACHE.set(None);
+    DATA.with_borrow_mut(|d| {
+        if let Some((_, s)) = d {
+            s.cancel()
+        }
+    })
+}
+pub fn bitmap(path: &str) -> isize {
+    CACHE.with_borrow(|c| {
+        c.as_ref()
+            .and_then(|c| c.images.get(path)?.as_ref())
+            .map_or(0, |b| b.0)
+    })
+}
+pub fn view(settings: &Settings) -> View {
+    DATA.with_borrow(|data| {
+        let Some((m, s)) = data else {
+            return View {
+                notice: settings
+                    .language
+                    .pick("Không đọc được thư viện", "Cannot read library")
+                    .into(),
+                ..Default::default()
+            };
+        };
+        let mut v = View {
+            page: s.page,
+            count: m.entries.len(),
+            selected: s.selected,
+            draft: s.draft.is_some(),
+            notice: s.notice.clone(),
+            ..Default::default()
+        };
+        if let Some(p) = s.preview(m) {
+            v.missing = !available(p);
+            v.preview = media(p).unwrap_or_default()
+        }
+        CACHE.with_borrow_mut(|slot| {
+            let c = slot.get_or_insert_with(Cache::new);
+            let start = s.page * 6;
+            let visible = &m.entries[start.min(m.entries.len())..(start + 6).min(m.entries.len())];
+            c.images.retain(|p, _| visible.contains(p));
+            while let Ok((path, bmp)) = c.rx.try_recv() {
+                if let Some(b) = c.images.get_mut(&path) {
+                    *b = Some(bmp)
+                }
+            }
+            for (i, p) in visible.iter().enumerate() {
+                let missing = !available(p);
+                if missing {
+                    c.images.remove(p);
+                } else if !c.images.contains_key(p) && c.tx.try_send(p.clone()).is_ok() {
+                    c.images.insert(p.clone(), None);
+                }
+                v.cards
+                    .push((start + i, p.clone(), missing, bitmap_ready(c, p)));
+            }
+        });
+        v
+    })
+}
+fn bitmap_ready(c: &Cache, p: &str) -> bool {
+    c.images
+        .get(p)
+        .and_then(Option::as_ref)
+        .is_some_and(|b| b.0 != 0)
+}
+pub fn action(a: Action, settings: &Settings) {
+    use Action::*;
+    let l = settings.language;
+    let mut picked = None;
+    if matches!(a, Add | Locate) {
+        let Some(p) = sys::pick_file(
+            panel::owner(),
+            l.pick("Chọn ảnh hoặc video", "Select picture or video"),
+            "Media|*.jpg;*.jpeg;*.png;*.bmp;*.mp4;*.webm;*.mkv;*.mov;*.avi;*.gif",
+        ) else {
+            return;
+        };
+        if !plausible(&p) {
+            DATA.with_borrow_mut(|data| {
+                if let Some((_, s)) = data {
+                    s.notice = l
+                        .pick("Tệp hỏng hoặc không hỗ trợ", "Invalid or unsupported file")
+                        .into()
+                }
+            });
+            return super::refresh();
+        }
+        picked = Some(p);
+    }
+    let mut target = None;
+    DATA.with_borrow_mut(|data| {
+        let Some((m, s)) = data else { return };
+        s.notice.clear();
+        match a {
+            Add | Locate => {
+                s.draft = picked;
+                s.replacing = a == Locate
+            }
+            Cancel => s.cancel(),
+            Select(i) => {
+                s.cancel();
+                s.selected = Some(i)
+            }
+            Previous | Next => {
+                s.cancel();
+                s.page = if a == Previous {
+                    s.page.saturating_sub(1)
+                } else {
+                    (s.page + 1).min(m.entries.len().saturating_sub(1) / 6)
+                };
+                s.selected = None
+            }
+            Save | Remove => {
+                let mut next = m.clone();
+                let selection = if a == Save {
+                    let Some(p) = s.draft.as_deref().filter(|p| plausible(p)) else {
+                        s.notice = l.pick("Tệp không hợp lệ", "Invalid file").into();
+                        return;
+                    };
+                    Some(next.insert(p, if s.replacing { s.selected } else { None }))
+                } else {
+                    let Some(i) = s.selected.filter(|i| *i < next.entries.len()) else {
+                        return;
+                    };
+                    next.entries.remove(i);
+                    None
+                };
+                if write(&file(STORE), &next).is_err() {
+                    s.notice = l
+                        .pick("Không lưu được thư viện", "Cannot save library")
+                        .into();
+                    return;
+                }
+                *m = next;
+                s.cancel();
+                s.selected = selection;
+                s.page =
+                    selection.map_or(s.page.min(m.entries.len().saturating_sub(1) / 6), |i| i / 6);
+                s.notice = if a == Save {
+                    l.pick("Đã lưu vào thư viện", "Saved to library")
+                } else {
+                    l.pick("Đã gỡ, giữ tệp gốc", "Removed, original kept")
+                }
+                .into();
+            }
+            Apply(t) => {
+                if s.draft.is_none() {
+                    if let Some(b) = s.preview(m).filter(|p| plausible(p)).and_then(media) {
+                        target = Some((t, b));
+                        s.notice = l.pick("Đã chọn hình nền", "Background selected").into();
+                    } else {
+                        s.notice = l
+                            .pick("Tệp hỏng hoặc không có sẵn", "Invalid or unavailable file")
+                            .into();
+                    }
+                }
+            }
+        }
+    });
+    if let Some((t, b)) = target {
+        super::change(|s| apply(s, t, b))
+    } else {
+        super::refresh()
+    }
+}

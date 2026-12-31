@@ -1,4 +1,4 @@
-//! Updates from the private GitHub releases: sign-in (device flow), the release list, the download and its
+//! Updates from the public GitHub releases, asked without signing in: the release list, the download and its
 //! SHA-256 check. Everything speaks through [`Http`], so it is tested with made-up answers.
 
 use serde_json::Value;
@@ -18,20 +18,17 @@ const MAX_TEXT: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Error {
-    /// The token is missing, expired or withdrawn.
-    SignIn,
-    /// Signed in, but the repository cannot be seen.
-    NoAccess,
+    /// GitHub allows only so many anonymous questions an hour.
+    Busy,
     Network(String),
     Answer(String),
     Checksum,
 }
 
+/// A GET.
 pub struct Request<'a> {
-    pub method: &'a str,
     pub url: &'a str,
     pub headers: &'a [(&'a str, String)],
-    pub body: &'a str,
 }
 
 pub struct Response {
@@ -71,30 +68,20 @@ impl Write for Capped<'_> {
     }
 }
 
-/// Sends, following redirects by hand: the token never leaves the host it was meant for.
-#[allow(clippy::too_many_arguments)]
-fn fetch(http: &dyn Http, method: &str, url: &str, accept: &str, token: Option<&str>, body: &str, limit: u64, out: &mut dyn Write) -> Result<u16, Error> {
-    let first = host_of(url).map(str::to_string);
+/// Sends, following redirects by hand: each one has to stay on GitHub.
+fn fetch(http: &dyn Http, url: &str, accept: &str, limit: u64, out: &mut dyn Write) -> Result<u16, Error> {
     let mut url = url.to_string();
     for _ in 0..5 {
         if !allowed(&url) {
             return Err(Error::Answer(format!("address not allowed: {}", host_of(&url).unwrap_or("?"))));
         }
-        let mut headers = vec![("User-Agent", "WinApril".to_string()), ("Accept", accept.to_string())];
-        if let Some(token) = token.filter(|_| host_of(&url) == first.as_deref()) {
-            headers.push(("Authorization", format!("Bearer {token}")));
-        }
-        if !body.is_empty() {
-            headers.push(("Content-Type", "application/x-www-form-urlencoded".into()));
-        }
+        let headers = [("User-Agent", "WinApril".to_string()), ("Accept", accept.to_string())];
         let mut answer = Vec::new();
-        let mut capped = Capped { out: &mut answer, left: MAX_TEXT };
         // a large download goes straight to its file; a redirect has no body worth keeping
         let response = if limit > MAX_TEXT {
-            let mut capped = Capped { out: &mut *out, left: limit };
-            http.send(&Request { method, url: &url, headers: &headers, body }, &mut capped)
+            http.send(&Request { url: &url, headers: &headers }, &mut Capped { out: &mut *out, left: limit })
         } else {
-            http.send(&Request { method, url: &url, headers: &headers, body }, &mut capped)
+            http.send(&Request { url: &url, headers: &headers }, &mut Capped { out: &mut answer, left: MAX_TEXT })
         }
         .map_err(Error::Network)?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
@@ -115,8 +102,7 @@ fn fetch(http: &dyn Http, method: &str, url: &str, accept: &str, token: Option<&
 fn status(code: u16) -> Result<(), Error> {
     match code {
         200..300 => Ok(()),
-        401 => Err(Error::SignIn),
-        403 | 404 => Err(Error::NoAccess),
+        403 | 429 => Err(Error::Busy),
         _ => Err(Error::Answer(format!("HTTP {code}"))),
     }
 }
@@ -199,6 +185,8 @@ pub struct Release {
     /// The release page, for the full notes.
     pub page: String,
     installer: String,
+    /// Bytes of the installer, to show how far the download is; 0 = not told.
+    size: u64,
     checksum: String,
 }
 
@@ -222,6 +210,7 @@ pub fn pick(json: &str, current: &str, skipped: &str) -> Result<Option<Release>,
                 notes: r["body"].as_str().unwrap_or_default().to_string(),
                 page: r["html_url"].as_str().filter(|u| u.starts_with("https://github.com/")).unwrap_or_default().to_string(),
                 installer: asset(INSTALLER)?,
+                size: r["assets"].as_array()?.iter().find(|a| a["name"] == INSTALLER)?["size"].as_u64().unwrap_or(0),
                 checksum: asset(CHECKSUM)?,
                 version,
             })
@@ -232,10 +221,10 @@ pub fn pick(json: &str, current: &str, skipped: &str) -> Result<Option<Release>,
 }
 
 /// Asks GitHub for the newest release.
-pub fn check(http: &dyn Http, token: &str, current: &str, skipped: &str) -> Result<Option<Release>, Error> {
+pub fn check(http: &dyn Http, current: &str, skipped: &str) -> Result<Option<Release>, Error> {
     let url = format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30");
     let mut body = Vec::new();
-    status(fetch(http, "GET", &url, "application/vnd.github+json", Some(token), "", MAX_TEXT, &mut body)?)?;
+    status(fetch(http, &url, "application/vnd.github+json", MAX_TEXT, &mut body)?)?;
     pick(&String::from_utf8_lossy(&body), current, skipped)
 }
 
@@ -263,18 +252,45 @@ pub fn verify(source: &mut dyn Read, expected: &str) -> Result<(), Error> {
     if actual == expected { Ok(()) } else { Err(Error::Checksum) }
 }
 
+/// Tells how much of the file has arrived, once per percent.
+struct Counted<'a> {
+    out: &'a mut dyn Write,
+    done: u64,
+    size: u64,
+    percent: u64,
+    progress: &'a dyn Fn(u8),
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.out.write_all(data)?;
+        self.done += data.len() as u64;
+        if let Some(percent) = (self.done * 100).checked_div(self.size).map(|p| p.min(100))
+            && percent != self.percent
+        {
+            self.percent = percent;
+            (self.progress)(percent as u8);
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
 /// Downloads the installer to `target` and returns the hash it was checked against. Nothing is left at
 /// `target` unless the hash matched.
-pub fn download(http: &dyn Http, token: &str, release: &Release, target: &Path) -> Result<String, Error> {
+pub fn download(http: &dyn Http, release: &Release, target: &Path, progress: &dyn Fn(u8)) -> Result<String, Error> {
     let disk = |e: std::io::Error| Error::Network(e.to_string());
     let _ = std::fs::remove_file(target);
     let mut sums = Vec::new();
-    status(fetch(http, "GET", &release.checksum, "application/octet-stream", Some(token), "", 4096, &mut sums)?)?;
+    status(fetch(http, &release.checksum, "application/octet-stream", 4096, &mut sums)?)?;
     let expected = expected_hash(&String::from_utf8_lossy(&sums)).ok_or(Error::Checksum)?;
     let partial = target.with_extension("part");
     let result = (|| {
         let mut file = std::fs::File::create(&partial).map_err(disk)?;
-        status(fetch(http, "GET", &release.installer, "application/octet-stream", Some(token), "", MAX_INSTALLER, &mut file)?)?;
+        let mut counted = Counted { out: &mut file, done: 0, size: release.size, percent: 0, progress };
+        status(fetch(http, &release.installer, "application/octet-stream", MAX_INSTALLER, &mut counted)?)?;
         file.sync_all().map_err(disk)?;
         drop(file);
         verify(&mut std::fs::File::open(&partial).map_err(disk)?, &expected)?;
@@ -289,107 +305,6 @@ pub fn download(http: &dyn Http, token: &str, release: &Release, target: &Path) 
 /// A check is owed at the start and then a day after the last one (also after sleep or a clock change).
 pub fn due(last: Option<SystemTime>, now: SystemTime) -> bool {
     last.is_none_or(|last| now.duration_since(last).map_or(true, |age| age >= INTERVAL))
-}
-
-/// What a sign-in gave. GitHub App user tokens expire and are renewed with `refresh`.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Token {
-    pub access: String,
-    pub refresh: String,
-    /// Seconds since 1970; 0 = does not expire.
-    pub expires_at: u64,
-}
-
-impl Token {
-    pub fn text(&self) -> String {
-        format!("{}\n{}\n{}\n", self.access, self.refresh, self.expires_at)
-    }
-    pub fn parse(text: &str) -> Option<Token> {
-        let mut lines = text.lines();
-        let access = lines.next().filter(|a| !a.is_empty())?.to_string();
-        let refresh = lines.next()?.to_string();
-        Some(Token { access, refresh, expires_at: lines.next()?.parse().ok()? })
-    }
-    pub fn expired(&self, now: u64) -> bool {
-        self.expires_at != 0 && now + 60 >= self.expires_at
-    }
-}
-
-/// A client ID is public, but it goes into a request body: only its own characters.
-pub fn client_id_ok(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
-}
-
-fn encode(value: &str) -> String {
-    value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
-fn form(http: &dyn Http, url: &str, fields: &[(&str, &str)]) -> Result<Value, Error> {
-    let body = fields.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect::<Vec<_>>().join("&");
-    let mut answer = Vec::new();
-    let code = fetch(http, "POST", url, "application/json", None, &body, MAX_TEXT, &mut answer)?;
-    if !(200..300).contains(&code) {
-        return Err(Error::Answer(format!("HTTP {code} (client ID?)")));
-    }
-    serde_json::from_slice(&answer).map_err(|e| Error::Answer(e.to_string()))
-}
-
-/// What the user types on GitHub's page.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct DeviceCode {
-    device_code: String,
-    pub user_code: String,
-    pub url: String,
-    pub expires_in: u64,
-    pub interval: u64,
-}
-
-pub fn device_start(http: &dyn Http, client_id: &str) -> Result<DeviceCode, Error> {
-    // no `scope`: a GitHub App's permissions (Contents: read) are the whole grant
-    let v = form(http, "https://github.com/login/device/code", &[("client_id", client_id)])?;
-    let text = |k: &str| v[k].as_str().map(str::to_string).ok_or_else(|| Error::Answer(v["error"].as_str().unwrap_or(k).to_string()));
-    let url = text("verification_uri")?;
-    if !url.starts_with("https://github.com/") {
-        return Err(Error::Answer("verification address".into()));
-    }
-    Ok(DeviceCode { device_code: text("device_code")?, user_code: text("user_code")?, url, expires_in: v["expires_in"].as_u64().unwrap_or(900), interval: v["interval"].as_u64().unwrap_or(5).max(1) })
-}
-
-#[derive(PartialEq, Eq)]
-pub enum Poll {
-    Pending,
-    /// Ask less often from now on.
-    SlowDown,
-    Done(Token),
-}
-
-fn token(v: &Value, now: u64) -> Result<Token, Error> {
-    let access = v["access_token"].as_str().filter(|a| !a.is_empty() && !a.contains(char::is_whitespace));
-    Ok(Token {
-        access: access.ok_or(Error::SignIn)?.to_string(),
-        refresh: v["refresh_token"].as_str().unwrap_or_default().to_string(),
-        expires_at: v["expires_in"].as_u64().map_or(0, |s| now + s),
-    })
-}
-
-pub fn device_poll(http: &dyn Http, client_id: &str, code: &DeviceCode, now: u64) -> Result<Poll, Error> {
-    let fields = [("client_id", client_id), ("device_code", code.device_code.as_str()), ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")];
-    let v = form(http, "https://github.com/login/oauth/access_token", &fields)?;
-    match v["error"].as_str() {
-        None => token(&v, now).map(Poll::Done),
-        Some("authorization_pending") => Ok(Poll::Pending),
-        Some("slow_down") => Ok(Poll::SlowDown),
-        Some(error) => Err(Error::Answer(error.to_string())),
-    }
-}
-
-/// A device-flow token is renewed without any client secret.
-pub fn refresh(http: &dyn Http, client_id: &str, old: &Token, now: u64) -> Result<Token, Error> {
-    if old.refresh.is_empty() {
-        return Err(Error::SignIn);
-    }
-    let fields = [("client_id", client_id), ("grant_type", "refresh_token"), ("refresh_token", old.refresh.as_str())];
-    token(&form(http, "https://github.com/login/oauth/access_token", &fields)?, now)
 }
 
 /// Release notes as short plain lines for the panel.

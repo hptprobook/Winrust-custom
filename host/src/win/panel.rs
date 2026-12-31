@@ -38,7 +38,7 @@ struct Window {
     scale: f32,
     hover: Option<usize>,
     focus: Option<usize>,
-    editing: Option<usize>,
+    editing: Option<(usize, hotkey::Recorder)>,
     /// A slider being dragged, and its value so far.
     drag: Option<(Cmd, Rect, u8, u8)>,
     opacity: u8,
@@ -74,6 +74,11 @@ pub fn owner() -> HWND {
     handle(&PANEL)
 }
 
+/// A new shortcut is being pressed.
+pub fn recording() -> bool {
+    PANEL.with(|s| s.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|w| w.editing.is_some())))
+}
+
 /// A new shortcut is being pressed or a slider held: the host leaves colours and keys alone.
 pub fn busy() -> bool {
     PANEL.with(|s| s.try_borrow().ok().is_some_and(|w| w.as_ref().is_some_and(|w| w.editing.is_some() || w.drag.is_some())))
@@ -87,7 +92,7 @@ pub fn register_class(instance: windows_sys::Win32::Foundation::HINSTANCE) {
     let class = sys::wide(CLASS);
     paint::start();
     unsafe {
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: class.as_ptr(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), ..std::mem::zeroed() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, hIcon: sys::app_icon(SM_CXICON), lpszClassName: class.as_ptr(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), ..std::mem::zeroed() });
     }
 }
 
@@ -102,7 +107,7 @@ pub fn open(state: State, page: Option<Page>) {
             SetForegroundWindow(existing);
         }
         if let Some(page) = page {
-            on(existing, |w| w.page = page);
+            on(existing, |w| {if w.page==Page::Library && page!=Page::Library{super::library::leave()} w.page = page});
         }
         update(&state);
     }
@@ -126,7 +131,9 @@ pub fn update(state: &State) {
         let hwnd = handle(slot);
         if !hwnd.is_null() {
             on(hwnd, |w| {
+                let previous=std::mem::take(&mut w.state.view.library);
                 w.state = state.clone();
+                if w.page==Page::Library {w.state.view.library=previous;}
                 w.refresh();
             });
         }
@@ -181,7 +188,7 @@ impl Window {
 
     fn refresh(&mut self) {
         let mut view = self.state.view.clone();
-        view.editing_key = self.editing;
+        view.editing_key = self.editing.map(|(index, _)| index);
         if let Some((cmd, _, value, _)) = self.drag {
             match cmd {
                 Cmd::Volume => view.settings.volume = value,
@@ -189,16 +196,21 @@ impl Window {
                 _ => view.settings.transparency = value,
             }
         }
+        if self.page==Page::Library {
+            view.library=super::library::view(&view.settings);
+            if self.state.view.library.preview!=view.library.preview {paint::clear_previews();}
+            self.state.view.library=view.library.clone();
+        }
         self.items = if self.tray { ui::tray_items(&view).0 } else { ui::page_items(&view, self.page) };
         let s = &view.settings;
         let picture = |b: &Background| match b {
             Background::Image(p) => Some(p.clone()),
             _ => None,
         };
-        let windows = match &s.windows_background {
+        let windows = if self.page==Page::Library {picture(&view.library.preview)} else {match &s.windows_background {
             Background::Keep => Some(self.state.wallpaper.clone()).filter(|p| !p.is_empty()),
             b => picture(b),
-        };
+        }};
         let previews = [picture(&s.winapril_background), windows];
         let drawn = format!("{:?}{:?}{:?}{:?}{:?}", self.items, self.state.colors, self.hover, self.focus, previews);
         if drawn != self.drawn {
@@ -251,10 +263,14 @@ impl Window {
             let shown = !minimised && self.items.iter().any(|i| i.kind == Kind::Preview { target });
             let (background, paused) = match target {
                 Target::WinApril => (&s.winapril_background, s.winapril_paused),
+                Target::Windows if self.page==Page::Library => {
+                    let power=super::theme::power();
+                    (&self.state.view.library.preview,(s.pause_battery&&power.on_battery)||(s.pause_saver&&power.saver)||self.state.view.library.missing)
+                }
                 Target::Windows => (&s.windows_background, s.paused),
             };
             let want = match background {
-                Background::Live(path) if shown => Some(path),
+                Background::Live(path) if shown && !(self.page==Page::Library && (paused || !self.state.colors.effects)) => Some(path),
                 _ => None,
             };
             if self.videos[slot].as_ref().map(|p| &p.path) != want {
@@ -339,7 +355,8 @@ impl Window {
     }
 }
 
-fn pressed(vk: u16) -> Option<String> {
+/// Modifiers down as of the message being handled.
+fn held() -> u32 {
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k as i32) } < 0;
     let mut mods = 0;
     for (on, bit) in [(down(VK_CONTROL), MOD_CONTROL), (down(VK_MENU), MOD_ALT), (down(VK_SHIFT), MOD_SHIFT), (down(VK_LWIN) || down(VK_RWIN), MOD_WIN)] {
@@ -347,19 +364,42 @@ fn pressed(vk: u16) -> Option<String> {
             mods |= bit;
         }
     }
-    hotkey::format(hotkey::Key { mods, vk: vk as u32 })
+    mods
+}
+
+/// The key just pressed, with the modifiers held.
+fn pressed(vk: u16, lp: LPARAM) -> hotkey::Key {
+    let mods = held();
+    // an input method can hide the key: the scan code still names it
+    let vk = match vk {
+        VK_PROCESSKEY => unsafe { MapVirtualKeyW((lp >> 16) as u32 & 0xFF, MAPVK_VSC_TO_VK) },
+        vk => vk as u32,
+    };
+    hotkey::Key { mods, vk }
+}
+
+/// Ends a recording without a new key and gives the global shortcuts back.
+fn stop_recording(hwnd: HWND) {
+    if on(hwnd, |w| w.editing.take()).flatten().is_some() {
+        super::hotkeys(true);
+        super::refresh();
+    }
 }
 
 /// Handles what stays inside the window; other commands go to the host with the window released.
 fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
     let tray = on(hwnd, |w| w.tray).unwrap_or(false);
+    // any other action is a way out of a recording
+    if !matches!(cmd, Cmd::EditKey(_)) {
+        stop_recording(hwnd);
+    }
     match cmd {
         Cmd::Go(page) => {
             on(hwnd, |w| {
+                if w.page==Page::Library && page!=Page::Library{super::library::leave()}
                 w.page = page;
                 w.focus = None;
                 w.hover = None;
-                w.editing = None;
                 w.refresh();
             });
         }
@@ -368,11 +408,9 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
         },
         Cmd::Close => close(hwnd),
         Cmd::EditKey(i) => {
-            on(hwnd, |w| {
-                w.editing = Some(i);
-                w.refresh();
-            });
             super::hotkeys(false);
+            on(hwnd, |w| w.editing = Some((i, hotkey::Recorder::new(held()))));
+            super::refresh();
         }
         other => {
             if tray {
@@ -457,13 +495,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let vk = wp as u16;
                 let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+                // Alt+F4 closes the window, also while recording
+                let closing = message == WM_SYSKEYDOWN && vk == VK_F4;
                 match on(hwnd, |w| w.editing) {
-                    // Print Screen only ever arrives as a release
-                    Some(Some(index)) if down || vk == VK_SNAPSHOT => {
-                        let text = pressed(vk);
-                        if vk == VK_ESCAPE || text.is_some() {
-                            on(hwnd, |w| w.editing = None);
-                            super::set_key(index, text.filter(|_| vk != VK_ESCAPE));
+                    // Windows reports Print Screen only as a release; a press some setups also send is
+                    // ignored, so one stroke is never read twice
+                    Some(Some((index, mut recorder))) if !closing && down != (vk == VK_SNAPSHOT) => {
+                        let press = recorder.press(pressed(vk, lp));
+                        on(hwnd, |w| w.editing = Some((index, recorder)));
+                        if press != hotkey::Press::Wait {
+                            if super::record(index, press) {
+                                on(hwnd, |w| w.editing = None);
+                            }
+                            super::refresh();
                         }
                     }
                     Some(None) if down => {
@@ -477,14 +521,37 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     close(hwnd);
                 }
             }
+            // Alt+letter would beep or open the system menu during a recording
+            WM_SYSCHAR if on(hwnd, |w| w.editing.is_some()) == Some(true) => {}
             WM_CLOSE => close(hwnd),
             WM_ACTIVATE if wp & 0xFFFF == 0 => {
+                stop_recording(hwnd);
                 if on(hwnd, |w| w.tray) == Some(true) {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                let mut monitor=MONITORINFO {cbSize:size_of::<MONITORINFO>() as u32,..Default::default()};
+                if GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mut monitor)!=0 {
+                    let work=monitor.rcWork;
+                    let width=work.right-work.left;
+                    let height=work.bottom-work.top;
+                    if let Some(Some((w,h)))=on(hwnd,|window|{
+                        if window.tray || width<=0 || height<=0 {return None}
+                        window.scale=(GetDpiForWindow(hwnd).max(96) as f32/96.0)
+                            .min(width as f32/ui::WIDTH as f32).min(height as f32/ui::HEIGHT as f32);
+                        window.drawn.clear();
+                        Some(((ui::WIDTH as f32*window.scale) as i32,(ui::HEIGHT as f32*window.scale) as i32))
+                    }){
+                        SetWindowPos(hwnd,null_mut(),work.left+(width-w)/2,work.top+(height-h)/2,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+                        on(hwnd,Window::refresh);
+                        on(hwnd,Window::place_videos);
+                    }
+                }
+            }
             WM_MOVE | WM_SIZE => {
                 on(hwnd, Window::place_videos);
+                if message==WM_SIZE {on(hwnd,Window::sync_videos);}
             }
             WM_TIMER if wp == FADE => {
                 on(hwnd, |w| {
@@ -500,6 +567,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 for slot in [&PANEL, &TRAY] {
                     if handle(slot) == hwnd {
                         let closed = slot.with(|s| s.try_borrow_mut().ok().and_then(|mut w| w.take()));
+                        if closed.as_ref().is_some_and(|w|w.page==Page::Library){super::library::leave()}
                         if closed.is_some_and(|w| w.editing.is_some()) {
                             super::hotkeys(true);
                         }

@@ -59,4 +59,24 @@ cp "$root/engine/THIRD_PARTY_NOTICES.txt" "$dist/licenses/frame-rust-THIRD_PARTY
 cp "$build/flameshot/_deps/kdsingleapplication-src/LICENSE.txt" "$dist/licenses/KDSingleApplication.txt"
 cp "$build/flameshot/_deps/qtcolorwidgets-src/COPYING" "$dist/licenses/QtColorWidgets-COPYING.txt"
 cp "$LLVM_MINGW/LICENSE.TXT" "$dist/licenses/llvm-mingw.txt"
+cp "$root"/installer/licenses/*.txt "$dist/licenses/"
+cp "$root/winrust/vendor/rust-glass/LICENSE-MIT" "$dist/licenses/rust-glass-MIT.txt"
+python3 "$root/scripts/release-notices.py" "$dist/licenses"
+revision=${SOURCE_REVISION:-$(git -C "$root" rev-parse HEAD)}
+[[ $revision =~ ^[0-9a-f]{40}$ ]]
+cat > "$dist/licenses/SOURCES.txt" <<EOF
+WinApril 0.2.1 source and build instructions
+https://github.com/hptprobook/Winrust-custom/tree/$revision
+https://github.com/hptprobook/Winrust-custom/archive/$revision.zip
+See BUILD.md, scripts/build-cross.sh and installer/build-installer.sh.
+Rust dependencies: see Cargo-NOTICES.txt for individual source archives.
+Qt 6.8.3 (Qt Company and contributors): https://download.qt.io/archive/qt/6.8/6.8.3/single/qt-everywhere-src-6.8.3.tar.xz
+Qt Color Widgets: https://gitlab.com/mattbas/Qt-Color-Widgets/-/tree/5d52e907e50dc88cf969b41cea44665ff6c475b1
+KDSingleApplication: https://github.com/KDAB/KDSingleApplication/tree/v1.2.1
+mpv: https://github.com/mpv-player/mpv/tree/af46702b0501c33c3affee36bd0b2ea871528b83
+FFmpeg: https://github.com/FFmpeg/FFmpeg/tree/0fdbea2f6
+LGPL build recipes: https://github.com/zhongfly/mpv-winbuild/tree/4b2acbd735cb8ed6501fdcd910e152a84221163f
+Build: https://github.com/zhongfly/mpv-winbuild/releases/tag/2026-12-19-af46702b05
+WebView2 SDK: https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47
+EOF
 echo "Assembled: $dist"

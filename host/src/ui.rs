@@ -19,6 +19,8 @@ pub enum Page {
     #[default]
     Overview,
     Wallpaper,
+    Gaming,
+    Library,
     Capture,
     Shortcuts,
     Performance,
@@ -30,9 +32,11 @@ pub enum Page {
     Update,
 }
 
-pub const PAGES: [(Page, &str, &str); 11] = [
+pub const PAGES: [(Page, &str, &str); 13] = [
     (Page::Overview, "Tổng quan", "Overview"),
+    (Page::Gaming,"Màn hình game","Gaming Display"),
     (Page::Wallpaper, "Hình nền", "Wallpaper"),
+    (Page::Library,"Thư viện hình nền","Wallpaper library"),
     (Page::Capture, "Chụp màn hình", "Screenshots"),
     (Page::Shortcuts, "Phím tắt", "Shortcuts"),
     (Page::Performance, "Hiệu năng", "Performance"),
@@ -65,6 +69,8 @@ pub enum Switch {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
     Go(Page),
+    Display(crate::profiles::Action),
+    Library(crate::library::Action),
     Accent(Accent),
     Mode,
     Language,
@@ -104,11 +110,6 @@ pub enum Cmd {
     UpdateLater,
     UpdateSkip,
     ReleasePage,
-    SignIn,
-    /// Open GitHub's code page again.
-    VerifyPage,
-    CancelSignIn,
-    SignOut,
     Exit,
     Minimize,
     Close,
@@ -127,6 +128,7 @@ pub enum Kind {
     /// A pen colour, 0xRRGGBB.
     Dot { color: u32, on: bool },
     /// The picture or video of a background.
+    Thumbnail {selected:bool,ready:bool},
     Preview { target: Target },
     Title,
     Heading,
@@ -163,8 +165,10 @@ pub enum UpdateStatus {
     Idle,
     Checking,
     UpToDate,
-    Downloading,
-    SigningIn,
+    /// Percent of the installer received.
+    Downloading(u8),
+    /// The installer has been started: it closes WinApril and opens it again.
+    Installing,
     /// Ready to show, in the panel's language.
     Failed(String),
 }
@@ -183,10 +187,6 @@ pub struct UpdateView {
     pub offer: Option<Offer>,
     /// "Later": quiet until the next check.
     pub postponed: bool,
-    pub signed_in: bool,
-    pub has_client_id: bool,
-    /// The code to type on GitHub while signing in.
-    pub code: String,
 }
 
 impl UpdateView {
@@ -199,6 +199,8 @@ impl UpdateView {
 /// What the pages show besides the settings.
 #[derive(Clone, Default)]
 pub struct View {
+    pub display:crate::profiles::DisplayView,
+    pub library:crate::library::View,
     pub settings: Settings,
     /// WinRust's own files.
     pub floating: bool,
@@ -206,6 +208,8 @@ pub struct View {
     /// Component name and state, ready to show.
     pub status: Vec<String>,
     pub problems: Vec<String>,
+    /// Why the last key pressed for a shortcut was not taken.
+    pub key_notice: String,
     pub editing_key: Option<usize>,
     pub update: UpdateView,
 }
@@ -235,7 +239,7 @@ impl Builder {
     /// One row: what it does, the key (press to change), and "off".
     fn key_row(&mut self, view: &View, i: usize, y: i32, vi: &str, en: &str) {
         let s = &view.settings;
-        let key = [&s.capture_key, &s.screen_key, &s.pause_key, &s.panel_key][i];
+        let key = [&s.capture_key, &s.screen_key, &s.pause_key, &s.panel_key,&s.gaming_key,&s.restore_key][i];
         self.label(LEFT, y + 8, 260, Kind::Text, self.t(vi, en));
         let text = match key.as_str() {
             _ if view.editing_key == Some(i) => self.t("Nhấn phím… (Esc: huỷ)", "Press keys… (Esc: cancel)"),
@@ -292,7 +296,7 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
 
     for (i, (p, vi, en)) in PAGES.into_iter().enumerate() {
         let text = b.t(vi, en);
-        b.push(12, TOP + i as i32 * 44, SIDE - 24, 38, Kind::Nav { on: p == page }, text, String::new(), Some(Cmd::Go(p)));
+        b.push(12, TOP + i as i32 * 43, SIDE - 24, 38, Kind::Nav { on: p == page }, text, String::new(), Some(Cmd::Go(p)));
     }
 
     let title = PAGES.iter().find(|p| p.0 == page).map_or(String::new(), |p| b.t(p.1, p.2));
@@ -317,15 +321,18 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
                 b.card(i as i32 % 3, i as i32 / 3, y + 282, text, sub, cmd);
             }
         }
+        Page::Gaming=>gaming(&mut b,view,y),
+        Page::Library=>library_page(&mut b,view,y),
         Page::Wallpaper => {
             let w = (BODY - 16) / 2;
             let targets = [
-                (Target::WinApril, "Nền WinRust", "WinRust background", &s.winapril_background, s.winapril_paused),
+                (Target::WinApril, "Nền WinApril", "WinApril background", &s.winapril_background, s.winapril_paused),
                 (Target::Windows, "Nền Windows", "Windows background", &s.windows_background, s.paused),
             ];
             for (i, (target, vi, en, value, paused)) in targets.into_iter().enumerate() {
                 let x = LEFT + i as i32 * (w + 16);
-                b.label(x, y, w, Kind::Heading, b.t(vi, en));
+                b.label(x,y,w-122,Kind::Heading,b.t(vi,en));
+                b.button(x+w-116,y-10,116,b.t("Thư viện","Library"),false,Cmd::Go(Page::Library));
                 b.push(x, y + 28, w, 170, Kind::Preview { target }, file_name(value, s.language), String::new(), None);
                 let third = (w - 16) / 3;
                 b.button(x, y + 208, third, b.t("Ảnh…", "Picture…"), false, Cmd::Image(target));
@@ -336,10 +343,11 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
                     b.button(x, y + 252, w, text, false, Cmd::Pause(target));
                 }
             }
-            b.label(LEFT, y + 304, BODY, Kind::Text, b.t("Màu chủ đề chỉ phủ giao diện WinRust. Ảnh nền Windows giữ nguyên màu gốc.", "Theme colors only recolor WinRust. The Windows wallpaper keeps its own colors."));
+            b.label(LEFT, y + 296, BODY, Kind::Text, b.t("Nền Windows: màn hình desktop thật, kể cả khi WinApril hiện biểu tượng.", "Windows background: the desktop itself, also with WinApril's icons."));
+            b.label(LEFT, y + 318, BODY, Kind::Text, b.t("Nền WinApril: chỉ nền thanh tác vụ, Start và khung. Màu chủ đề không đổi ảnh.", "WinApril background: only behind taskbar, Start and panels. Themes keep pictures."));
             let text = format!("{}: {}%", b.t("Độ trong suốt", "Transparency"), s.transparency);
             b.push(LEFT, y + 340, BODY, 56, Kind::Slider { value: s.transparency, max: MAX_TRANSPARENCY }, text, String::new(), Some(Cmd::Transparency));
-            let text = format!("{}: {}%", b.t("Âm lượng video nền Windows", "Windows video volume"), s.volume);
+            let text = format!("{}: {}%", b.t("Âm lượng video Nền Windows", "Windows video volume"), s.volume);
             b.push(LEFT, y + 408, BODY, 56, Kind::Slider { value: s.volume, max: 100 }, text, String::new(), Some(Cmd::Volume));
         }
         Page::Capture => {
@@ -349,8 +357,8 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
             b.label(LEFT, y + 50, BODY, Kind::Heading, b.t("Phím chụp", "Capture keys"));
             b.key_row(view, 0, y + 76, "Chụp vùng chọn", "Capture region");
             b.key_row(view, 1, y + 118, "Chụp toàn màn hình", "Capture full screen");
-            for (i, problem) in view.problems.iter().take(2).enumerate() {
-                b.label(LEFT, y + 160 + i as i32 * 22, BODY, Kind::Warning, problem.clone());
+            for (i, (kind, line)) in key_lines(view).into_iter().take(2).enumerate() {
+                b.label(LEFT, y + 160 + i as i32 * 22, BODY, kind, line);
             }
             b.label(LEFT, y + 212, BODY, Kind::Heading, b.t("Bút vẽ", "Pen"));
             for (i, (color, vi, en)) in PEN_COLORS.into_iter().enumerate() {
@@ -394,13 +402,14 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
                 ("Chụp toàn màn hình", "Capture full screen"),
                 ("Tạm dừng hình nền", "Pause wallpaper"),
                 ("Mở bảng điều khiển", "Open the control panel"),
+                ("Áp dụng màn hình game","Apply display preset"),("Khôi phục màn hình","Restore display"),
             ];
             for (i, (vi, en)) in rows.into_iter().enumerate() {
                 b.key_row(view, i, y + i as i32 * 46, vi, en);
             }
-            b.button(LEFT, y + 196, 260, b.t("Khôi phục cấu hình mẫu", "Restore the default keys"), false, Cmd::ResetKeys);
-            for (i, problem) in view.problems.iter().take(5).enumerate() {
-                b.label(LEFT, y + 248 + i as i32 * 26, BODY, Kind::Warning, problem.clone());
+            b.button(LEFT, y + 288, 260, b.t("Khôi phục cấu hình mẫu", "Restore the default keys"), false, Cmd::ResetKeys);
+            for (i, (kind, line)) in key_lines(view).into_iter().take(5).enumerate() {
+                b.label(LEFT, y + 338 + i as i32 * 26, BODY, kind, line);
             }
         }
         Page::Performance => {
@@ -437,48 +446,47 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
     b.items
 }
 
+/// Under the key rows: what was wrong with the last press, then what is wrong with the saved keys.
+fn key_lines(view: &View) -> Vec<(Kind, String)> {
+    let mut lines = Vec::new();
+    if !view.key_notice.is_empty() {
+        lines.push((Kind::Warning, view.key_notice.clone()));
+    } else if view.editing_key.is_some() {
+        lines.push((Kind::Text, view.settings.language.pick("Không thấy đổi? Windows hoặc ứng dụng khác đang giữ phím đó. Esc: huỷ.", "Nothing happens? Windows or another app holds that key. Esc: cancel.").into()));
+    }
+    lines.extend(view.problems.iter().map(|p| (Kind::Warning, p.clone())));
+    lines
+}
+
 fn update_page(b: &mut Builder, u: &UpdateView, y: i32) {
     b.label(LEFT, y, BODY, Kind::Text, format!("{} {}", b.t("Phiên bản đang dùng:", "Installed version:"), u.current));
     let status = match &u.status {
-        UpdateStatus::Idle if u.signed_in => b.t("Kiểm tra khi khởi động và mỗi 24 giờ.", "Checked at startup and every 24 hours."),
-        UpdateStatus::Idle => b.t("Đăng nhập GitHub để kiểm tra bản mới.", "Sign in to GitHub to check for updates."),
+        UpdateStatus::Idle => b.t("Kiểm tra khi khởi động và mỗi 24 giờ.", "Checked at startup and every 24 hours."),
         UpdateStatus::Checking => b.t("Đang kiểm tra…", "Checking…"),
         UpdateStatus::UpToDate => b.t("Không có bản mới.", "You are up to date."),
-        UpdateStatus::Downloading => b.t("Đang tải và kiểm tra SHA-256…", "Downloading and checking SHA-256…"),
-        UpdateStatus::SigningIn => b.t("Đang chờ bạn xác nhận trên GitHub…", "Waiting for you to confirm on GitHub…"),
+        UpdateStatus::Downloading(percent) => format!("{} {percent}%", b.t("Đang tải bộ cài…", "Downloading the installer…")),
+        UpdateStatus::Installing => b.t("SHA-256 khớp. Đang cài: WinApril sẽ đóng rồi mở lại.", "SHA-256 matches. Installing: WinApril closes and opens again."),
         UpdateStatus::Failed(message) => message.clone(),
     };
     let kind = if matches!(u.status, UpdateStatus::Failed(_)) { Kind::Warning } else { Kind::Text };
     b.label(LEFT, y + 24, BODY, kind, status);
+    let busy = matches!(u.status, UpdateStatus::Downloading(_) | UpdateStatus::Installing);
     if let Some(offer) = &u.offer {
         let pre = if offer.prerelease { b.t(" (bản thử nghiệm)", " (pre-release)") } else { String::new() };
         b.label(LEFT, y + 56, BODY, Kind::Heading, format!("WinApril {}{pre}", offer.version));
         for (i, line) in offer.notes.iter().take(9).enumerate() {
             b.label(LEFT, y + 82 + i as i32 * 22, BODY, Kind::Text, line.clone());
         }
-        if u.status != UpdateStatus::Downloading {
-            b.button(LEFT, y + 290, 160, b.t("Cập nhật ngay", "Update now"), true, Cmd::UpdateNow);
+        if !busy {
+            b.button(LEFT, y + 290, 160, b.t("Tải và cài đặt", "Download and install"), true, Cmd::UpdateNow);
             b.button(LEFT + 170, y + 290, 110, b.t("Để sau", "Later"), false, Cmd::UpdateLater);
             b.button(LEFT + 290, y + 290, 170, b.t("Bỏ qua phiên bản", "Skip this version"), false, Cmd::UpdateSkip);
             b.button(LEFT + 470, y + 290, 190, b.t("Ghi chú đầy đủ", "Full release notes"), false, Cmd::ReleasePage);
         }
     }
-    b.label(LEFT, y + 350, BODY, Kind::Heading, b.t("Kho GitHub riêng tư", "Private GitHub repository"));
-    if !u.code.is_empty() {
-        b.label(LEFT, y + 378, BODY, Kind::Title, format!("{}  {}", b.t("Mã:", "Code:"), u.code));
-        b.label(LEFT, y + 414, BODY, Kind::Text, b.t("Mã đã được sao chép. Dán vào trang GitHub vừa mở.", "The code is copied. Paste it on the GitHub page that opened."));
-        b.button(LEFT, y + 442, 200, b.t("Mở trang GitHub", "Open GitHub"), true, Cmd::VerifyPage);
-        b.button(LEFT + 212, y + 442, 120, b.t("Huỷ", "Cancel"), false, Cmd::CancelSignIn);
-    } else if u.signed_in {
-        b.label(LEFT, y + 378, BODY, Kind::Text, b.t("Đã đăng nhập. Token chỉ lưu trên máy này, được Windows mã hoá.", "Signed in. The token stays on this PC, encrypted by Windows."));
-        b.button(LEFT, y + 410, 200, b.t("Kiểm tra ngay", "Check now"), false, Cmd::CheckUpdate);
-        b.button(LEFT + 212, y + 410, 160, b.t("Đăng xuất", "Sign out"), false, Cmd::SignOut);
-    } else if u.has_client_id {
-        b.label(LEFT, y + 378, BODY, Kind::Text, b.t("Đăng nhập bằng trình duyệt; WinApril chỉ được đọc bản phát hành.", "Sign in with the browser; WinApril may only read releases."));
-        b.button(LEFT, y + 410, 220, b.t("Đăng nhập GitHub", "Sign in to GitHub"), true, Cmd::SignIn);
-    } else {
-        b.label(LEFT, y + 378, BODY, Kind::Warning, b.t("Chưa có client ID của GitHub App (github_client_id trong tệp cài đặt).", "No GitHub App client ID yet (github_client_id in the settings file)."));
-        b.button(LEFT, y + 410, 220, b.t("Mở tệp cài đặt", "Open settings file"), false, Cmd::SettingsFile);
+    b.label(LEFT, y + 350, BODY, Kind::Text, b.t("Lấy từ bản phát hành công khai trên GitHub, không cần đăng nhập.", "From the public releases on GitHub. No sign-in."));
+    if !busy {
+        b.button(LEFT, y + 384, 200, b.t("Kiểm tra ngay", "Check now"), false, Cmd::CheckUpdate);
     }
 }
 
@@ -494,6 +502,8 @@ pub fn tray_items(view: &View) -> (Vec<Item>, i32) {
         (b.t("Chụp một vùng", "Capture region"), Cmd::Capture(false)),
         (b.t("Chụp toàn màn hình", "Capture full screen"), Cmd::Capture(true)),
         ("Explorer".to_string(), Cmd::OpenExplorer),
+        (format!("{} #{}",b.t("Màn hình game","Apply display"),view.display.slot+1),Cmd::Display(crate::profiles::Action::Apply)),
+        (b.t("Khôi phục màn hình","Restore display"),Cmd::Display(crate::profiles::Action::Undo)),
         (taskbar, Cmd::Flip(Switch::WinAprilShell)),
         (paused, Cmd::Pause(Target::Windows)),
         (format!("{}: {}", b.t("Sáng / tối", "Light / dark"), mode_name(s.mode, s.language)), Cmd::Mode),
@@ -528,6 +538,33 @@ mod tests {
     }
 
     #[test]
+    fn library_and_display_confirmation_states() {
+        use crate::{library::Action, profiles::Action as Display};
+        for language in [Lang::Vi, Lang::En] {
+            let mut view=View::default();
+            view.settings.language=language;
+            view.display.seconds=Some(15);
+            let items=page_items(&view,Page::Gaming);
+            check(&items,WIDTH,HEIGHT,"confirmation");
+            for a in [Display::Keep,Display::Undo] {assert!(items.iter().any(|i|i.cmd==Some(Cmd::Display(a))))}
+            view.library.count=18;
+            view.library.page=1;
+            view.library.cards=(6..12).map(|i|(i,format!("D:/Ảnh/{i}.mp4"),false,true)).collect();
+            view.library.preview=Background::Live("D:/Ảnh/6.mp4".into());
+            for (draft,missing) in [(true,false),(false,false),(false,true)] {
+                view.library.draft=draft;
+                view.library.missing=missing;
+                let items=page_items(&view,Page::Library);
+                check(&items,WIDTH,HEIGHT,"library");
+                let has=|a|items.iter().any(|i|i.cmd==Some(Cmd::Library(a)));
+                assert_eq!(has(Action::Save),draft);
+                assert_eq!(has(Action::Locate),missing);
+                for t in [Target::Windows,Target::WinApril] {assert_eq!(has(Action::Apply(t)),!draft&&!missing)}
+            }
+        }
+    }
+
+    #[test]
     fn every_page_fits_in_both_languages() {
         for language in [Lang::Vi, Lang::En] {
             let mut view = View::default();
@@ -538,7 +575,7 @@ mod tests {
             view.status = vec!["x".into(); 9];
             view.settings.pen_color = 0x123456;
             view.settings.save_folder = r"C:\a".into();
-            view.update = UpdateView { signed_in: true, offer: Some(Offer { version: "9.9.9".into(), prerelease: true, notes: vec!["x".into(); 20] }), ..Default::default() };
+            view.update = UpdateView { offer: Some(Offer { version: "9.9.9".into(), prerelease: true, notes: vec!["x".into(); 20] }), ..Default::default() };
             for (page, ..) in PAGES {
                 check(&page_items(&view, page), WIDTH, HEIGHT, &format!("{page:?}"));
             }
@@ -562,12 +599,18 @@ mod tests {
     }
 
     #[test]
-    fn sign_in_states_offer_the_right_step() {
-        let cmds = |u: UpdateView| page_items(&View { update: u, ..Default::default() }, Page::Update).iter().filter_map(|i| i.cmd).collect::<Vec<_>>();
-        assert!(cmds(Default::default()).contains(&Cmd::SettingsFile));
-        assert!(cmds(UpdateView { has_client_id: true, ..Default::default() }).contains(&Cmd::SignIn));
-        assert!(cmds(UpdateView { code: "AB".into(), ..Default::default() }).contains(&Cmd::CancelSignIn));
-        assert!(!cmds(UpdateView { has_client_id: true, ..Default::default() }).contains(&Cmd::UpdateNow));
+    fn a_running_update_shows_how_far_and_offers_no_second_start() {
+        let cmds = |status: UpdateStatus| {
+            let update = UpdateView { status, offer: Some(Offer { version: "0.3.0".into(), ..Default::default() }), ..Default::default() };
+            page_items(&View { update, ..Default::default() }, Page::Update)
+        };
+        assert!(cmds(UpdateStatus::Downloading(42)).iter().any(|i| i.text.contains("42%")));
+        for status in [UpdateStatus::Downloading(0), UpdateStatus::Installing] {
+            assert!(!cmds(status).iter().any(|i| matches!(i.cmd, Some(Cmd::UpdateNow | Cmd::CheckUpdate))));
+        }
+        for status in [UpdateStatus::Idle, UpdateStatus::Failed("x".into())] {
+            assert!(cmds(status).iter().any(|i| i.cmd == Some(Cmd::UpdateNow)));
+        }
     }
 
     #[test]
@@ -576,4 +619,152 @@ mod tests {
         let swatches: Vec<bool> = items.iter().filter_map(|i| match i.kind { Kind::Swatch { on, .. } => Some(on), _ => None }).collect();
         assert_eq!(swatches, [true, false, false, false, false]);
     }
+}
+
+fn gaming(b: &mut Builder, v: &View, y: i32) {
+    use crate::profiles::Action::*;
+    let d = &v.display;
+    let p = &d.preset;
+    let m = &d.mode;
+    let saved = if p.mode.valid() { format!("{} × {} • {}", p.mode.w, p.mode.h, p.mode.hz()) } else { b.t("Chưa lưu", "Empty") };
+    let game = p.game.rsplit(['\\', '/']).next().unwrap_or_default();
+    let mut row = |dy, buttons: Vec<(String, crate::profiles::Action)>| {
+        let w = (BODY + 8) / buttons.len() as i32;
+        for (i, (name, a)) in buttons.into_iter().enumerate() {
+            b.button(LEFT + i as i32 * w, y + dy, w - 8, name, matches!(a, Keep | Apply), Cmd::Display(a))
+        }
+    };
+    let t = |a: &str, b: &str| v.settings.language.pick(a, b).to_string();
+    if let Some(sec) = d.seconds {
+        row(60, vec![(format!("{} ({sec} s)", t("Giữ chế độ", "Keep")), Keep), (t("Hoàn tác ngay", "Revert now"), Undo)]);
+        b.label(
+            LEFT,
+            y,
+            BODY,
+            Kind::Warning,
+            t("Màn hình sẽ tự khôi phục nếu bạn không xác nhận.", "The display will revert unless you confirm."),
+        );
+        return;
+    }
+    row(
+        0,
+        vec![
+            (if d.monitor.is_empty() { t("Không có màn hình phù hợp", "No eligible monitor") } else { d.monitor.clone() }, Monitor),
+            (t("Quét lại", "Rescan"), Scan),
+        ],
+    );
+    row(
+        50,
+        vec![
+            (format!("{} × {}  ›", m.w, m.h), Resolution),
+            (if m.valid() { format!("{}  ›", m.hz()) } else { "—".into() }, Rate),
+            (t("Lưu cấu hình", "Save preset"), Save),
+        ],
+    );
+    row(
+        106,
+        vec![
+            (format!("#{}  {saved}  ›", d.slot + 1), Slot),
+            (t("Áp dụng đã lưu", "Apply saved preset"), Apply),
+            (t("Khôi phục", "Restore"), Undo),
+        ],
+    );
+    row(
+        200,
+        vec![
+            (t("Chọn trò chơi…", "Choose game…"), Game),
+            ("VALORANT".into(), Valorant),
+            (if p.auto { t("Tự động • Bật", "Auto • On") } else { t("Tự động • Tắt", "Auto • Off") }, Auto),
+        ],
+    );
+    b.label(LEFT, y + 168, BODY, Kind::Heading, format!("{}  {game}", t("Theo trò chơi", "Game profile")));
+    b.label(LEFT, y + 250, BODY, Kind::Warning, d.notice.clone());
+    b.label(LEFT, y + 300, BODY, Kind::Heading, t("Kéo giãn trong cài đặt GPU", "Scaling in your GPU settings"));
+    b.label(LEFT, y + 332, BODY, Kind::Text, "NVIDIA • Full-screen     AMD • Full panel     Intel • Stretched".into());
+    b.label(
+        LEFT,
+        y + 362,
+        BODY,
+        Kind::Text,
+        t(
+            "Chỉ đổi màn hình Windows. Trò chơi tự quyết định góc nhìn và tỉ lệ nhân vật.",
+            "Windows display only. The game controls field of view and character proportions.",
+        ),
+    );
+    b.button(LEFT, y + 412, 240, t("Đặt phím tắt", "Configure shortcuts"), false, Cmd::Go(Page::Shortcuts));
+}
+
+fn library_page(b: &mut Builder, v: &View, y: i32) {
+    use crate::library::{Action::*, key, media, path};
+    let lib = &v.library;
+    let s = &v.settings;
+    let t = |a: &str, b: &str| s.language.pick(a, b).to_string();
+    b.button(LEFT, y, 144, t("Thêm…", "Add…"), true, Cmd::Library(Add));
+    b.label(LEFT + 154, y + 6, 178, Kind::Text, format!("{} / {}    •    {}", lib.page + 1, lib.count.div_ceil(6).max(1), lib.count));
+    if lib.page > 0 {
+        b.button(LEFT + 312, y, 50, "‹".into(), false, Cmd::Library(Previous))
+    }
+    if (lib.page + 1) * 6 < lib.count {
+        b.button(LEFT + 370, y, 50, "›".into(), false, Cmd::Library(Next))
+    }
+    for (k, (i, p, missing, ready)) in lib.cards.iter().enumerate() {
+        let x = LEFT + (k % 2) as i32 * 214;
+        let top = y + 52 + (k / 2) as i32 * 130;
+        let mut tag = if *missing {
+            t("Thiếu tệp", "Missing")
+        } else if matches!(media(p), Some(Background::Live(_))) {
+            "Video".into()
+        } else {
+            t("Ảnh", "Image")
+        };
+        if key(p) == key(path(&s.windows_background)) {
+            tag.push_str(" • Windows")
+        }
+        if key(p) == key(path(&s.winapril_background)) {
+            tag.push_str(" • WinApril")
+        }
+        b.push(
+            x,
+            top,
+            206,
+            94,
+            Kind::Thumbnail { selected: lib.selected == Some(*i) && !lib.draft, ready: *ready },
+            p.rsplit(['\\', '/']).next().unwrap_or(p).into(),
+            p.clone(),
+            Some(Cmd::Library(Select(*i))),
+        );
+        b.label(x, top + 96, 206, if *missing { Kind::Warning } else { Kind::Text }, tag);
+    }
+    let x = LEFT + 442;
+    let w = BODY - 442;
+    if path(&lib.preview).is_empty() {
+        b.label(x, y + 56, w, Kind::Text, t("Chọn tệp để xem trước", "Select a file to preview"));
+    } else {
+        b.push(x, y, w, 164, Kind::Preview { target: Target::Windows }, file_name(&lib.preview, s.language), String::new(), None);
+        b.label(x, y + 174, w, Kind::Text, file_name(&lib.preview, s.language));
+        let mut button = |dy, name, on, a| b.button(x, y + dy, w, name, on, Cmd::Library(a));
+        if lib.draft {
+            button(210, t("Lưu vào thư viện", "Save to library"), true, Save);
+            button(256, t("Hủy", "Cancel"), false, Cancel);
+        } else {
+            if lib.missing {
+                button(210, t("Chọn lại tệp", "Locate file"), true, Locate)
+            } else {
+                button(210, t("Dùng cho Nền Windows", "Use for Windows"), true, Apply(Target::Windows));
+                button(256, t("Dùng cho Nền WinApril", "Use for WinApril"), true, Apply(Target::WinApril));
+            }
+            button(320, t("Gỡ khỏi thư viện", "Remove from library"), false, Remove);
+        }
+    }
+    b.label(LEFT, y + 452, BODY, Kind::Text, lib.notice.clone());
+    b.label(
+        LEFT,
+        y + 480,
+        BODY,
+        Kind::Text,
+        t(
+            "Thư viện dùng tệp gốc. Gỡ khỏi thư viện vẫn giữ tệp và hình nền đang dùng.",
+            "The library references original files. Removal keeps files and active backgrounds.",
+        ),
+    );
 }

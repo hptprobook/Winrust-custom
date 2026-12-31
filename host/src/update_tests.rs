@@ -5,7 +5,7 @@ use std::cell::RefCell;
 #[derive(Default)]
 struct Mock {
     answers: RefCell<Vec<(u16, Option<String>, Vec<u8>)>>,
-    asked: RefCell<Vec<(String, Vec<String>, String)>>,
+    asked: RefCell<Vec<(String, Vec<String>)>>,
 }
 
 impl Mock {
@@ -17,14 +17,14 @@ impl Mock {
         self.answers.borrow_mut().push((302, Some(to.into()), Vec::new()));
         self
     }
-    fn authorised(&self, n: usize) -> bool {
-        self.asked.borrow()[n].1.iter().any(|h| h == "Authorization")
+    fn anonymous(&self) -> bool {
+        self.asked.borrow().iter().all(|a| a.1 == ["User-Agent", "Accept"])
     }
 }
 
 impl Http for Mock {
     fn send(&self, r: &Request, out: &mut dyn Write) -> Result<Response, String> {
-        self.asked.borrow_mut().push((r.url.into(), r.headers.iter().map(|h| h.0.to_string()).collect(), r.body.into()));
+        self.asked.borrow_mut().push((r.url.into(), r.headers.iter().map(|h| h.0.to_string()).collect()));
         if self.answers.borrow().is_empty() {
             return Err("offline".into());
         }
@@ -87,31 +87,40 @@ fn pre_releases_count_drafts_and_skipped_versions_do_not() {
 }
 
 #[test]
-fn the_token_stays_with_github_api() {
+fn questions_are_anonymous_and_stay_on_github() {
     let http = Mock::default().redirect("https://objects.githubusercontent.com/x?sig=1").then(200, b"[]");
-    assert_eq!(check(&http, "t0ken", "0.2.0", ""), Ok(None));
-    assert!(http.authorised(0));
-    assert!(!http.authorised(1));
+    assert_eq!(check(&http, "0.2.0", ""), Ok(None));
+    assert!(http.anonymous() && http.asked.borrow().len() == 2);
     for bad in ["https://evil.example/x", "http://github.com/x", "https://github.com@evil.example/"] {
         let http = Mock::default().redirect(bad).then(200, b"[]");
-        assert!(matches!(check(&http, "t", "0.2.0", ""), Err(Error::Answer(_))), "{bad}");
+        assert!(matches!(check(&http, "0.2.0", ""), Err(Error::Answer(_))), "{bad}");
         assert_eq!(http.asked.borrow().len(), 1);
     }
 }
 
 #[test]
-fn refusals_are_told_apart() {
-    for (code, error) in [(401, Error::SignIn), (404, Error::NoAccess), (403, Error::NoAccess)] {
-        assert_eq!(check(&Mock::default().then(code, b"{}"), "t", "0.2.0", ""), Err(error));
+fn a_rate_limit_is_told_apart() {
+    for code in [403, 429] {
+        assert_eq!(check(&Mock::default().then(code, b"{}"), "0.2.0", ""), Err(Error::Busy));
     }
-    assert!(matches!(check(&Mock::default(), "t", "0.2.0", ""), Err(Error::Network(_))));
+    assert!(matches!(check(&Mock::default().then(500, b""), "0.2.0", ""), Err(Error::Answer(_))));
+    assert!(matches!(check(&Mock::default(), "0.2.0", ""), Err(Error::Network(_))));
+    let target = temp("busy");
+    let http = Mock::default().then(200, sum(b"installer").as_bytes()).then(429, b"");
+    assert_eq!(download(&http, &offered(), &target, &|_| {}), Err(Error::Busy));
+    assert!(!target.exists() && !target.with_extension("part").exists());
 }
 
 #[test]
 fn only_a_matching_download_is_kept() {
     let target = temp("good");
     let http = Mock::default().then(200, sum(b"installer").as_bytes()).redirect("https://objects.githubusercontent.com/f").then(200, b"installer");
-    let hash = download(&http, "t", &offered(), &target).unwrap();
+    let mut release = offered();
+    release.size = 9;
+    let seen = RefCell::new(Vec::new());
+    let hash = download(&http, &release, &target, &|p| seen.borrow_mut().push(p)).unwrap();
+    assert_eq!(*seen.borrow(), [100]);
+    assert!(http.anonymous());
     assert_eq!(std::fs::read(&target).unwrap(), b"installer");
     assert_eq!(verify(&mut std::fs::File::open(&target).unwrap(), &hash), Ok(()));
     std::fs::remove_file(&target).unwrap();
@@ -125,12 +134,12 @@ fn a_checksum_failure_leaves_nothing_to_run() {
         let target = temp(name);
         std::fs::write(&target, b"an older download").unwrap();
         let http = Mock::default().then(status, sums.as_bytes()).then(200, b"installer");
-        assert!(download(&http, "t", &offered(), &target).is_err(), "{name}");
+        assert!(download(&http, &offered(), &target, &|_| {}).is_err(), "{name}");
         assert!(!target.exists() && !target.with_extension("part").exists(), "{name}");
     }
     let target = temp("cut");
     let http = Mock::default().then(200, sum(b"installer").as_bytes()).then(200, b"insta");
-    assert_eq!(download(&http, "t", &offered(), &target), Err(Error::Checksum));
+    assert_eq!(download(&http, &offered(), &target, &|_| {}), Err(Error::Checksum));
     assert!(!target.exists());
 }
 
@@ -141,40 +150,6 @@ fn checks_are_owed_at_start_and_daily() {
     assert!(!due(Some(now - INTERVAL + Duration::from_secs(1)), now));
     assert!(due(Some(now - INTERVAL), now));
     assert!(due(Some(now + Duration::from_secs(60)), now));
-}
-
-#[test]
-fn the_device_flow_signs_in_and_renews() {
-    let start = br#"{"device_code":"dc","user_code":"AB-12","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}"#;
-    let http = Mock::default()
-        .then(200, start)
-        .then(200, br#"{"error":"authorization_pending"}"#)
-        .then(200, br#"{"error":"slow_down"}"#)
-        .then(200, br#"{"access_token":"a1","refresh_token":"r1","expires_in":28800}"#)
-        .then(200, br#"{"access_token":"a2","refresh_token":"r2","expires_in":28800}"#)
-        .then(200, br#"{"error":"bad_refresh_token"}"#);
-    let code = device_start(&http, "Iv1.abc").unwrap();
-    assert_eq!(code.user_code, "AB-12");
-    assert!(device_poll(&http, "Iv1.abc", &code, 1000) == Ok(Poll::Pending));
-    assert!(device_poll(&http, "Iv1.abc", &code, 1000) == Ok(Poll::SlowDown));
-    let Ok(Poll::Done(token)) = device_poll(&http, "Iv1.abc", &code, 1000) else { panic!() };
-    assert!(!token.expired(1000) && token.expired(1000 + 28800));
-    assert!(Token::parse(&token.text()) == Some(token.clone()));
-    let renewed = refresh(&http, "Iv1.abc", &token, 2000).unwrap();
-    assert_eq!(renewed.access, "a2");
-    assert!(refresh(&http, "Iv1.abc", &renewed, 2000).is_err());
-    // nothing secret is ever sent, and no broad scope is asked for
-    assert!(http.asked.borrow().iter().all(|a| !a.2.contains("secret") && !a.2.contains("scope")));
-    assert!(http.asked.borrow()[1].2.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"));
-}
-
-#[test]
-fn a_denied_or_foreign_sign_in_fails() {
-    let code = DeviceCode { device_code: "d".into(), user_code: "U".into(), url: String::new(), expires_in: 1, interval: 1 };
-    assert!(device_poll(&Mock::default().then(200, br#"{"error":"access_denied"}"#), "id", &code, 0).is_err());
-    let foreign = br#"{"device_code":"d","user_code":"u","verification_uri":"https://evil.example"}"#;
-    assert!(device_start(&Mock::default().then(200, foreign), "id").is_err());
-    assert!(client_id_ok("Iv23liAbC") && !client_id_ok("a&b=c") && !client_id_ok(""));
 }
 
 #[test]

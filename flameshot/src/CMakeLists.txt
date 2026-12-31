@@ -81,6 +81,11 @@ if(FLAMESHOT_ICON)
   target_compile_definitions(flameshot PUBLIC FLAMESHOT_ICON="${FLAMESHOT_ICON}")
 endif()
 
+if (WIN32)
+    # a GUI program: starting a capture must not flash a console window
+    set_property(TARGET flameshot PROPERTY WIN32_EXECUTABLE true)
+endif ()
+
 if (WIN32 AND NOT WINAPRIL_MANAGED)
     add_executable(flameshot-cli)
     target_sources(
@@ -89,7 +94,6 @@ if (WIN32 AND NOT WINAPRIL_MANAGED)
         windows-cli.cpp)
     set_target_properties(flameshot-cli PROPERTIES OUTPUT_NAME "flameshot-cli")
     target_link_options(flameshot-cli PRIVATE /SUBSYSTEM:CONSOLE)
-    set_property(TARGET flameshot PROPERTY WIN32_EXECUTABLE true)
     # Getting error D8016 - /utf-8 automatically set by current cmake/msvc ?
     #if (MSVC)
     #    target_compile_options(flameshot PRIVATE /source-charset:utf-8)

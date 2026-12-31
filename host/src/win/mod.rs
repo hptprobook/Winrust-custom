@@ -1,4 +1,6 @@
 //! The host window: tray icon, shortcuts, timer, and what the WinApril windows ask for.
+mod display;
+mod library;
 
 mod frames;
 mod http;
@@ -11,6 +13,7 @@ mod update;
 mod video;
 
 use winapril::{
+    hotkey::Press,
     settings::{Background, Settings, Taskbar},
     text::Lang,
     ui::{Cmd, Page, Switch, Target, View},
@@ -59,6 +62,9 @@ fn quit_old_name() {
 
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|x| x == "--display-guard") {
+        return display::guard(&args);
+    }
     if args.first().map(String::as_str) != Some("--guard") {
         quit_old_name();
     }
@@ -84,6 +90,7 @@ pub fn run() {
         // the way out when something is stuck: end the host, then give Windows back
         Some("--restore") => {
             sys::kill_window_owner(sys::find_window(CLASS, None));
+            display::restore();
             suite::restore_shell(&paths);
             suite::restore_wallpaper(&paths);
             return;
@@ -104,12 +111,14 @@ pub fn run() {
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // left over from a host and guard that both died
+        display::restore();
+        display::init();
         if paths.shell_marker().exists() {
             suite::restore_shell(&paths);
         }
         let instance = GetModuleHandleW(std::ptr::null());
         let class = wide(CLASS);
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: class.as_ptr(), ..std::mem::zeroed() });
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, hIcon: sys::app_icon(SM_CXICON), lpszClassName: class.as_ptr(), ..std::mem::zeroed() });
         // a hidden top-level window (not message-only): the bar finds it, and it hears TaskbarCreated
         let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), instance, std::ptr::null());
         if hwnd.is_null() {
@@ -121,6 +130,7 @@ pub fn run() {
         let first = !paths.settings().exists();
         update::start(&paths.data, hwnd, UPDATE);
         SUITE.set(Some(Suite::new(paths)));
+        with(|s|library::init(&s.settings));
         tray(hwnd, NIM_ADD, None);
         let problems = with(|s| s.apply(hwnd)).unwrap_or_default();
         report(hwnd, &problems);
@@ -145,7 +155,7 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, balloon: Option<&str>) {
         data.uID = 1;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = TRAY;
-        data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        data.hIcon = sys::app_icon(SM_CXSMICON);
         fill(&mut data.szTip, "WinApril");
         if let Some(text) = balloon {
             data.uFlags |= NIF_INFO;
@@ -163,20 +173,20 @@ fn fill(target: &mut [u16], text: &str) {
     }
 }
 
-/// The client ID and skipped version the update jobs need, and the language.
-fn update_settings() -> Option<(String, String, Lang)> {
-    with(|s| (s.settings.github_client_id.clone(), s.settings.skipped_version.clone(), s.settings.language))
+/// The skipped version the update jobs need, and the language.
+fn update_settings() -> Option<(String, Lang)> {
+    with(|s| (s.settings.skipped_version.clone(), s.settings.language))
 }
 
 fn check_updates() {
-    if let Some((client, skipped, _)) = update_settings() {
-        update::check(&client, &skipped);
+    if let Some((skipped, _)) = update_settings() {
+        update::check(&skipped);
         refresh();
     }
 }
 
 fn update_news(hwnd: HWND) {
-    let Some((_, _, lang)) = update_settings() else { return };
+    let Some((_, lang)) = update_settings() else { return };
     for news in update::receive(lang) {
         match news {
             update::News::Nothing => {}
@@ -185,11 +195,6 @@ fn update_news(hwnd: HWND) {
                 UPDATE_BALLOON.set(true);
                 unsafe { tray(hwnd, NIM_MODIFY, Some(&text)) };
             }
-            update::News::ShowCode(code, url) => {
-                sys::copy_text(hwnd, &code);
-                sys::open_github(&url);
-            }
-            update::News::CheckNow => check_updates(),
             update::News::Install(path, hash) => {
                 // its own steps close this host
                 update::install(&path, &hash, lang);
@@ -197,18 +202,6 @@ fn update_news(hwnd: HWND) {
         }
     }
     refresh();
-}
-
-/// True when the user agreed and the offer is still the version they were asked about.
-fn confirm_update(lang: Lang) -> bool {
-    let Some(version) = update::offered_version() else { return false };
-    let text = wide(match lang {
-        Lang::Vi => format!("Tải và cài đặt WinApril {version}?\n\nBộ cài chỉ chạy khi SHA-256 khớp. WinApril sẽ đóng trong lúc cài."),
-        Lang::En => format!("Download and install WinApril {version}?\n\nThe installer only runs if its SHA-256 matches. WinApril closes while it installs."),
-    });
-    let title = wide("WinApril");
-    let yes = unsafe { MessageBoxW(panel::owner(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES };
-    yes && update::offered_version() == Some(version)
 }
 
 fn report(hwnd: HWND, problems: &[String]) {
@@ -223,6 +216,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         match message {
             WM_HOTKEY => match wp {
                 1 | 2 => capture(hwnd, wp == 2),
+                5=>command(Cmd::Display(winapril::profiles::Action::Apply),None),
+                6=>command(Cmd::Display(winapril::profiles::Action::Undo),None),
                 3 => command(Cmd::Pause(Target::Windows), None),
                 _ => open_panel(None),
             },
@@ -239,13 +234,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 _ => {}
             },
             UPDATE => update_news(hwnd),
+            WM_DISPLAYCHANGE => {
+                display::rescan();
+                refresh();
+            }
             WM_TIMER => {
+                if let Some(l)=with(|s|s.settings.language){display::tick(l)}
                 if update::owed() {
                     check_updates();
                 }
+                if update_settings().is_some_and(|(_, lang)| update::installer_gave_up(lang)) {
+                    refresh();
+                }
                 let problems = with(|s| {
                     if s.reload_if_changed() {
-                        return s.apply(hwnd);
+                        let problems = s.apply(hwnd);
+                        // a shortcut is being recorded: its keys must reach the panel
+                        if panel::recording() {
+                            Suite::unregister_hotkeys(hwnd);
+                        }
+                        return problems;
                     }
                     // Windows may have switched light/dark or battery saver
                     if !panel::busy() {
@@ -307,12 +315,15 @@ fn state() -> Option<panel::State> {
         };
         panel::State {
             view: View {
-                update: update::view(lang, &s.settings.github_client_id),
+                display:display::view(),
+                library:Default::default(),
+                update: update::view(lang),
                 settings: s.settings.clone(),
                 floating: shared("floating.txt"),
                 align_left: shared("align-left.txt"),
                 status,
                 problems: s.conflicts.clone(),
+                key_notice: s.key_notice.clone(),
                 editing_key: None,
             },
             colors: theme::current(&s.settings),
@@ -365,6 +376,7 @@ fn bar_option(name: &str, on: bool) {
 /// Registers the global shortcuts, or lets go of them while the user presses a new one.
 pub(crate) fn hotkeys(on: bool) {
     with(|s| {
+        s.key_notice.clear();
         if on {
             s.register_hotkeys(host());
         } else {
@@ -373,20 +385,37 @@ pub(crate) fn hotkeys(on: bool) {
     });
 }
 
-/// `text` None: the user cancelled.
-pub(crate) fn set_key(index: usize, text: Option<String>) {
-    match text {
-        Some(text) => change(|s| {
-            let slot = [&mut s.capture_key, &mut s.screen_key, &mut s.pause_key, &mut s.panel_key].into_iter().nth(index);
-            if let Some(slot) = slot {
-                *slot = text;
+/// A key pressed while shortcut `index` is recorded. True when the recording is over;
+/// otherwise the panel says why and waits for another key.
+pub(crate) fn record(index: usize, press: Press) -> bool {
+    let answer = with(|s| {
+        let lang = s.settings.language;
+        let refused = match press {
+            Press::Wait => return None,
+            Press::Cancel => Ok(false),
+            Press::Shortcut(text) => s.assign(host(), index, &text).map(|()| true),
+            Press::NeedsModifier(key) => Err(format!("{} {key}", lang.pick("Cần giữ Ctrl, Alt, Shift hoặc Win cùng phím", "Hold Ctrl, Alt, Shift or Win with"))),
+            Press::ReleasedEarly => Err(lang.pick("Chưa đổi phím: nhả PrtSc trước Ctrl/Alt/Shift/Win. Muốn PrtSc đơn, nhấn lại.", "Not changed: release PrtSc before Ctrl/Alt/Shift/Win. For PrtSc alone, press it again.").into()),
+            Press::Unsupported => Err(lang.pick("Phím này không dùng làm phím tắt được", "This key cannot be a shortcut").into()),
+        };
+        Some(match refused {
+            Ok(changed) => {
+                s.key_notice.clear();
+                Ok(changed)
             }
-        }),
-        None => {
-            hotkeys(true);
-            refresh();
-        }
+            Err(why) => {
+                s.key_notice = why;
+                Err(())
+            }
+        })
+    })
+    .flatten();
+    match answer {
+        Some(Ok(true)) => change(|_| {}),
+        Some(Ok(false)) => hotkeys(true),
+        _ => return false,
     }
+    true
 }
 
 /// The colours follow the slider before it is let go; the change is saved then.
@@ -410,6 +439,11 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
         }
     };
     match cmd {
+        Cmd::Library(a)=>library::action(a,&state.view.settings),
+        Cmd::Display(a) => {
+            display::action(a, lang);
+            refresh();
+        }
         Cmd::Accent(accent) => change(|s| s.accent = accent),
         Cmd::Mode => change(|s| s.mode = s.mode.next()),
         Cmd::Language => change(|s| s.language = if s.language == Lang::Vi { Lang::En } else { Lang::Vi }),
@@ -437,9 +471,17 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             }
         },
         Cmd::Capture(whole) => capture(host(), whole),
-        Cmd::ClearKey(index) => set_key(index, Some("none".into())),
+        Cmd::ClearKey(index) => {
+            with(|s| {
+                let done = s.assign(host(), index, "none");
+                s.key_notice = done.err().unwrap_or_default();
+            });
+            change(|_| {});
+        }
         Cmd::ResetKeys => change(|s| {
             let d = Settings::default();
+            s.gaming_key = d.gaming_key;
+            s.restore_key = d.restore_key;
             (s.capture_key, s.screen_key, s.pause_key, s.panel_key) = (d.capture_key, d.screen_key, d.pause_key, d.panel_key);
         }),
         Cmd::OpenExplorer => {
@@ -491,10 +533,8 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             check_updates();
         }
         Cmd::UpdateNow => {
-            if confirm_update(lang) {
-                update::download(&state.view.settings.github_client_id);
-                refresh();
-            }
+            update::download();
+            refresh();
         }
         Cmd::UpdateLater => {
             update::later();
@@ -509,23 +549,6 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             if let Some(url) = update::release_page() {
                 sys::open_github(&url);
             }
-        }
-        Cmd::SignIn => {
-            update::sign_in(&state.view.settings.github_client_id);
-            refresh();
-        }
-        Cmd::VerifyPage => {
-            if let Some(url) = update::verify_page() {
-                sys::open_github(&url);
-            }
-        }
-        Cmd::CancelSignIn => {
-            update::cancel();
-            refresh();
-        }
-        Cmd::SignOut => {
-            update::sign_out();
-            refresh();
         }
         Cmd::Exit => unsafe {
             DestroyWindow(host());

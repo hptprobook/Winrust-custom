@@ -33,6 +33,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 [target."cfg(windows)".dependencies]
 frame-widgets = { version = "3.8.0", path = "../widgets" }
 image = { version = "0.25.10", default-features = false, features = ["webp", "png"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 
 [build-dependencies]
 winresource = "0.1.34"

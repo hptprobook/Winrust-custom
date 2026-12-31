@@ -2,6 +2,8 @@
 # Install, upgrade and uninstall checks in Wine, inside the container kept by
 # `KEEP=1 build-installer.sh`. Never run against a real Windows desktop.
 # Usage: installer/test-installer.sh [container]
+# Copy an earlier release's installer to /work/old-setup.exe in the container to also check the
+# in-app update from it.
 set -euo pipefail
 name=${1:-winapril-installer}
 
@@ -12,7 +14,7 @@ run_key='HKCU\Software\Microsoft\Windows\CurrentVersion\Run'
 fail=0
 check() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; fail=1; fi; }
 not() { ! "$@"; }
-wineboot -i >/dev/null 2>&1; wineserver -w
+rm -rf "$WINEPREFIX" && wineboot -i >/dev/null 2>&1; wineserver -w
 users=$(ls -d $WINEPREFIX/drive_c/users/*/ | grep -v Public | head -1)
 data=$users/AppData/Roaming/WinApril
 menu="$users/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/WinApril"
@@ -70,6 +72,27 @@ check "program removed" not test -e "$app/WinApril.exe"
 check "autostart entry removed" not run_value
 check "settings kept" grep -q '^volume=37' "$data/settings.ini"
 check "user file kept" test -e "$app/my-file.txt"
+if [ -f /work/old-setup.exe ]; then
+  echo "== 5. in-app update from the earlier release"
+  app=$WINEPREFIX/drive_c/Apps/Update
+  setup=/work/old-setup.exe install '/DIR=C:\Apps\Update'; check "earlier release installed" test $? = 0
+  printf 'volume=37\r\nlanguage=en\r\ntaskbar=winapril\r\ngithub_client_id=Iv1.test\r\nskipped_version=0.3.0\r\n' > "$data/settings.ini"
+  echo not-a-token > "$data/github.dat"
+  (cd "$app" && wine WinApril.exe >/dev/null 2>&1 &); sleep 12
+  check "earlier app is running" running 'WinApril\.exe'
+  timeout 300 wine $setup /SILENT /SP- /NORESTART /WINAPRILUPDATE /LOG='Z:\work\update.log'; check "exit code 0, with no question left open" test $? = 0
+  sleep 15
+  check "earlier app was asked to close" grep -q 'asking the running app to close' /work/update.log
+  check "new files in place" diff -r -x "unins000.*" /work/payload/WinApril "$app"
+  check "WinApril opened again" running 'WinApril\.exe'
+  check "volume kept" grep -q '^volume=37' "$data/settings.ini"
+  check "language kept" grep -q '^language=en' "$data/settings.ini"
+  check "skipped version kept" grep -q '^skipped_version=0.3.0' "$data/settings.ini"
+  check "client ID dropped" not grep -q github_client_id "$data/settings.ini"
+  check "old sign-in file removed" not test -e "$data/github.dat"
+  uninstall "$app"
+  check "program removed" not test -e "$app/WinApril.exe"
+fi
 wineserver -k
 [ $fail = 0 ] && echo ALL PASS || echo SOME FAILED
 exit $fail

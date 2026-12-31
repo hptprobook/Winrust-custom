@@ -24,6 +24,7 @@ docker exec "$name" bash -c 'export DEBIAN_FRONTEND=noninteractive; dpkg --add-a
 docker cp "$work/$inno" "$name:/work/$inno"
 docker cp "$zip" "$name:/work/payload.zip"
 docker cp "$here/WinApril.iss" "$name:/work/WinApril.iss"
+docker cp "$here/../host/assets/winapril.ico" "$name:/work/winapril.ico"
 docker cp "$here/Vietnamese.isl" "$name:/work/Vietnamese.isl"
 docker exec "$name" bash -c 'set -e; cd /work; unzip -q payload.zip -d payload
   xvfb-run -a wine '"$inno"' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER "/DIR=C:\\inno"; wineserver -w

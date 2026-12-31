@@ -8,3 +8,5 @@ pub mod text;
 pub mod theme;
 pub mod ui;
 pub mod update;
+pub mod profiles;
+pub mod library;

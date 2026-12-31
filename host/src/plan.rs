@@ -48,6 +48,40 @@ pub fn panel_video(s: &Settings, suspended: bool, busy: bool) -> Option<(&str, b
     Some((path, s.winapril_paused || suspended || (busy && s.pause_fullscreen)))
 }
 
+/// What to do with the wallpaper engine, given the desktop window it has to draw in.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Gate {
+    /// WinApril's desktop is starting: an engine started now would draw under it.
+    Wait,
+    Run,
+    /// The desktop window changed (icons switched on or off, or it came back): start again in it.
+    Restart,
+}
+
+#[derive(Default)]
+pub struct EngineGate {
+    /// The desktop window the engine was started for; 0 = Explorer's.
+    target: isize,
+    waiting_since: Option<Instant>,
+}
+
+impl EngineGate {
+    /// After this long without its window, the wallpaper starts on Explorer's desktop.
+    pub const PATIENCE: Duration = Duration::from_secs(15);
+
+    /// `starting`: the icon desktop's process runs. `window`: its window, 0 while there is none.
+    pub fn step(&mut self, starting: bool, window: isize, now: Instant) -> Gate {
+        if starting && window == 0 {
+            if now.saturating_duration_since(*self.waiting_since.get_or_insert(now)) < Self::PATIENCE {
+                return Gate::Wait;
+            }
+        } else {
+            self.waiting_since = None;
+        }
+        if std::mem::replace(&mut self.target, window) == window { Gate::Run } else { Gate::Restart }
+    }
+}
+
 /// At most `LIMIT` restarts inside `WINDOW`; then the part stays off until the user restarts it.
 #[derive(Default)]
 pub struct Restarts {
@@ -109,6 +143,21 @@ mod tests {
         assert!(plan(&s, "c.json", false).engine.is_none(), "it never reaches the Windows desktop");
         s.winapril_background = Background::Live("page.html".into());
         assert_eq!(panel_video(&s, false, false), None);
+    }
+
+    #[test]
+    fn the_engine_waits_for_the_icon_desktop_and_follows_it() {
+        let mut gate = EngineGate::default();
+        let t = Instant::now();
+        assert_eq!(gate.step(false, 0, t), Gate::Run, "Explorer's desktop");
+        assert_eq!(gate.step(true, 0, t), Gate::Wait);
+        assert_eq!(gate.step(true, 0, t + Duration::from_secs(14)), Gate::Wait);
+        assert_eq!(gate.step(true, 7, t + Duration::from_secs(14)), Gate::Restart);
+        assert_eq!(gate.step(true, 7, t + Duration::from_secs(15)), Gate::Run);
+        assert_eq!(gate.step(true, 9, t + Duration::from_secs(16)), Gate::Restart, "the desktop came back");
+        assert_eq!(gate.step(false, 0, t + Duration::from_secs(17)), Gate::Restart, "icons off");
+        assert_eq!(gate.step(true, 0, t + Duration::from_secs(20)), Gate::Wait);
+        assert_eq!(gate.step(true, 0, t + Duration::from_secs(20) + EngineGate::PATIENCE), Gate::Run, "it never came");
     }
 
     #[test]

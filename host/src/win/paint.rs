@@ -26,6 +26,14 @@ thread_local! {
     static IMAGES: RefCell<HashMap<(String, u32), *mut GpImage>> = RefCell::new(HashMap::new());
 }
 
+pub fn clear_previews() {
+    IMAGES.with_borrow_mut(|cache|cache.retain(|(_,width),image|{
+        if *width!=640 {return true}
+        if !image.is_null(){unsafe{GdipDisposeImage(*image);}}
+        false
+    }));
+}
+
 fn image(path: &str, width: u32) -> *mut GpImage {
     IMAGES.with(|cache| {
         *cache.borrow_mut().entry((path.to_string(), width)).or_insert_with(|| unsafe {
@@ -126,6 +134,10 @@ impl Canvas {
     /// The picture covering `r`, cropped, within rounded corners.
     fn picture(&self, path: &str, width: u32, r: Rect, radius: i32) -> bool {
         let picture = image(path, width);
+        self.draw_picture(picture,r,radius)
+    }
+
+    fn draw_picture(&self,picture:*mut GpImage,r:Rect,radius:i32)->bool {
         if picture.is_null() {
             return false;
         }
@@ -260,6 +272,20 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                     if on || hovered {
                         canvas.stroke(r, r.w / 2, text, if on { 2.0 } else { 1.0 });
                     }
+                }
+                Kind::Thumbnail{selected,ready}=>{
+                    canvas.fill(r,12,argb(c.active,255));
+                    if ready {
+                        let h=super::library::bitmap(&item.sub);
+                        let mut bitmap=null_mut();
+                        if h!=0 && GdipCreateBitmapFromHBITMAP(h as _,null_mut(),&mut bitmap)==0 {
+                            canvas.draw_picture(bitmap.cast(),r,12);
+                            GdipDisposeImage(bitmap.cast());
+                        }
+                    }
+                    canvas.fill(inner(4,r.h-29,r.w-8,25),8,argb(c.bg,230));
+                    canvas.text(inner(10,r.h-29,r.w-20,25),&item.text,12.5,false,false,text);
+                    canvas.stroke(r,12,argb(if selected||hovered{c.accent}else{c.line},255),if selected{3.0}else{1.0});
                 }
                 Kind::Preview { target } => {
                     canvas.fill(r, 17, argb(c.active, 255));

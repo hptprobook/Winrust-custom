@@ -2,7 +2,7 @@
 
 WinApril is a combined work distributed under **GPL-3.0** (see `LICENSE`).
 It contains modified copies of the projects below. Their copyright and license
-notices stay in their source files and license files. No release has been made.
+notices stay in their source files and license files.
 
 | Part | Upstream project | Upstream commit | License | Folder |
 |---|---|---|---|---|
@@ -34,6 +34,8 @@ Because `engine/` is GPL-3.0-only, the combined work is GPL-3.0-only.
 - Microsoft WebView2 Loader (cross build only; Microsoft WebView2 SDK license).
 - LLVM libc++ and libunwind (cross build only; Apache-2.0 with LLVM exception).
 
-Before any distribution: provide the corresponding source (this tree, plus the Qt and
-libmpv sources), include the Qt, libmpv and WebView2 license texts, and review the
-licenses of the Cargo dependencies.
+See licenses/SOURCES.txt in the Windows package for the exact source revision,
+upstream sources and build instructions. Qt and libmpv are replaceable shared
+libraries. You may modify them and reverse engineer for debugging changes.
+The Windows package includes LGPL texts, WebView2 SDK terms and notices, and
+notices for Rust dependencies. Cargo.lock files identify the crate versions.

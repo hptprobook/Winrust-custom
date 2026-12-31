@@ -1,7 +1,7 @@
 ; WinApril installer (Inno Setup 6.7.4). Packs a finished dist folder; it does not build.
 ; Windows:  ISCC.exe /DPayload=C:\path\WinApril installer\WinApril.iss
 ; Linux:    installer/build-installer.sh <portable.zip>
-#define AppVersion "0.2.0"
+#define AppVersion "0.2.1"
 #ifndef Payload
   #define Payload "..\dist\WinApril"
 #endif
@@ -27,6 +27,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 ShowLanguageDialog=yes
+SetupIconFile=winapril.ico
 UninstallDisplayIcon={app}\WinApril.exe
 CloseApplications=yes
 RestartApplications=no
@@ -56,6 +57,8 @@ Name: "{autodesktop}\WinApril"; Filename: "{app}\WinApril.exe"; Tasks: desktopic
 
 [Run]
 Filename: "{app}\WinApril.exe"; Description: "{cm:LaunchProgram,WinApril}"; Flags: nowait postinstall skipifsilent; AfterInstall: ShowPanelOnFirstRun
+; the in-app update is silent: open WinApril again once it is installed
+Filename: "{app}\WinApril.exe"; Flags: nowait; Check: InAppUpdate
 
 [Code]
 const
@@ -63,6 +66,18 @@ const
 
 var
   WroteSettings: Boolean;
+  Stopped, Installed: Boolean;
+
+{ Set by WinApril itself when its Updates page starts this installer. }
+function InAppUpdate: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/WINAPRILUPDATE') = 0 then
+      Result := True;
+end;
 
 function SettingsPath: String;
 begin
@@ -171,12 +186,16 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  if not StopApp(ExpandConstant('{app}')) then
+  if StopApp(ExpandConstant('{app}')) then
+    Stopped := True
+  else
     Result := CustomMessage('StillRunning');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssPostInstall then
+    Installed := True;
   { The app owns the autostart entry and rewrites it from its settings, so both are written. }
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('autostart') and FreshSettings then
   begin
@@ -197,6 +216,15 @@ begin
     Sleep(2000);
     Exec(ExpandConstant('{app}\WinApril.exe'), '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, Code);
   end;
+end;
+
+{ An update that was cancelled or failed after closing WinApril starts the old one again. }
+procedure DeinitializeSetup;
+var
+  Code: Integer;
+begin
+  if InAppUpdate and Stopped and not Installed then
+    Exec(ExpandConstant('{app}\WinApril.exe'), '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

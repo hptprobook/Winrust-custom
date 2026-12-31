@@ -35,6 +35,8 @@ pub struct Settings {
     pub screen_key: String,
     pub pause_key: String,
     pub panel_key: String,
+    pub gaming_key: String,
+    pub restore_key: String,
     /// The Windows desktop, with either taskbar. A theme change never touches it.
     pub windows_background: Background,
     /// Behind the WinApril (WinRust) panels only.
@@ -55,8 +57,6 @@ pub struct Settings {
     pub pen_thickness: u8,
     /// Where screenshots are saved; empty = wherever the last one went.
     pub save_folder: String,
-    /// The GitHub App's public client ID; empty = the one built in, if any.
-    pub github_client_id: String,
     /// The one version the user does not want to hear about.
     pub skipped_version: String,
 }
@@ -71,6 +71,8 @@ impl Default for Settings {
             capture_key: "PrintScreen".into(),
             screen_key: "Ctrl+PrintScreen".into(),
             pause_key: "Ctrl+Shift+P".into(),
+            gaming_key: "none".into(),
+            restore_key: "none".into(),
             panel_key: "Ctrl+Shift+D".into(),
             windows_background: Background::Keep,
             winapril_background: Background::Keep,
@@ -88,7 +90,6 @@ impl Default for Settings {
             pen_color: 0xFF0000,
             pen_thickness: 3,
             save_folder: String::new(),
-            github_client_id: String::new(),
             skipped_version: String::new(),
         }
     }
@@ -136,6 +137,8 @@ impl Settings {
                 "capture_key" => s.capture_key = v.into(),
                 "screen_key" => s.screen_key = v.into(),
                 "pause_key" => s.pause_key = v.into(),
+                "gaming_key" => s.gaming_key = v.into(),
+                "restore_key" => s.restore_key = v.into(),
                 "panel_key" => s.panel_key = v.into(),
                 "winapril_paused" | "dragon_paused" => s.winapril_paused = flag(s.winapril_paused),
                 "accent" => s.accent = Accent::parse(v),
@@ -153,7 +156,6 @@ impl Settings {
                 "pen_color" => s.pen_color = parse_color(v).unwrap_or(s.pen_color),
                 "pen_thickness" => s.pen_thickness = v.parse().map_or(s.pen_thickness, |n: u8| n.clamp(1, MAX_THICKNESS)),
                 "save_folder" => s.save_folder = v.into(),
-                "github_client_id" => s.github_client_id = v.into(),
                 "skipped_version" => s.skipped_version = v.into(),
                 _ => {}
             }
@@ -178,12 +180,12 @@ impl Settings {
     pub fn text(&self) -> String {
         format!(
             "# WinApril\naccent={}\nmode={}\ntransparency={}\npause_fullscreen={}\npause_battery={}\n\
-             pause_saver={}\npause_key={}\npanel_key={}\nwinapril_paused={}\nlanguage={}\ntaskbar={}\ndesktop_icons={}\nautostart={}\n\
+             pause_saver={}\npause_key={}\npanel_key={}\ngaming_key={}\nrestore_key={}\nwinapril_paused={}\nlanguage={}\ntaskbar={}\ndesktop_icons={}\nautostart={}\n\
              # Keys: PrintScreen, Ctrl+Shift+A, F9 ... or none\ncapture_key={}\nscreen_key={}\n\
              # keep, image|<path> or live|<path>\nwindows_background={}\nwinapril_background={}\n\
              volume={}\nfps={}\npaused={}\n\
              # Screenshots: tool order (-name hides it), pen, save folder\ntoolbar={}\npen_color=#{:06X}\npen_thickness={}\nsave_folder={}\n\
-             # Updates: the GitHub App's client ID (not a secret)\ngithub_client_id={}\nskipped_version={}\n",
+             # Updates\nskipped_version={}\n",
             self.accent.code(),
             self.mode.code(),
             self.transparency,
@@ -192,6 +194,8 @@ impl Settings {
             self.pause_saver,
             self.pause_key,
             self.panel_key,
+            self.gaming_key,
+            self.restore_key,
             self.winapril_paused,
             self.language.code(),
             if self.taskbar == Taskbar::WinApril { "winapril" } else { "windows" },
@@ -208,7 +212,6 @@ impl Settings {
             self.pen_color,
             self.pen_thickness,
             self.save_folder,
-            self.github_client_id,
             self.skipped_version,
         )
     }
@@ -246,7 +249,7 @@ mod tests {
 
     #[test]
     fn capture_and_update_choices_are_kept() {
-        let mut s = Settings { pen_color: 0x00B050, pen_thickness: 12, save_folder: r"D:\Ảnh chụp".into(), github_client_id: "Iv1.a".into(), skipped_version: "0.3.0".into(), ..Settings::default() };
+        let mut s = Settings { pen_color: 0x00B050, pen_thickness: 12, save_folder: r"D:\Ảnh chụp".into(), skipped_version: "0.3.0".into(), ..Settings::default() };
         s.toolbar.shift(3, true);
         s.toolbar.flip(0);
         assert_eq!(Settings::parse(&s.text()), s);

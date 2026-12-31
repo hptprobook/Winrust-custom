@@ -160,21 +160,28 @@ pub fn list_top_level_shell_windows() -> (usize, Vec<(isize, String)>) {
     (state.total, state.matches)
 }
 
+/// The desktop window to draw in. WinApril's icon desktop is a second `Progman`, titled
+/// `rs-desktop`, lying over Explorer's: a wallpaper under Explorer's would never be seen.
+fn find_progman() -> Option<HWND> {
+    let class = to_wide_null("Progman");
+    let ours = to_wide_null("rs-desktop");
+    for title in [PCWSTR::from_raw(ours.as_ptr()), PCWSTR::null()] {
+        // SAFETY: both strings are NUL-terminated UTF-16 and live until the call returns.
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::from_raw(class.as_ptr()), title) }
+            && !hwnd.0.is_null()
+        {
+            return Some(hwnd);
+        }
+    }
+    None
+}
+
 /// Probes the current desktop window hierarchy without mutating Explorer state.
 pub fn inspect_desktop_hierarchy() -> Result<DesktopHierarchySnapshot> {
-    let progman_cls = to_wide_null("Progman");
     let defview_cls = to_wide_null("SHELLDLL_DefView");
     let workerw_cls = to_wide_null("WorkerW");
 
-    // SAFETY: `progman_cls` is NUL-terminated UTF-16.
-    let progman = match unsafe { FindWindowW(PCWSTR::from_raw(progman_cls.as_ptr()), None) } {
-        Ok(hwnd) if !hwnd.0.is_null() => hwnd,
-        Ok(_) => return Err(DesktopHostError::ProgmanNotFound),
-        Err(err) => {
-            tracing::debug!(error = %err, "FindWindowW(Progman) returned null/error");
-            return Err(DesktopHostError::ProgmanNotFound);
-        }
-    };
+    let progman = find_progman().ok_or(DesktopHostError::ProgmanNotFound)?;
 
     // SAFETY: `progman` is a valid HWND returned by `FindWindowW`.
     let progman_ex_style = unsafe { GetWindowLongPtrW(progman, GWL_EXSTYLE) } as u32;
@@ -229,13 +236,8 @@ pub fn inspect_desktop_hierarchy() -> Result<DesktopHierarchySnapshot> {
 /// Sends `0x052C` to `Progman` to ensure the wallpaper layer exists, then selects
 /// the best embedding target for the active Windows version (24H2 Raised Desktop or classic).
 pub fn probe_and_prepare_desktop() -> Result<DesktopEmbedTarget> {
-    let progman_cls = to_wide_null("Progman");
-    // SAFETY: `progman_cls` is NUL-terminated UTF-16.
-    let progman = unsafe { FindWindowW(PCWSTR::from_raw(progman_cls.as_ptr()), None) }
-        .map_err(|_| DesktopHostError::ProgmanNotFound)?;
-    if progman.0.is_null() {
-        return Err(DesktopHostError::ProgmanNotFound);
-    }
+    let progman = find_progman().ok_or(DesktopHostError::ProgmanNotFound)?;
+    tracing::info!(progman = format!("0x{:X}", progman.0 as usize), "desktop window chosen");
 
     let mut result: usize = 0;
     // SAFETY: Sending `0x052C` (`0xD, 0x1`) to `Progman` with a 1000ms timeout is the standard

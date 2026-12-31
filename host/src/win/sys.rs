@@ -2,9 +2,8 @@
 
 use std::{os::windows::ffi::OsStrExt, path::Path, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LocalFree},
-    Security::Cryptography::*,
-    System::{Com::*, DataExchange::*, JobObjects::*, Memory::*, Registry::*, Threading::*},
+    Foundation::{CloseHandle, HANDLE, HWND},
+    System::{Com::*, JobObjects::*, LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
     UI::{Controls::Dialogs::*, Shell::*, WindowsAndMessaging::*},
 };
 
@@ -45,6 +44,15 @@ pub fn window_pid(hwnd: HWND) -> u32 {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     pid
+}
+
+/// WinApril's own icon, from the exe, at the system's large (SM_CXICON) or small (SM_CXSMICON) size.
+pub fn app_icon(metric: SYSTEM_METRICS_INDEX) -> HICON {
+    // SAFETY: resource 1 of this module is the icon group; a shared icon needs no release
+    unsafe {
+        let size = GetSystemMetrics(metric);
+        LoadImageW(GetModuleHandleW(std::ptr::null()), std::ptr::without_provenance(1), IMAGE_ICON, size, size, LR_SHARED)
+    }
 }
 
 pub fn find_window(class: &str, title: Option<&str>) -> HWND {
@@ -181,53 +189,5 @@ pub fn open_github(url: &str) {
     if url.starts_with("https://github.com/") {
         let (verb, url) = (wide("open"), wide(url));
         unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
-    }
-}
-
-pub fn copy_text(owner: HWND, text: &str) {
-    const CF_UNICODETEXT: u32 = 13;
-    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    unsafe {
-        if OpenClipboard(owner) == 0 {
-            return;
-        }
-        EmptyClipboard();
-        let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
-        if !memory.is_null() {
-            let to = GlobalLock(memory);
-            if !to.is_null() {
-                std::ptr::copy_nonoverlapping(text.as_ptr(), to.cast(), text.len());
-                GlobalUnlock(memory);
-                SetClipboardData(CF_UNICODETEXT, memory);
-            }
-        }
-        CloseClipboard();
-    }
-}
-
-/// DPAPI: only this Windows user can read it back.
-pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
-    seal(data, true)
-}
-
-pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
-    seal(data, false)
-}
-
-fn seal(data: &[u8], protect: bool) -> Option<Vec<u8>> {
-    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
-    let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
-    unsafe {
-        let ok = if protect {
-            CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
-        } else {
-            CryptUnprotectData(&input, null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
-        };
-        if ok == 0 {
-            return None;
-        }
-        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(output.pbData.cast());
-        Some(result)
     }
 }
