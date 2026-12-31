@@ -111,6 +111,7 @@ pub(crate) unsafe fn spot(dc: HDC, cx: i32, cy: i32, c: u32) {
 pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
+    winrust_common::style::on_window(hwnd);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     // everything painting needs from the window state, copied out so nothing is borrowed while drawing

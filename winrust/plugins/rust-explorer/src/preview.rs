@@ -322,7 +322,7 @@ unsafe extern "system" fn popup_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         return DefWindowProcW(h, m, wp, lp);
     }
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let dc = BeginPaint(h, &mut ps);
+    let dc = BeginPaint(h, &mut ps); winrust_common::style::on_window(h);
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(h, &mut r);
     paint_preview(dc, BMP.get(), r.right, r.bottom, crate::ui::pal().bg);

@@ -95,6 +95,7 @@ unsafe fn click(hw: HWND, i: usize) {
 unsafe fn paint(hw: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(hw, &mut ps);
+    winrust_common::style::on_window(hw);
     SESSION.with_borrow(|slot | ST.with_borrow(|state|{
         let (Some(s), Some(st)) = (slot, state) else { return };
         let p = pal();

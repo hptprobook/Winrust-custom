@@ -6,6 +6,7 @@ thread_local! { pub(super) static CANVAS: RefCell<crate::surface::Surface> = Ref
 pub(super) unsafe fn paint(h: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(h, &mut ps);
+    winrust_common::style::on_window(h);
     let mut cr: RECT = zeroed();
     GetClientRect(h, &mut cr);
     let (cw, ch) = (cr.right, cr.bottom);

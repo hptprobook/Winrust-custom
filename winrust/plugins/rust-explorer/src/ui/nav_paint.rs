@@ -12,6 +12,7 @@ pub(crate) unsafe fn paint_nav(hwnd: HWND) {
     nav_scroll(hwnd, 0); // the window grew or a drive left: back inside the list
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
+    winrust_common::style::on_window(hwnd);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     thread_local!(static FRAME: BackBuffer = const { BackBuffer::new() });

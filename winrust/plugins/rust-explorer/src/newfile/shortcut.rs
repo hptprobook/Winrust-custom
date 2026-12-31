@@ -87,6 +87,7 @@ unsafe fn lay_of(win: HWND) -> Lay {
 unsafe fn paint(win: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(win, &mut ps);
+    winrust_common::style::on_window(win);
     let (rc, p) = (client(win), ui::pal());
     ui::fill(dc, rc, p.bg, 0);
     let l = lay(rc.right, rc.bottom);

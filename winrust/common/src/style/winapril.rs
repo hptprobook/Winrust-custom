@@ -1,7 +1,15 @@
 //! The theme WinApril's host writes to %ProgramData%\WinRust\winapril-theme.txt: finished colours, so every
 //! part of the suite shows the same look. Only a program the host started (`WINAPRIL_MANAGED`) follows it.
 use super::{Pal, Style, cache::Cached, rgb};
-use std::sync::{Mutex, OnceLock};
+use std::{
+    any::Any,
+    cell::RefCell,
+    sync::{Mutex, OnceLock},
+};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WinApril {
@@ -17,11 +25,40 @@ pub struct WinApril {
     pub dim: u32,
     /// How opaque the bar and the panels are, percent.
     pub alpha: u8,
+    /// Displays with an opacity of their own.
+    pub see: &'static [(&'static str, u8)],
     /// A picture under the panels' wash.
     pub backdrop: Option<&'static str>,
+    /// Displays that show something else, by device interface path in lower case.
+    pub own: &'static [(&'static str, Own)],
+}
+
+/// What one display's panels have behind them instead of the shared background.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Own {
+    Nothing,
+    Image(&'static str),
+    /// A video of its own: the frame memory with this number.
+    Frames(u32),
 }
 
 impl WinApril {
+    /// The picture and the video frames behind a panel on the display `screen`. 0 is the shared video.
+    pub fn behind(&self, screen: &str) -> (Option<&'static str>, Option<u32>) {
+        match self.own.iter().find(|(key, _)| *key == screen).map(|(_, own)| *own) {
+            None => (self.backdrop, Some(0)),
+            Some(Own::Nothing) => (None, None),
+            Some(Own::Image(path)) => (Some(path), None),
+            Some(Own::Frames(index)) => (None, Some(index)),
+        }
+    }
+}
+
+impl WinApril {
+    /// How opaque a panel on the display `screen` is.
+    pub fn alpha_on(&self, screen: &str) -> u8 {
+        self.see.iter().find(|(key, _)| *key == screen).map_or(self.alpha, |(_, alpha)| *alpha)
+    }
     pub fn pal(&self) -> Pal {
         Pal { bg: self.bg, line: self.line, hover: self.hover, active: self.active, accent: self.accent, text: self.text, dim: self.dim }
     }
@@ -53,7 +90,42 @@ pub fn parse(text: &str) -> Option<WinApril> {
         dim: color("dim")?,
         alpha: value("alpha")?.parse::<u8>().ok()?.clamp(40, 100),
         backdrop: value("backdrop").filter(|p| !p.is_empty()).map(intern),
+        own: intern_list(text.lines().filter_map(own_line).collect()),
+        see: intern_list(text.lines().filter_map(see_line).collect()),
     })
+}
+
+/// `on.<display>=none`, `=image|<path>` or `=frames|<number>`; anything else is skipped.
+fn own_line(line: &str) -> Option<(&'static str, Own)> {
+    let (key, value) = line.trim().strip_prefix("on.")?.split_once('=')?;
+    let own = match value.split_once('|') {
+        None if value == "none" => Own::Nothing,
+        Some(("image", path)) if !path.is_empty() => Own::Image(intern(path)),
+        Some(("frames", number)) => Own::Frames(number.parse().ok().filter(|&n| n < 16)?),
+        _ => return None,
+    };
+    Some((intern(&key.to_lowercase()), own))
+}
+
+/// `alpha.<display>=<percent>`.
+fn see_line(line: &str) -> Option<(&'static str, u8)> {
+    let (key, value) = line.trim().strip_prefix("alpha.")?.split_once('=')?;
+    Some((intern(&key.to_lowercase()), value.parse::<u8>().ok()?.clamp(40, 100)))
+}
+
+/// One leaked copy per distinct list, so `WinApril` stays `Copy`.
+fn intern_list<T: PartialEq + Send + Sync + 'static>(list: Vec<T>) -> &'static [T] {
+    static SEEN: Mutex<Vec<Box<dyn Any + Send>>> = Mutex::new(Vec::new());
+    if list.is_empty() {
+        return &[];
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = seen.iter().filter_map(|b| b.downcast_ref::<&'static [T]>()).find(|s| **s == list.as_slice()) {
+        return found;
+    }
+    let kept: &'static [T] = Box::leak(list.into_boxed_slice());
+    seen.push(Box::new(kept));
+    kept
 }
 
 /// One leaked copy per picture the user tried, so `WinApril` stays `Copy`.
@@ -80,6 +152,48 @@ pub fn current() -> Option<WinApril> {
         return None;
     }
     FILE.get(|t| t.and_then(parse))
+}
+
+thread_local! {
+    /// The display of the window this thread is painting; empty when all displays look alike.
+    static SCREEN: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Call when painting of `hwnd` starts, so that the backdrop is that of the display it is on.
+pub fn on_window(hwnd: HWND) {
+    let screen = match current() {
+        Some(theme) if !theme.own.is_empty() || !theme.see.is_empty() => screen_of(hwnd),
+        _ => String::new(),
+    };
+    SCREEN.set(screen);
+}
+
+/// The opacity for the window last named to `on_window`.
+pub fn opacity() -> Option<u8> {
+    current().map(|theme| SCREEN.with_borrow(|screen| theme.alpha_on(screen)))
+}
+
+/// The picture and video frames for the window last named to `on_window`.
+pub fn behind() -> (Option<&'static str>, Option<u32>) {
+    current().map_or((None, None), |theme| SCREEN.with_borrow(|screen| theme.behind(screen)))
+}
+
+/// The device interface path of the display under a window, as WinApril's host names it.
+fn screen_of(hwnd: HWND) -> String {
+    const INTERFACE_NAME: u32 = 1; // EDD_GET_DEVICE_INTERFACE_NAME
+    unsafe {
+        let mut monitor: MONITORINFOEXW = std::mem::zeroed();
+        monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let mut device: DISPLAY_DEVICEW = std::mem::zeroed();
+        device.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), (&raw mut monitor).cast()) == 0
+            || EnumDisplayDevicesW(monitor.szDevice.as_ptr(), 0, &mut device, INTERFACE_NAME) == 0
+        {
+            return String::new();
+        }
+        let length = device.DeviceID.iter().position(|&c| c == 0).unwrap_or(device.DeviceID.len());
+        String::from_utf16_lossy(&device.DeviceID[..length]).to_lowercase()
+    }
 }
 
 pub(super) fn invalidate() {
@@ -115,6 +229,23 @@ mod tests {
         assert_eq!(d.backdrop, None);
         assert_eq!(parse(&format!("{TEXT}backdrop=C:\\a b.png\n")).unwrap().backdrop, Some("C:\\a b.png"));
         assert_eq!(parse(&format!("{TEXT}backdrop=\n")).unwrap().backdrop, None);
+    }
+
+    #[test]
+    fn each_display_gets_its_own_line_and_the_rest_the_shared_picture() {
+        let d = parse(&format!("{TEXT}backdrop=C:\\s.png\non.\\\\?\\A=none\non.b=image|C:\\b.png\non.c=frames|2\non.d=junk\n")).unwrap();
+        assert_eq!(d.behind(""), (Some("C:\\s.png"), Some(0)));
+        assert_eq!(d.behind("\\\\?\\a"), (None, None));
+        assert_eq!(d.behind("b"), (Some("C:\\b.png"), None));
+        assert_eq!(d.behind("c"), (None, Some(2)));
+        assert_eq!(d.behind("d"), d.behind(""));
+    }
+
+    #[test]
+    fn each_display_can_be_see_through_differently() {
+        let d = parse(&format!("{TEXT}alpha.\\\\?\\A=60\nalpha.b=5\nalpha.c=junk\n")).unwrap();
+        assert_eq!(d.alpha, 93);
+        assert_eq!((d.alpha_on("\\\\?\\a"), d.alpha_on("b"), d.alpha_on("c"), d.alpha_on("")), (60, 40, 93, 93));
     }
 
     #[test]

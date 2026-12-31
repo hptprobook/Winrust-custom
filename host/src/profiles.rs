@@ -27,6 +27,12 @@ impl Mode {
     pub fn lower(&self, other: &Self) -> bool {
         self.n as u64 * (other.d as u64) < other.n as u64 * self.d as u64
     }
+    /// The same size at a refresh rate less than 0.01 Hz away: Windows and DXGI may write one
+    /// rate as different fractions. 59.94 and 60 Hz stay different.
+    pub fn same_timing(&self, other: &Self) -> bool {
+        let diff = (self.n as u128 * other.d as u128).abs_diff(other.n as u128 * self.d as u128);
+        (self.w, self.h) == (other.w, other.h) && diff * 100 < self.d as u128 * other.d as u128
+    }
     pub fn valid(&self) -> bool {
         self.w > 0 && self.h > 0 && self.n > 0 && self.d > 0
     }
@@ -98,13 +104,12 @@ impl Journal {
             kept: false,
         })
     }
+    /// The mode to put back, only while the displays still show what the switch made.
     pub fn restore(&self, current: &[Screen]) -> Option<&Mode> {
-        if current != self.after || self.before.len() != current.len() {
+        if self.before.len() != self.after.len() || !crate::switch::same_screens(&self.after, current) {
             return None;
         }
-        let mut expected = self.before.clone();
-        expected.get_mut(self.index)?.mode = current.get(self.index)?.mode.clone();
-        (expected == current).then(|| &self.before[self.index].mode)
+        Some(&self.before.get(self.index)?.mode)
     }
 }
 #[derive(Default)]
@@ -185,6 +190,18 @@ mod tests {
         assert_eq!(recovered.restore(&j.after), Some(&a));
     }
     #[test]
+    fn the_game_moves_between_profiles_without_losing_one() {
+        let mode = Mode { w: 1280, h: 960, n: 240, d: 1 };
+        let mut p = Presets::default();
+        assert_eq!(p.bound(), 1);
+        p.slots[0] = Preset { game: VALORANT.into(), auto: true, mode: mode.clone(), ..Preset::default() };
+        p.slots[2] = Preset { game: "other.exe".into(), ..Preset::default() };
+        assert_eq!(p.bound(), 0);
+        p.rebind(2);
+        assert_eq!((p.slots[2].game.as_str(), p.slots[2].auto), (VALORANT, false), "no saved mode there");
+        assert_eq!(p.slots[0].game, "other.exe");
+    }
+    #[test]
     fn process_edges() {
         let mut l = Lifetime::default();
         assert_eq!(
@@ -207,9 +224,15 @@ pub struct Presets {
 }
 #[derive(Default, Clone)]
 pub struct DisplayView {
-    pub monitor: String,
+    /// "Màn hình 1 · DISPLAY1" without the word: the number Windows gives it, 0 when there is none.
+    pub number: u32,
+    /// What the display shows now.
+    pub current: Mode,
+    /// The mode chosen in the dropdowns.
     pub mode: Mode,
-    pub preset: Preset,
+    pub presets: [Preset; 3],
+    /// Saved profiles that match what the display shows now.
+    pub active: [bool; 3],
     pub slot: usize,
     pub notice: String,
     pub seconds: Option<u64>,
@@ -228,4 +251,34 @@ pub enum Action {
     Auto,
     Scan,
     Valorant,
+    /// Choose a profile card.
+    Card(usize),
+    /// Which game switches the profile.
+    GameMenu,
+    /// Which profile the game switches to.
+    AutoSlot,
+}
+pub const VALORANT: &str = "VALORANT-Win64-Shipping.exe";
+
+impl Presets {
+    /// The profile the game row edits: the automatic one, else one with a game, else the second.
+    pub fn bound(&self) -> usize {
+        let with = |f: fn(&Preset) -> bool| self.slots.iter().position(f);
+        with(|p| p.auto && !p.game.is_empty()).or_else(|| with(|p| !p.game.is_empty())).unwrap_or(1)
+    }
+
+    /// Moves the game to another profile. A game already there comes back the other way, so nothing is lost.
+    /// Automatic switching stays on only if the new profile has a saved mode.
+    pub fn rebind(&mut self, to: usize) {
+        let from = self.bound();
+        if from == to || to >= self.slots.len() {
+            return;
+        }
+        let (game, auto) = (self.slots[from].game.clone(), self.slots[from].auto);
+        let (other, other_auto) = (self.slots[to].game.clone(), self.slots[to].auto);
+        self.slots[to].game = game;
+        self.slots[to].auto = auto && self.slots[to].mode.valid();
+        self.slots[from].game = other;
+        self.slots[from].auto = other_auto && self.slots[from].mode.valid();
+    }
 }

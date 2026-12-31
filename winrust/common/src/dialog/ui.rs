@@ -108,6 +108,7 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 if small == 0 && big == 0 { crate::icons::apply(h, 1); }
             }
             if st.colors.glass || st.colors.use_style_backdrop {
+                crate::style::on_window(h);
                 let bdc = GetDC(h);
                 st.backdrop = build_backdrop(bdc, &lo, st.colors, st.dpi);
                 ReleaseDC(h, bdc);
@@ -137,6 +138,7 @@ unsafe extern "system" fn dlg_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = zeroed();
                 let dc = BeginPaint(h, &mut ps);
+                crate::style::on_window(h);
                 if let Some(lo) = &st.lo {
                     paint_dialog_surface(dc, st.spec, lo, st.colors, st.dpi, false, 0, 0, st.backdrop.map(|b| b.0));
                 }

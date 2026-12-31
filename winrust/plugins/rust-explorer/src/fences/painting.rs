@@ -4,6 +4,7 @@ use super::*;
 /// it), text and icons opaque with a shadow, through the compositor.
 pub(crate) unsafe fn paint(h: HWND, i: usize) {
     unsafe {
+    winrust_common::style::on_window(h);
     let c = colors();
     let drag = SHEET_DRAG.lock().ok().and_then(|d| *d).filter(|d| d.dragging);
     let marquee = MARQUEE.lock().ok().and_then(|m| *m).filter(|m| m.fence == i);

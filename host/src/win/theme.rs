@@ -2,6 +2,7 @@
 
 use super::sys::wide;
 use winapril::{
+    displays::Panel,
     settings::{Background, Settings},
     theme::{Colors, colors},
 };
@@ -42,6 +43,11 @@ pub fn current(s: &Settings) -> Colors {
     colors(s.accent, s.mode.light(system_light()), s.transparency, power().saver)
 }
 
+/// The surfaces' opacity at `transparency`.
+pub fn alpha(s: &Settings, transparency: u8) -> u8 {
+    current(&Settings { transparency, ..s.clone() }).alpha
+}
+
 /// Writes the theme file when it differs and tells the running parts. False when it cannot be written.
 /// A full-screen program, a game or a presentation is in front.
 pub fn busy() -> bool {
@@ -49,7 +55,8 @@ pub fn busy() -> bool {
     unsafe { SHQueryUserNotificationState(&mut state) == 0 && [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&state) }
 }
 
-pub fn publish(s: &Settings) -> bool {
+/// `own`: the displays whose panels differ from the shared background.
+pub fn publish(s: &Settings, own: &[(String, Panel)], see_through: &[(String, u8)]) -> bool {
     let Some(root) = std::env::var_os("ProgramData") else { return false };
     let dir = PathBuf::from(root).join("WinRust");
     // the picture behind the WinRust panels; a video reaches them as frames (frames.rs)
@@ -57,7 +64,18 @@ pub fn publish(s: &Settings) -> bool {
         Background::Image(path) => path.as_str(),
         _ => "",
     };
-    let text = current(s).file(backdrop);
+    let mut text = current(s).file(backdrop);
+    for (key, panel) in own {
+        let value = match panel {
+            Panel::None => "none".into(),
+            Panel::Image(path) => format!("image|{path}"),
+            Panel::Frames(index) => format!("frames|{index}"),
+        };
+        text.push_str(&format!("on.{key}={value}\n"));
+    }
+    for (key, transparency) in see_through {
+        text.push_str(&format!("alpha.{key}={}\n", alpha(s, *transparency)));
+    }
     let target = dir.join("winapril-theme.txt");
     if std::fs::read_to_string(&target).is_ok_and(|old| old == text) {
         return true;

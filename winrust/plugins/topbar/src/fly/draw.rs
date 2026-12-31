@@ -104,6 +104,7 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
     let _t = crate::liquid::Span::new("panel-frame");
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hw, &mut ps);
+    winrust_common::style::on_window(hw);
     let mut cr: RECT = zeroed();
     GetClientRect(hw, &mut cr);
     if cr.right <= 0 || cr.bottom <= 0 { EndPaint(hw, &ps); return; }

@@ -87,6 +87,7 @@ impl Prompt<'_> {
     unsafe fn header(&self, h: HWND) {
         let mut ps = zeroed();
         let dc = BeginPaint(h, &mut ps);
+        winrust_common::style::on_window(h);
         let mut r = zeroed();
         GetClientRect(h, &mut r);
         fill(dc, r, pal().bg, 0);

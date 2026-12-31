@@ -143,6 +143,16 @@ pub fn colors(accent: Accent, light: bool, transparency: u8, battery_saver: bool
     }
 }
 
+/// The control panel itself: calm neutral surfaces, the accent only marks what is chosen or can be pressed.
+pub fn panel(c: Colors) -> Colors {
+    let (bg, side, card, line, hover, text, dim) = if c.light {
+        (0xFFFFFF, 0xFAFAFD, 0xFAFAFD, 0xC3C2D0, 0xF0EFF6, 0x1D2030, 0x525B70)
+    } else {
+        (0x16161D, 0x1C1C25, 0x21212B, 0x474758, 0x2D2D3A, 0xF5F5FA, 0xB9BDCC)
+    };
+    Colors { bg, side, card, line, hover, text, dim, active: mix(bg, c.accent, 0.12), ..c }
+}
+
 impl Colors {
     /// The file the parts read. `backdrop`: a picture behind the WinRust panels, "" for none.
     pub fn file(&self, backdrop: &str) -> String {
@@ -198,6 +208,19 @@ mod tests {
                 }
                 assert!(contrast(c.accent, c.bg) >= 3.0, "{accent:?} {light} accent");
                 assert!(contrast(c.on_accent, c.accent) >= 4.5, "{accent:?} {light} button");
+            }
+        }
+    }
+
+    #[test]
+    fn the_panel_is_readable_in_both_modes() {
+        for accent in ACCENTS {
+            for light in [false, true] {
+                let c = panel(colors(accent, light, 0, false));
+                for surface in [c.bg, c.side, c.card, c.hover, c.active] {
+                    assert!(contrast(c.text, surface) >= 4.5 && contrast(c.dim, surface) >= 4.5, "{accent:?} {light}");
+                    assert!(contrast(c.accent, surface) >= 3.0, "{accent:?} {light} accent on {surface:06X}");
+                }
             }
         }
     }

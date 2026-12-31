@@ -2,203 +2,23 @@
 use super::{panel, sys, wide};
 use std::{
     fs,
-    process::Command,
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
-use winapril::{profiles::*, text::Lang};
-use windows::Win32::{
-    Devices::Display::*,
-    Graphics::Dxgi::{Common::*, *},
-};
+use winapril::{profiles::*, switch, text::Lang};
 use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*};
-const LOG: &str = "display-session.json";
-fn string(s: &[u16]) -> String {
+pub(super) const LOG: &str = "display-session.json";
+pub use super::switch::{restore, screens};
+use super::switch::{start, supported};
+pub(super) fn string(s: &[u16]) -> String {
     String::from_utf16_lossy(s.split(|x| *x == 0).next().unwrap_or_default())
 }
-struct Snapshot {
-    paths: Vec<DISPLAYCONFIG_PATH_INFO>,
-    modes: Vec<DISPLAYCONFIG_MODE_INFO>,
-    screens: Vec<Screen>,
-}
-fn snapshot() -> Option<Snapshot> {
-    unsafe {
-        let (mut n, mut m) = (0, 0);
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n, &mut m)
-            .ok()
-            .ok()?;
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); m as usize];
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut n,
-            paths.as_mut_ptr(),
-            &mut m,
-            modes.as_mut_ptr(),
-            None,
-        )
-        .ok()
-        .ok()?;
-        paths.truncate(n as usize);
-        modes.truncate(m as usize);
-        let mut screens = vec![];
-        for p in &paths {
-            let t = p.targetInfo;
-            let s = p.sourceInfo;
-            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
-            target.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-                size: size_of_val(&target) as _,
-                adapterId: t.adapterId,
-                id: t.id,
-            };
-            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of_val(&source) as _,
-                adapterId: s.adapterId,
-                id: s.id,
-            };
-            if DisplayConfigGetDeviceInfo(&mut target.header) != 0
-                || DisplayConfigGetDeviceInfo(&mut source.header) != 0
-            {
-                return None;
-            }
-            let path = string(&target.monitorDevicePath);
-            if path.is_empty() {
-                return None;
-            }
-            let a = t.adapterId;
-            let id = format!("{path}|{}:{}:{}", a.HighPart, a.LowPart, t.id);
-            let name = string(&source.viewGdiDeviceName);
-            let sm = modes
-                .get(s.Anonymous.modeInfoIdx as usize)?
-                .Anonymous
-                .sourceMode;
-            let r = modes
-                .get(t.Anonymous.modeInfoIdx as usize)?
-                .Anonymous
-                .targetMode
-                .targetVideoSignalInfo
-                .vSyncFreq;
-            screens.push(Screen {
-                id,
-                name,
-                x: sm.position.x,
-                y: sm.position.y,
-                rotation: t.rotation.0,
-                scaling: t.scaling.0,
-                mode: Mode {
-                    w: sm.width,
-                    h: sm.height,
-                    n: r.Numerator,
-                    d: r.Denominator,
-                }
-                .normalized(),
-            });
-        }
-        Some(Snapshot {
-            paths,
-            modes,
-            screens,
-        })
-    }
-}
-fn supported(name: &str) -> Option<Vec<Mode>> {
-    unsafe {
-        let f: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        for i in 0..64 {
-            let a = f.EnumAdapters1(i).ok()?;
-            for j in 0..64 {
-                let Ok(o) = a.EnumOutputs(j) else { break };
-                if string(&o.GetDesc().ok()?.DeviceName) != name {
-                    continue;
-                }
-                let mut n = 0;
-                let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-                o.GetDisplayModeList(fmt, DXGI_ENUM_MODES_SCALING, &mut n, None)
-                    .ok()?;
-                let mut v = vec![DXGI_MODE_DESC::default(); n as usize];
-                o.GetDisplayModeList(fmt, DXGI_ENUM_MODES_SCALING, &mut n, Some(v.as_mut_ptr()))
-                    .ok()?;
-                let mut list: Vec<_> = v
-                    .into_iter()
-                    .take(n as usize)
-                    .filter(|x| x.ScanlineOrdering.0 <= 1)
-                    .map(|x| {
-                        Mode {
-                            w: x.Width,
-                            h: x.Height,
-                            n: x.RefreshRate.Numerator,
-                            d: x.RefreshRate.Denominator,
-                        }
-                        .normalized()
-                    })
-                    .filter(Mode::valid)
-                    .collect();
-                list.sort_by(|a, b| {
-                    (a.w, a.h)
-                        .cmp(&(b.w, b.h))
-                        .then_with(|| (a.n as u64 * b.d as u64).cmp(&(b.n as u64 * a.d as u64)))
-                });
-                list.dedup();
-                return Some(list);
-            }
-        }
-        None
-    }
-}
-fn set(mut snap: Snapshot, i: usize, m: &Mode, apply: bool) -> bool {
-    unsafe {
-        let Some(p) = snap.paths.get_mut(i) else {
-            return false;
-        };
-        let Some(src) = snap
-            .modes
-            .get_mut(p.sourceInfo.Anonymous.modeInfoIdx as usize)
-        else {
-            return false;
-        };
-        src.Anonymous.sourceMode.width = m.w;
-        src.Anonymous.sourceMode.height = m.h;
-        // Let Windows find a supported target timing. Never synthesize a custom timing.
-        p.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
-        p.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
-            Numerator: m.n,
-            Denominator: m.d,
-        };
-        let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | if apply { SDC_APPLY } else { SDC_VALIDATE };
-        SetDisplayConfig(Some(&snap.paths), Some(&snap.modes), flags) == 0
-    }
-}
-fn journal() -> Option<Journal> {
+pub(super) fn journal() -> Option<Journal> {
     serde_json::from_slice(&fs::read(file(LOG)).ok()?).ok()
 }
-fn clear(token: &str) {
+pub(super) fn clear(token: &str) {
     if journal().is_some_and(|j| j.token == token) {
         let _ = fs::remove_file(file(LOG));
     }
-}
-pub fn restore() -> bool {
-    let Some(j) = journal() else {
-        return !file(LOG).exists();
-    };
-    let Some(s) = snapshot() else { return false };
-    let Some(m) = j.restore(&s.screens) else {
-        clear(&j.token);
-        return s.screens == j.before;
-    };
-    if !m.valid() || !set(s, j.index, m, false) {
-        return false;
-    }
-    let Some(s) = snapshot().filter(|s| s.screens == j.after) else {
-        return false;
-    };
-    if !set(s, j.index, m, true) || !snapshot().is_some_and(|s| s.screens == j.before) {
-        return false;
-    }
-    clear(&j.token);
-    true
 }
 pub fn guard(args: &[String]) {
     unsafe {
@@ -225,21 +45,11 @@ pub fn guard(args: &[String]) {
                     x.token == *token && must_restore(x.kept, alive, start.elapsed())
                 })
             {
-                restore();
+                let _ = restore();
                 break;
             }
         }
         let _ = CloseHandle(h);
-    }
-}
-fn ask(text: &str) -> bool {
-    unsafe {
-        MessageBoxW(
-            panel::owner(),
-            wide(text).as_ptr(),
-            wide("WinApril • Gaming Display").as_ptr(),
-            MB_YESNO | MB_DEFBUTTON2 | MB_TOPMOST | MB_ICONQUESTION,
-        ) == IDYES
     }
 }
 use std::cell::RefCell;
@@ -270,7 +80,7 @@ pub fn init() {
 }
 impl State {
     fn scan(&mut self) {
-        self.screens = snapshot().map(|s| s.screens).unwrap_or_default();
+        self.screens = screens();
         if self.screens.iter().enumerate().any(|(i, x)| {
             self.screens[..i]
                 .iter()
@@ -290,24 +100,98 @@ impl State {
         self.mode = Mode::default();
         if let Some(x) = self.screens.get(self.i) {
             self.list = supported(&x.name).unwrap_or_default();
-            self.mode = x.mode.clone();
+            self.mode = listed(&self.list, &x.mode).unwrap_or_else(|| x.mode.clone());
         }
     }
 }
+/// The mode list's own entry for a mode, which Windows may write as another fraction.
+fn listed(list: &[Mode], mode: &Mode) -> Option<Mode> {
+    let exact = list.iter().find(|m| *m == mode);
+    exact.or_else(|| list.iter().find(|m| m.same_timing(mode))).cloned()
+}
 pub fn view() -> DisplayView {
-    STATE.with_borrow(|s| DisplayView {
-        monitor: s
-            .screens
-            .get(s.i)
-            .map(|x| format!("{}   {} × {}   {}", x.name, x.mode.w, x.mode.h, x.mode.hz()))
-            .unwrap_or_default(),
-        mode: s.mode.clone(),
-        slot: s.profiles.selected,
-        preset: s.profiles.slots[s.profiles.selected].clone(),
-        notice: s.notice.clone(),
-        seconds: s
-            .deadline
-            .map(|x| x.saturating_duration_since(Instant::now()).as_secs() + 1),
+    STATE.with_borrow(|s| {
+        let screen = s.screens.get(s.i);
+        let current = screen.map(|x| x.mode.clone()).unwrap_or_default();
+        let shows = |p: &Preset| {
+            screen.is_some_and(|x| p.mode.valid() && p.mode.same_timing(&x.mode) && switch::device(&p.id) == switch::device(&x.id))
+        };
+        DisplayView {
+            number: screen.map_or(0, |x| x.name.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)),
+            current,
+            mode: s.mode.clone(),
+            slot: s.profiles.selected,
+            presets: s.profiles.slots.clone(),
+            active: std::array::from_fn(|i| shows(&s.profiles.slots[i])),
+            notice: s.notice.clone(),
+            seconds: s.deadline.map(|x| x.saturating_duration_since(Instant::now()).as_secs() + 1),
+        }
+    })
+}
+/// Chooses a profile card and shows its saved mode in the lists, when its display is connected.
+fn card(slot: usize, l: Lang) {
+    STATE.with_borrow_mut(|s| {
+        s.notice.clear();
+        let old = s.profiles.selected;
+        s.profiles.selected = slot.min(2);
+        if write(&file(STORE), &s.profiles).is_err() {
+            s.profiles.selected = old;
+            s.notice = l.pick("Không lưu được", "Save failed").into();
+            return;
+        }
+        let p = s.profiles.slots[s.profiles.selected].clone();
+        if let Some(i) = s.screens.iter().position(|x| p.mode.valid() && switch::device(&x.id) == switch::device(&p.id)) {
+            s.i = i;
+            s.select();
+            if let Some(m) = listed(&s.list, &p.mode) {
+                s.mode = m;
+            }
+        }
+    })
+}
+/// The list beside the game row: VALORANT or another program.
+fn game_menu(l: Lang) {
+    let labels = ["VALORANT".to_string(), l.pick("Chọn trò chơi khác…", "Choose another game…").to_string()];
+    match choose(&labels, usize::MAX) {
+        Some(0) => bound_action(Action::Valorant, l),
+        Some(_) => bound_action(Action::Game, l),
+        None => {}
+    }
+}
+/// Runs a game-row action on the profile the row shows.
+fn bound_action(a: Action, l: Lang) {
+    let (slot, selected) = STATE.with_borrow(|s| (s.profiles.bound(), s.profiles.selected));
+    STATE.with_borrow_mut(|s| {
+        s.profiles.selected = slot;
+        // switching on with no game yet means the one named on the row
+        if a == Action::Auto && s.profiles.slots[slot].game.is_empty() {
+            s.profiles.slots[slot].game = winapril::profiles::VALORANT.into();
+        }
+    });
+    action(a, l);
+    STATE.with_borrow_mut(|s| {
+        s.profiles.selected = selected;
+        if write(&file(STORE), &s.profiles).is_err() {
+            s.notice = l.pick("Không lưu được", "Save failed").into();
+        }
+    });
+}
+fn auto_slot(l: Lang) {
+    let labels = [l.pick("Mặc định", "Default"), l.pick("Thi đấu", "Competitive"), l.pick("Tiết kiệm", "Saving")].map(String::from);
+    let bound = STATE.with_borrow(|s| s.profiles.bound());
+    let Some(to) = choose(&labels, bound) else { return };
+    STATE.with_borrow_mut(|s| {
+        if s.owner.is_some() {
+            s.notice = l.pick("Khôi phục màn hình trước khi sửa cấu hình đang chạy", "Restore before editing the active game profile").into();
+            return;
+        }
+        let old = s.profiles.clone();
+        s.profiles.rebind(to);
+        s.edges = Default::default();
+        if write(&file(STORE), &s.profiles).is_err() {
+            s.profiles = old;
+            s.notice = l.pick("Không lưu được", "Save failed").into();
+        }
     })
 }
 fn choose(labels: &[String], selected: usize) -> Option<usize> {
@@ -360,7 +244,7 @@ fn pick(a: Action) {
         Action::Monitor => (
             screens
                 .iter()
-                .map(|s| format!("{}   {} × {}   {}", s.name, s.mode.w, s.mode.h, s.mode.hz()))
+                .map(|s| format!("{}   {} × {}   {}", s.name.trim_start_matches(r"\\.\"), s.mode.w, s.mode.h, s.mode.hz()))
                 .collect(),
             index,
         ),
@@ -431,143 +315,62 @@ fn pick(a: Action) {
         }
     })
 }
-fn start(p: Preset, lang: Lang) -> Option<Instant> {
-    if file(LOG).exists() {
-        return None;
-    }
-    let snap = snapshot()?;
-    let i = snap.screens.iter().position(|x| x.id == p.id).or_else(|| {
-        // Adapter LUIDs can change after reboot. Require exactly one device path match.
-        let (path, _) = p.id.rsplit_once('|')?;
-        let mut matches = snap
-            .screens
-            .iter()
-            .enumerate()
-            .filter(|(_, x)| x.id.rsplit_once('|').is_some_and(|(v, _)| v == path));
-        let (i, _) = matches.next()?;
-        matches.next().is_none().then_some(i)
-    })?;
-    let screen = &snap.screens[i];
-    let list = supported(&screen.name)?;
-    if p.mode.lower(&screen.mode)
-        && !ask(&format!(
-            "{} {} → {}?",
-            lang.pick("Giảm tần số", "Lower refresh rate"),
-            screen.mode.hz(),
-            p.mode.hz()
-        ))
-    {
-        return None;
-    }
-    let token = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_nanos()
-    );
-    let j = Journal::prepare(
-        snap.screens.clone(),
-        i,
-        p.mode.clone(),
-        &list,
-        token.clone(),
-    )?;
-    if !set(snap, i, &p.mode, false) || file(LOG).exists() {
-        return None;
-    }
-    write(&file(LOG), &j).ok()?;
-    let ready = file("display-ready");
-    let armed = || -> Option<Instant> {
-        let mut child = Command::new(std::env::current_exe().ok()?)
-            .args(["--display-guard", &std::process::id().to_string(), &token])
-            .spawn()
-            .ok()?;
-        for _ in 0..100 {
-            if fs::read_to_string(&ready).ok().as_ref() == Some(&token) {
-                let _ = fs::remove_file(&ready);
-                let fresh = snapshot()?;
-                if fresh.screens != j.before || child.try_wait().ok()?.is_some() {
-                    return None;
-                }
-                let deadline = Instant::now() + Duration::from_secs(15);
-                if !set(fresh, i, &p.mode, true) {
-                    return None;
-                }
-                let actual = snapshot()?;
-                if actual.screens != j.after {
-                    // Roll back a driver substitution only within this synchronous transaction.
-                    if actual.screens.len() == j.before.len()
-                        && actual
-                            .screens
-                            .iter()
-                            .zip(&j.before)
-                            .all(|(a, b)| a.id == b.id)
-                        && set(snapshot()?, i, &j.before[i].mode, false)
-                    {
-                        set(actual, i, &j.before[i].mode, true);
-                    }
-                    return None;
-                }
-                return Some(deadline);
-            }
-            thread::sleep(Duration::from_millis(20))
-        }
-        None
-    };
-    let result = armed();
-    if result.is_none() {
-        restore();
-    }
-    result
-}
 fn notice(text: &str) {
     STATE.with_borrow_mut(|s| s.notice = text.into())
 }
 fn apply(slot: usize, game: bool, l: Lang) {
     let p = STATE.with_borrow(|s| s.profiles.slots[slot].clone());
-    if let Some(end) = start(p, l) {
-        STATE.with_borrow_mut(|s| {
-            s.deadline = Some(end);
-            s.owner = game.then_some(slot);
-            s.notice.clear();
-            s.scan()
-        });
-        super::open_panel(Some(winapril::ui::Page::Gaming));
-    } else {
-        let msg = l.pick(
-            "Không đổi được. Kiểm tra cấu hình hoặc khôi phục trước.",
-            "Cannot switch. Check the preset or restore first.",
-        );
-        notice(msg);
-        super::report(super::host(), &[msg.into()]);
+    match start(&p, l) {
+        Ok(end) => {
+            STATE.with_borrow_mut(|s| {
+                s.deadline = Some(end);
+                s.owner = game.then_some(slot);
+                s.notice.clear();
+                s.scan()
+            });
+            super::open_panel(Some(winapril::ui::Page::Gaming));
+        }
+        Err(stage) => {
+            let msg = stage.message(l);
+            STATE.with_borrow_mut(State::scan);
+            notice(&msg);
+            if stage.is_error() {
+                super::report(super::host(), &[msg]);
+            }
+        }
     }
 }
 pub fn action(a: Action, l: Lang) {
     use Action::*;
+    match a {
+        Card(i) => return card(i, l),
+        GameMenu => return game_menu(l),
+        AutoSlot => return auto_slot(l),
+        // the switch on the game row, not the chosen card
+        Auto if STATE.with_borrow(|s| s.profiles.selected != s.profiles.bound()) => return bound_action(Auto, l),
+        _ => {}
+    }
     let slot = STATE.with_borrow(|s| s.profiles.selected);
     if a == Apply {
         return apply(slot, false, l);
     }
     if a == Undo {
-        let ok = restore();
+        let done = restore();
         STATE.with_borrow_mut(|s| {
             s.deadline = None;
             s.owner = None;
             s.scan()
         });
-        return notice(if ok {
-            l.pick("Đã khôi phục", "Restored")
-        } else {
-            l.pick("Không thể khôi phục an toàn", "Could not safely restore")
+        return notice(&match done {
+            Ok(()) => l.pick("Đã khôi phục", "Restored").into(),
+            Err(stage) => stage.message(l),
         });
     }
     if a == Keep {
         if let Some(mut j) = journal().filter(|j| {
             !j.kept
                 && STATE.with_borrow(|s| s.deadline.is_some_and(|t| Instant::now() < t))
-                && snapshot().is_some_and(|s| s.screens == j.after)
+                && switch::same_screens(&j.after, &screens())
         }) {
             j.kept = true;
             if write(&file(LOG), &j).is_ok() {
@@ -618,9 +421,9 @@ pub fn action(a: Action, l: Lang) {
         let p = &mut s.profiles.slots[slot];
         match a {
             Scan => s.scan(),
-            Save if s.list.contains(&s.mode) => {
+            Save if s.i < s.screens.len() && listed(&s.list, &s.mode).is_some() => {
                 p.id = s.screens[s.i].id.clone();
-                p.mode = s.mode.clone()
+                p.mode = listed(&s.list, &s.mode).unwrap_or_default()
             }
             Game | Valorant => {
                 p.game = if a == Valorant {

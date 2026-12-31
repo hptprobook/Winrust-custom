@@ -90,6 +90,7 @@ unsafe fn draw(dc: HDC, cr: RECT, c: &mut Ch) {
 pub(super) unsafe fn paint(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(h, &mut ps);
+    winrust_common::style::on_window(h);
     let cr = client(h);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);

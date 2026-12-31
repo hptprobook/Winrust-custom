@@ -94,6 +94,7 @@ pub(crate) fn show(h: HWND, i: usize) {
 /// following the bar, the glass state can flip on any tick when the bar crosses 100 %, and reapplying is two
 /// attribute calls per fence per tick. Reading the choice here does no file IO (memory after its one load).
 pub(crate) fn apply_opacity(hwnd: HWND) {
+    winrust_common::style::on_window(hwnd);
     let glass = fence_blur_enabled(fence_opacity_setting(), style::bar_opacity());
     // Windows 11 rounds the window like the body's painted corners, or the blur would show square ones; 1 = square
     let corner: i32 = if glass { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };

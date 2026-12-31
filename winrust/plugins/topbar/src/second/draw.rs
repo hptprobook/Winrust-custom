@@ -10,6 +10,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     }
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
+    winrust_common::style::on_window(hwnd);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     if cr.right <= 0 || cr.bottom <= 0 {

@@ -137,27 +137,72 @@ fn bitmap_ready(c: &Cache, p: &str) -> bool {
         .and_then(Option::as_ref)
         .is_some_and(|b| b.0 != 0)
 }
+/// The media of a library card, for dropping it onto a display.
+pub fn media_at(index: usize) -> Option<winapril::settings::Background> {
+    DATA.with_borrow(|d| d.as_ref()?.0.entries.get(index).filter(|p| plausible(p)).and_then(|p| media(p)))
+}
+thread_local! {static POSTERS:RefCell<HashMap<String,Bitmap>>=RefCell::new(HashMap::new());}
+/// A video's still picture as the shell knows it, read once; 0 when it has none.
+pub fn poster(path: &str) -> isize {
+    POSTERS.with_borrow_mut(|p| {
+        if p.len() > 16 {
+            p.clear();
+        }
+        p.entry(path.to_string()).or_insert_with(|| thumbnail(path).unwrap_or(Bitmap(0))).0
+    })
+}
+fn note(text: &str) {
+    DATA.with_borrow_mut(|data| {
+        if let Some((_, s)) = data {
+            s.notice = text.into()
+        }
+    });
+    super::refresh()
+}
+
+/// Saves a whole selection in one write. No background changes.
+fn add_all(files: &[String], l: winapril::text::Lang) {
+    DATA.with_borrow_mut(|data| {
+        let Some((m, s)) = data else { return };
+        s.cancel();
+        let mut next = m.clone();
+        let batch = next.add_all(files);
+        if batch.added > 0 && write(&file(STORE), &next).is_err() {
+            s.notice = l.pick("Không lưu được thư viện", "Cannot save library").into();
+            return;
+        }
+        if batch.added > 0 {
+            s.page = m.entries.len() / 6;
+            s.selected = None;
+        }
+        *m = next;
+        s.notice = batch.message(l);
+    });
+    super::refresh()
+}
+
 pub fn action(a: Action, settings: &Settings) {
     use Action::*;
     let l = settings.language;
     let mut picked = None;
+    const MEDIA: &str = "Media|*.jpg;*.jpeg;*.png;*.bmp;*.mp4;*.webm;*.mkv;*.mov;*.avi;*.gif";
     if matches!(a, Add | Locate) {
-        let Some(p) = sys::pick_file(
-            panel::owner(),
-            l.pick("Chọn ảnh hoặc video", "Select picture or video"),
-            "Media|*.jpg;*.jpeg;*.png;*.bmp;*.mp4;*.webm;*.mkv;*.mov;*.avi;*.gif",
-        ) else {
-            return;
+        let title = l.pick("Chọn ảnh hoặc video", "Select pictures or videos");
+        let files = if a == Add {
+            match sys::pick_files(panel::owner(), title, MEDIA) {
+                Ok(files) => files,
+                Err(()) => return note(l.pick("Chọn quá nhiều tệp, hãy chia nhỏ", "Too many files, add them in parts")),
+            }
+        } else {
+            sys::pick_file(panel::owner(), title, MEDIA).into_iter().collect()
         };
+        if files.len() > 1 {
+            return add_all(&files, l);
+        }
+        let Some(p) = files.into_iter().next() else { return };
         if !plausible(&p) {
-            DATA.with_borrow_mut(|data| {
-                if let Some((_, s)) = data {
-                    s.notice = l
-                        .pick("Tệp hỏng hoặc không hỗ trợ", "Invalid or unsupported file")
-                        .into()
-                }
-            });
-            return super::refresh();
+            note(l.pick("Tệp hỏng hoặc không hỗ trợ", "Invalid or unsupported file"));
+            return;
         }
         picked = Some(p);
     }
@@ -232,7 +277,7 @@ pub fn action(a: Action, settings: &Settings) {
         }
     });
     if let Some((t, b)) = target {
-        super::change(|s| apply(s, t, b))
+        super::set_background(t, b)
     } else {
         super::refresh()
     }

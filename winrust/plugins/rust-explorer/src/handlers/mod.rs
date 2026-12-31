@@ -50,7 +50,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             for msg in [LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR] { put(list, msg, 0, CLR_NONE); }
             put(list, LVM_SETTEXTCOLOR, 0, 0x00FF_FFFF);
             desk_alpha::attach(list);
-            reload_wall();
+            first_wallpaper();
             // like explorer's desktop: wallpaper apps look for a SHELLDLL_DefView under Progman
             CreateWindowExW(WS_EX_LAYERED, w("SHELLDLL_DefView").as_ptr(), ptr::null(), WS_CHILD, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
             watch_desktop(h as isize);

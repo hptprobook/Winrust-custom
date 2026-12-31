@@ -8,6 +8,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
     let _t = liquid::Span::new("bar-frame");
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
+    winrust_common::style::on_window(hwnd);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     let h = cr.bottom;

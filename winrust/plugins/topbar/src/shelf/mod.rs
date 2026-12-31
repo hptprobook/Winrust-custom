@@ -104,6 +104,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         // its glass came (liquid/capture.rs and gpu.rs ask for a paint then): drawn over it
         let mut ps: PAINTSTRUCT = zeroed();
         BeginPaint(h, &mut ps);
+        winrust_common::style::on_window(h);
         EndPaint(h, &ps);
         if let Some(key) = key_of(h) {
             st(key, |s| s.glass = true);

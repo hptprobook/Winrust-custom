@@ -1,5 +1,7 @@
 //! The host window: tray icon, shortcuts, timer, and what the WinApril windows ask for.
+mod desktop;
 mod display;
+mod identify;
 mod library;
 
 mod frames;
@@ -7,6 +9,7 @@ mod http;
 mod paint;
 mod panel;
 mod suite;
+mod switch;
 mod sys;
 mod theme;
 mod update;
@@ -16,7 +19,7 @@ use winapril::{
     hotkey::Press,
     settings::{Background, Settings, Taskbar},
     text::Lang,
-    ui::{Cmd, Page, Switch, Target, View},
+    ui::{Cmd, Page, Switch, Target, View, Wall},
 };
 use std::{cell::Cell, cell::RefCell, process::Command, ptr::null_mut};
 use suite::{Paths, State, Suite};
@@ -90,7 +93,7 @@ pub fn run() {
         // the way out when something is stuck: end the host, then give Windows back
         Some("--restore") => {
             sys::kill_window_owner(sys::find_window(CLASS, None));
-            display::restore();
+            let _ = display::restore();
             suite::restore_shell(&paths);
             suite::restore_wallpaper(&paths);
             return;
@@ -111,7 +114,7 @@ pub fn run() {
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // left over from a host and guard that both died
-        display::restore();
+        let _ = display::restore();
         display::init();
         if paths.shell_marker().exists() {
             suite::restore_shell(&paths);
@@ -236,6 +239,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             UPDATE => update_news(hwnd),
             WM_DISPLAYCHANGE => {
                 display::rescan();
+                with(|s| s.refresh_monitors());
                 refresh();
             }
             WM_TIMER => {
@@ -257,7 +261,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     }
                     // Windows may have switched light/dark or battery saver
                     if !panel::busy() {
-                        theme::publish(&s.settings);
+                        s.publish();
                     }
                     s.supervise()
                 });
@@ -299,7 +303,7 @@ fn host() -> HWND {
 fn state() -> Option<panel::State> {
     with(|s| {
         let lang = s.settings.language;
-        let status = [("WinRust", s.bar.state()), ("frame-rust", s.engine.state()), ("rust-explorer", s.desktop.state())]
+        let status = [("WinRust", s.bar.state()), ("frame-rust", s.engine_state()), ("rust-explorer", s.desktop.state())]
             .map(|(name, state)| {
                 let state = match state {
                     State::Off => lang.pick("tắt", "off"),
@@ -317,6 +321,7 @@ fn state() -> Option<panel::State> {
             view: View {
                 display:display::view(),
                 library:Default::default(),
+                wall: Wall::new(&s.displays, &s.settings, &s.monitors, &s.selected),
                 update: update::view(lang),
                 settings: s.settings.clone(),
                 floating: shared("floating.txt"),
@@ -325,8 +330,12 @@ fn state() -> Option<panel::State> {
                 problems: s.conflicts.clone(),
                 key_notice: s.key_notice.clone(),
                 editing_key: None,
+                popup: Default::default(),
+                layer: None,
+                pick: None,
             },
             colors: theme::current(&s.settings),
+            see_through: s.monitors.iter().map(|m| (m.device.clone(), theme::alpha(&s.settings, s.displays.transparency(&s.settings, &m.key)))).collect(),
             wallpaper: s.own_wallpaper(),
             mpv: s.paths.engine.with_file_name("libmpv-2.dll"),
         }
@@ -420,7 +429,11 @@ pub(crate) fn record(index: usize, press: Press) -> bool {
 
 /// The colours follow the slider before it is let go; the change is saved then.
 pub(crate) fn preview_transparency(value: u8) {
-    with(|s| theme::publish(&Settings { transparency: value, ..s.settings.clone() }));
+    with(|s| {
+        let (mut settings, mut displays) = (s.settings.clone(), s.displays.clone());
+        displays.set_transparency(&mut settings, &s.monitors, &s.selected, value);
+        s.publish_as(&settings, &displays)
+    });
 }
 
 pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
@@ -435,7 +448,7 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
         };
         if let Some(path) = sys::pick_file(panel::owner(), title, filter) {
             let background = if live { Background::Live(path) } else { Background::Image(path) };
-            change(|s| set_background(s, target, background));
+            set_background(target, background);
         }
     };
     match cmd {
@@ -447,18 +460,60 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
         Cmd::Accent(accent) => change(|s| s.accent = accent),
         Cmd::Mode => change(|s| s.mode = s.mode.next()),
         Cmd::Language => change(|s| s.language = if s.language == Lang::Vi { Lang::En } else { Lang::Vi }),
-        Cmd::Transparency => change(|s| s.transparency = value.unwrap_or(s.transparency)),
-        Cmd::Volume => change(|s| s.volume = value.unwrap_or(s.volume)),
-        Cmd::Image(target) => pick(target, false),
-        Cmd::Live(target) => pick(target, true),
-        Cmd::Clear(target) => change(|s| set_background(s, target, Background::Keep)),
+        Cmd::Transparency => {
+            if let Some(value) = value {
+                change_displays(|s| s.displays.set_transparency(&mut s.settings, &s.monitors, &s.selected, value));
+            }
+        }
+        Cmd::Volume => {
+            if let Some(volume) = value {
+                change_displays(|s| s.displays.set_volume(&mut s.settings, &s.monitors, &s.selected, volume));
+            }
+        }
+        Cmd::Layout(layout) => change_displays(|s| s.displays.set_layout(&mut s.settings, layout, &s.selected)),
+        Cmd::Screen(index) => {
+            with(|s| {
+                if let Some(m) = s.monitors.get(index) {
+                    s.selected = m.key.clone();
+                }
+            });
+            refresh();
+        }
+        Cmd::Identify => {
+            if let Some(monitors) = with(|s| s.monitors.clone()) {
+                identify::show(&monitors);
+            }
+        }
+        Cmd::Menu(target) => {
+            let background = state.view.wall.chosen(&state.view.settings);
+            let background = if target == Target::Windows { background.windows } else { background.winapril };
+            let paused = if target == Target::Windows { state.view.settings.paused } else { state.view.settings.winapril_paused };
+            let mut labels = vec![lang.pick("Chọn ảnh…", "Choose picture…"), lang.pick("Chọn video…", "Choose video…"), lang.pick("Bỏ chọn", "Remove")];
+            if matches!(background, Background::Live(_)) {
+                labels.push(if paused { lang.pick("Tiếp tục chuyển động", "Resume motion") } else { lang.pick("Tạm dừng chuyển động", "Pause motion") });
+            }
+            match sys::menu(panel::owner(), &labels) {
+                Some(0) => pick(target, false),
+                Some(1) => pick(target, true),
+                Some(2) => set_background(target, Background::Keep),
+                Some(_) => command(Cmd::Pause(target), None),
+                None => {}
+            }
+        }
         Cmd::Pause(Target::Windows) => change(|s| s.paused = !s.paused),
         Cmd::Pause(Target::WinApril) => change(|s| s.winapril_paused = !s.winapril_paused),
         Cmd::Flip(switch) => match switch {
             Switch::WinAprilShell => change(|s| s.taskbar = if s.taskbar == Taskbar::WinApril { Taskbar::Windows } else { Taskbar::WinApril }),
             Switch::DesktopIcons => change(|s| s.desktop_icons = !s.desktop_icons),
             Switch::Autostart => change(|s| s.autostart = !s.autostart),
-            Switch::PauseFullscreen => change(|s| s.pause_fullscreen = !s.pause_fullscreen),
+            Switch::PauseFullscreen => change_displays(|s| {
+                let all = if s.monitors.is_empty() { s.settings.pause_fullscreen } else { s.monitors.iter().all(|m| s.displays.pauses(&s.settings, &m.key)) };
+                s.displays.set_pause_all(&mut s.settings, !all);
+            }),
+            Switch::PauseDisplay => change_displays(|s| {
+                let on = !s.displays.pauses(&s.settings, &s.selected);
+                s.displays.set_pause(&mut s.settings, &s.monitors, &s.selected, on);
+            }),
             Switch::PauseBattery => change(|s| s.pause_battery = !s.pause_battery),
             Switch::PauseSaver => change(|s| s.pause_saver = !s.pause_saver),
             Switch::Floating => {
@@ -503,10 +558,10 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
         Cmd::SettingsFile => {
             with(|s| Command::new("notepad.exe").arg(s.paths.settings()).spawn().is_ok());
         }
-        Cmd::Restore(autostart_off) => change(|s| {
-            s.taskbar = Taskbar::Windows;
-            s.windows_background = Background::Keep;
-            s.autostart &= !autostart_off;
+        Cmd::Restore(autostart_off) => change_displays(|s| {
+            s.settings.taskbar = Taskbar::Windows;
+            s.displays.clear_windows(&mut s.settings);
+            s.settings.autostart &= !autostart_off;
         }),
         Cmd::OpenPanel => open_panel(None),
         Cmd::PenColor(color) => change(|s| s.pen_color = color),
@@ -554,13 +609,32 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             DestroyWindow(host());
         },
         // handled by the window itself
-        Cmd::Go(_) | Cmd::Minimize | Cmd::Close | Cmd::EditKey(_) => {}
+        Cmd::Go(_) | Cmd::Minimize | Cmd::Close | Cmd::EditKey(_) | Cmd::Search | Cmd::Appearance => {}
+        Cmd::Wallpaper(_) | Cmd::LayerMenu | Cmd::LayoutMenu | Cmd::ProfileMenu | Cmd::Pick(_) | Cmd::ApplyPick | Cmd::CancelPick => {}
     }
 }
 
-fn set_background(s: &mut Settings, target: Target, value: Background) {
-    match target {
-        Target::WinApril => s.winapril_background = value,
-        Target::Windows => s.windows_background = value,
+/// A change to the per-display choices, which live beside the settings.
+fn change_displays(f: impl FnOnce(&mut Suite)) {
+    let problems = with(|s| {
+        f(s);
+        s.save_displays();
+        s.save();
+        s.apply(host())
+    });
+    report(host(), &problems.unwrap_or_default());
+    refresh();
+}
+
+/// Sets a background on the chosen display, or on all of them when the layout shares one.
+fn set_background(target: Target, value: Background) {
+    change_displays(|s| s.displays.assign(&mut s.settings, &s.monitors, &s.selected, target, value));
+}
+
+/// The same for the display at `index` of the list the panel shows.
+pub(crate) fn assign_screen(index: usize, target: Target, value: Background) {
+    let chosen = with(|s| s.monitors.get(index).map(|m| s.selected = m.key.clone()).is_some());
+    if chosen == Some(true) {
+        set_background(target, value);
     }
 }

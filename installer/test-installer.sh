@@ -78,6 +78,9 @@ if [ -f /work/old-setup.exe ]; then
   setup=/work/old-setup.exe install '/DIR=C:\Apps\Update'; check "earlier release installed" test $? = 0
   printf 'volume=37\r\nlanguage=en\r\ntaskbar=winapril\r\ngithub_client_id=Iv1.test\r\nskipped_version=0.3.0\r\n' > "$data/settings.ini"
   echo not-a-token > "$data/github.dat"
+  printf '{"version":1,"entries":["C:\\\\pics\\\\a.png"]}' > "$data/library.json"
+  printf 'keep=me\r\n' > "$data/capture.ini"
+  cp "$data/library.json" /work/library.before; cp "$data/capture.ini" /work/capture.before
   (cd "$app" && wine WinApril.exe >/dev/null 2>&1 &); sleep 12
   check "earlier app is running" running 'WinApril\.exe'
   timeout 300 wine $setup /SILENT /SP- /NORESTART /WINAPRILUPDATE /LOG='Z:\work\update.log'; check "exit code 0, with no question left open" test $? = 0
@@ -85,6 +88,8 @@ if [ -f /work/old-setup.exe ]; then
   check "earlier app was asked to close" grep -q 'asking the running app to close' /work/update.log
   check "new files in place" diff -r -x "unins000.*" /work/payload/WinApril "$app"
   check "WinApril opened again" running 'WinApril\.exe'
+  check "wallpaper library kept" cmp /work/library.before "$data/library.json"
+  check "capture settings kept" cmp /work/capture.before "$data/capture.ini"
   check "volume kept" grep -q '^volume=37' "$data/settings.ini"
   check "language kept" grep -q '^language=en' "$data/settings.ini"
   check "skipped version kept" grep -q '^skipped_version=0.3.0' "$data/settings.ini"

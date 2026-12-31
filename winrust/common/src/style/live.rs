@@ -24,6 +24,8 @@ const RETRY_MS: u64 = 1000;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 struct Reader {
+    /// Which video: 0 is the shared one, a display with its own has `.n` after the name.
+    index: u32,
     mapping: usize,
     view: usize,
     tried: u64,
@@ -33,7 +35,15 @@ struct Reader {
     pixels: Vec<u8>,
 }
 
-static READER: Mutex<Reader> = Mutex::new(Reader { mapping: 0, view: 0, tried: 0, seq: 0, size: (0, 0), pixels: Vec::new() });
+static READERS: Mutex<Vec<Reader>> = Mutex::new(Vec::new());
+
+fn reader(readers: &mut Vec<Reader>, index: u32) -> &mut Reader {
+    let at = readers.iter().position(|r| r.index == index).unwrap_or_else(|| {
+        readers.push(Reader { index, mapping: 0, view: 0, tried: 0, seq: 0, size: (0, 0), pixels: Vec::new() });
+        readers.len() - 1
+    });
+    &mut readers[at]
+}
 
 pub fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
@@ -63,7 +73,8 @@ impl Reader {
             return;
         }
         self.tried = now;
-        let name: Vec<u16> = "Local\\WinAprilFrame\0".encode_utf16().collect();
+        let suffix = if self.index == 0 { String::new() } else { format!(".{}", self.index) };
+        let name: Vec<u16> = format!("Local\\WinAprilFrame{suffix}\0").encode_utf16().collect();
         unsafe {
             let mapping = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
             if mapping.is_null() {
@@ -110,24 +121,36 @@ impl Reader {
     }
 }
 
-/// Changes with every new frame; None while no video plays.
+/// Changes with every new frame of any video; None while none plays.
 pub fn seq() -> Option<u32> {
-    if !ENABLED.load(Ordering::Relaxed) || super::winapril::current().is_none() {
+    if !ENABLED.load(Ordering::Relaxed) {
         return None;
     }
-    let mut reader = READER.lock().unwrap_or_else(|e| e.into_inner());
-    reader.refresh().then_some(reader.seq)
+    let theme = super::winapril::current()?;
+    let own = theme.own.iter().filter_map(|(_, own)| match own {
+        super::winapril::Own::Frames(index) => Some(*index),
+        _ => None,
+    });
+    let mut readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
+    std::iter::once(0).chain(own).fold(None, |mixed: Option<u32>, index| {
+        let reader = reader(&mut readers, index);
+        match reader.refresh() {
+            true => Some(mixed.unwrap_or(0).wrapping_mul(31).wrapping_add(reader.seq)),
+            false => mixed,
+        }
+    })
 }
 
-/// Paints the newest frame over `r`. False when no video plays.
+/// Paints the newest frame of video `index` over `r`. False when it does not play.
 ///
 /// # Safety
 /// `dc` must be a valid device context for the whole call.
-pub(super) unsafe fn paint(dc: HDC, r: RECT) -> bool {
+pub(super) unsafe fn paint(dc: HDC, r: RECT, index: u32) -> bool {
     if !ENABLED.load(Ordering::Relaxed) {
         return false;
     }
-    let mut reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut readers = READERS.lock().unwrap_or_else(|e| e.into_inner());
+    let reader = reader(&mut readers, index);
     if !reader.refresh() {
         return false;
     }

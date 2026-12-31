@@ -107,6 +107,7 @@ pub(super) unsafe fn place_of(m: [i32; 4], id: isize) -> [i32; 4] {
 unsafe fn glass_bar(hwnd: HWND, content: impl FnOnce(HDC, RECT, [HFONT; 4])) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
+    winrust_common::style::on_window(hwnd);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     let (w, h) = (cr.right, cr.bottom);

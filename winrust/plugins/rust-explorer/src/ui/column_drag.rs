@@ -76,6 +76,7 @@ unsafe fn paint(h: HWND) -> bool {
     GetClientRect(h, &mut cr);
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(h, &mut ps);
+    winrust_common::style::on_window(h);
     let dc = PICTURE.with(|p| p.get(wdc, cr.right, cr.bottom));
     if !dc.is_null() {
         DefSubclassProc(h, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);

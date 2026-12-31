@@ -4,15 +4,18 @@
 use super::{paint, sys, video::Player};
 use winapril::{
     hotkey,
+    library::{self, Action},
     settings::Background,
+    displays::Layout,
     theme::Colors,
-    ui::{self, Cmd, Item, Kind, Page, Rect, Target, View},
+    ui::{self, gaming, wallpaper::{layer_name, layout_name}, Cmd, Item, Kind, Page, Popup, Rect, Target, View},
+    profiles,
 };
 use std::{cell::RefCell, path::PathBuf, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
     Graphics::Gdi::*,
-    UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP}, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 const CLASS: &str = "WinAprilPanel";
@@ -24,6 +27,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub struct State {
     pub view: View,
     pub colors: Colors,
+    /// Opacity of each display, by device name: the panel takes that of the one it is on.
+    pub see_through: Vec<(String, u8)>,
     /// The picture of the current Windows wallpaper.
     pub wallpaper: String,
     pub mpv: PathBuf,
@@ -41,9 +46,17 @@ struct Window {
     editing: Option<(usize, hotkey::Recorder)>,
     /// A slider being dragged, and its value so far.
     drag: Option<(Cmd, Rect, u8, u8)>,
+    /// A preview or library card pressed, and where: it may be dragged onto a display.
+    carry: Option<(Cmd, i32, i32)>,
     opacity: u8,
     drawn: String,
-    videos: [Option<Player>; 2],
+    video: Option<Player>,
+    popup: Popup,
+    /// The wallpaper page: which background it edits and the library file marked.
+    layer: Target,
+    pick: Option<(usize, String)>,
+    /// The click that only closed a popup.
+    swallow: bool,
     state: State,
 }
 
@@ -63,6 +76,10 @@ fn on<T>(hwnd: HWND, f: impl FnOnce(&mut Window) -> T) -> Option<T> {
         }
     }
     None
+}
+
+fn shows_library(page: Page) -> bool {
+    matches!(page, Page::Library | Page::Wallpaper)
 }
 
 fn handle(slot: &'static Slot) -> HWND {
@@ -107,7 +124,7 @@ pub fn open(state: State, page: Option<Page>) {
             SetForegroundWindow(existing);
         }
         if let Some(page) = page {
-            on(existing, |w| {if w.page==Page::Library && page!=Page::Library{super::library::leave()} w.page = page});
+            on(existing, |w| w.go(page));
         }
         update(&state);
     }
@@ -133,7 +150,7 @@ pub fn update(state: &State) {
             on(hwnd, |w| {
                 let previous=std::mem::take(&mut w.state.view.library);
                 w.state = state.clone();
-                if w.page==Page::Library {w.state.view.library=previous;}
+                if shows_library(w.page) {w.state.view.library=previous;}
                 w.refresh();
             });
         }
@@ -170,8 +187,11 @@ fn create(slot: &'static Slot, state: State, tray: bool, page: Page) {
         let mut animate = 0i32;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut animate).cast(), 0);
         let opacity = if animate != 0 && state.colors.effects { 40 } else { 255 };
-        slot.set(Some(Window { hwnd, tray, page, items: Vec::new(), height, scale, hover: None, focus: None, editing: None, drag: None, opacity, drawn: String::new(), videos: [None, None], state }));
+        slot.set(Some(Window { hwnd, tray, page, items: Vec::new(), height, scale, hover: None, focus: None, editing: None, drag: None, carry: None, opacity, drawn: String::new(), video: None, popup: Popup::None, layer: Target::Windows, pick: None, swallow: false, state }));
         on(hwnd, Window::refresh);
+        if !tray {
+            DragAcceptFiles(hwnd, 1);
+        }
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         on(hwnd, Window::place_videos);
@@ -186,44 +206,82 @@ impl Window {
         if self.tray { ui::TRAY_WIDTH } else { ui::WIDTH }
     }
 
+    fn go(&mut self, page: Page) {
+        if shows_library(self.page) && !shows_library(page) {
+            super::library::leave();
+        }
+        if page != self.page {
+            (self.focus, self.hover, self.pick) = (None, None, None);
+        }
+        self.page = page;
+        self.popup = Popup::None;
+    }
+
     fn refresh(&mut self) {
         let mut view = self.state.view.clone();
         view.editing_key = self.editing.map(|(index, _)| index);
+        view.popup = self.popup.clone();
+        view.layer = Some(self.layer);
         if let Some((cmd, _, value, _)) = self.drag {
             match cmd {
-                Cmd::Volume => view.settings.volume = value,
+                Cmd::Volume => {
+                    if let Some(tile) = view.wall.monitors.get_mut(view.wall.selected) {
+                        tile.volume = value;
+                    }
+                    view.settings.volume = value;
+                }
                 Cmd::Thickness => view.settings.pen_thickness = value.max(1),
-                _ => view.settings.transparency = value,
+                _ => {
+                    if let Some(tile) = view.wall.monitors.get_mut(view.wall.selected) {
+                        tile.transparency = value;
+                    }
+                    view.settings.transparency = value;
+                }
             }
         }
-        if self.page==Page::Library {
+        if shows_library(self.page) {
             view.library=super::library::view(&view.settings);
             if self.state.view.library.preview!=view.library.preview {paint::clear_previews();}
             self.state.view.library=view.library.clone();
         }
+        // a mark on a file that is gone is dropped
+        if let Some((index, path)) = &self.pick
+            && view.library.cards.iter().any(|c| c.0 == *index && c.1 != *path)
+        {
+            self.pick = None;
+        }
+        view.pick = self.pick.clone();
         self.items = if self.tray { ui::tray_items(&view).0 } else { ui::page_items(&view, self.page) };
-        let s = &view.settings;
-        let picture = |b: &Background| match b {
-            Background::Image(p) => Some(p.clone()),
+        // a display with no picture of its own shows the one Windows has
+        for item in &mut self.items {
+            if matches!(item.kind, Kind::Screen { .. }) && item.sub.is_empty() {
+                item.sub.clone_from(&self.state.wallpaper);
+            }
+        }
+        let preview = match &view.library.preview {
+            Background::Image(p) if self.page == Page::Library => Some(p.clone()),
             _ => None,
         };
-        let windows = if self.page==Page::Library {picture(&view.library.preview)} else {match &s.windows_background {
-            Background::Keep => Some(self.state.wallpaper.clone()).filter(|p| !p.is_empty()),
-            b => picture(b),
-        }};
-        let previews = [picture(&s.winapril_background), windows];
-        let drawn = format!("{:?}{:?}{:?}{:?}{:?}", self.items, self.state.colors, self.hover, self.focus, previews);
+        let mut colors = self.state.colors;
+        let display = sys::window_display(self.hwnd);
+        if let Some((_, alpha)) = self.state.see_through.iter().find(|(device, _)| *device == display) {
+            colors.alpha = *alpha;
+        }
+        let drawn = format!("{:?}{:?}{:?}{:?}{:?}", self.items, colors, self.hover, self.focus, preview);
         if drawn != self.drawn {
             self.drawn = drawn;
             let scene = paint::Scene {
                 items: &self.items,
-                colors: self.state.colors,
+                colors,
                 size: (self.width(), self.height),
                 popup: self.tray,
                 hover: self.hover,
                 focus: self.focus,
-                backdrop: picture(&s.winapril_background),
-                previews,
+                backdrop: match &view.settings.winapril_background {
+                    Background::Image(p) => Some(p.clone()),
+                    _ => None,
+                },
+                preview,
             };
             self.present(&scene);
         }
@@ -253,35 +311,20 @@ impl Window {
         }
     }
 
-    /// One player per shown preview of a live background; effects off or paused stops its motion.
+    /// The player of the library preview; effects off or a missing file stops it.
     fn sync_videos(&mut self) {
         let s = &self.state.view.settings;
-        let mut changed = false;
-        // minimised: nothing is decoded
-        let minimised = unsafe { IsIconic(self.hwnd) } != 0;
-        for (slot, target) in [Target::WinApril, Target::Windows].into_iter().enumerate() {
-            let shown = !minimised && self.items.iter().any(|i| i.kind == Kind::Preview { target });
-            let (background, paused) = match target {
-                Target::WinApril => (&s.winapril_background, s.winapril_paused),
-                Target::Windows if self.page==Page::Library => {
-                    let power=super::theme::power();
-                    (&self.state.view.library.preview,(s.pause_battery&&power.on_battery)||(s.pause_saver&&power.saver)||self.state.view.library.missing)
-                }
-                Target::Windows => (&s.windows_background, s.paused),
-            };
-            let want = match background {
-                Background::Live(path) if shown && !(self.page==Page::Library && (paused || !self.state.colors.effects)) => Some(path),
-                _ => None,
-            };
-            if self.videos[slot].as_ref().map(|p| &p.path) != want {
-                self.videos[slot] = want.and_then(|path| Player::new(&self.state.mpv, self.hwnd, path));
-                changed = true;
-            }
-            if let Some(player) = &mut self.videos[slot] {
-                player.pause(paused || !self.state.colors.effects);
-            }
-        }
-        if changed {
+        // minimised or under a popup: a video window would cover it
+        let hidden = unsafe { IsIconic(self.hwnd) } != 0 || self.popup != Popup::None;
+        let shown = !hidden && self.items.iter().any(|i| i.kind == Kind::Preview);
+        let power = super::theme::power();
+        let paused = (s.pause_battery && power.on_battery) || (s.pause_saver && power.saver) || self.state.view.library.missing;
+        let want = match &self.state.view.library.preview {
+            Background::Live(path) if shown && !paused && self.state.colors.effects => Some(path),
+            _ => None,
+        };
+        if self.video.as_ref().map(|p| &p.path) != want {
+            self.video = want.and_then(|path| Player::new(&self.state.mpv, self.hwnd, path));
             self.place_videos();
         }
     }
@@ -294,32 +337,102 @@ impl Window {
             let mut at = std::mem::zeroed();
             GetWindowRect(self.hwnd, &mut at);
             let px = |v: i32| (v as f32 * self.scale) as i32;
-            for (slot, target) in [Target::WinApril, Target::Windows].into_iter().enumerate() {
-                let item = self.items.iter().find(|i| i.kind == Kind::Preview { target });
-                if let (Some(player), Some(item)) = (&self.videos[slot], item) {
-                    let r = item.rect;
-                    player.place(at.left + px(r.x), at.top + px(r.y), px(r.w), px(r.h), px(17));
-                }
+            let item = self.items.iter().find(|i| i.kind == Kind::Preview);
+            if let (Some(player), Some(item)) = (&self.video, item) {
+                let r = item.rect;
+                player.place(at.left + px(r.x), at.top + px(r.y), px(r.w), px(r.h), px(17));
             }
         }
     }
 
+    /// Where the open popup's items start; 0 without one.
+    fn layer_start(&self) -> usize {
+        self.items.iter().position(|i| i.kind == Kind::Popup).unwrap_or(0)
+    }
+
+    /// A press that leaves the popup: closes it and does nothing else.
+    fn dismiss(&mut self, x: i32, y: i32) -> bool {
+        let start = self.layer_start();
+        let inside = |i: &Item| i.rect.contains(x, y);
+        let opener = |i: &Item| matches!(i.kind, Kind::Search { .. } | Kind::Appearance) && inside(i);
+        if self.popup == Popup::None || self.items.get(start).is_some_and(inside) || self.items.iter().any(opener) {
+            return false;
+        }
+        self.popup = Popup::None;
+        self.focus = None;
+        self.refresh();
+        true
+    }
+
+    fn open_search(&mut self) {
+        if !self.tray {
+            (self.popup, self.focus) = (Popup::Search(String::new()), None);
+            self.refresh();
+        }
+    }
+
+    /// A character typed into the search box.
+    fn typed(&mut self, c: char) {
+        let Popup::Search(query) = &mut self.popup else { return };
+        match c {
+            '\u{8}' => {
+                query.pop();
+            }
+            c if !c.is_control() && query.chars().count() < 40 => query.push(c),
+            _ => return,
+        }
+        self.focus = None;
+        self.refresh();
+    }
+
     fn at(&self, x: i32, y: i32) -> Option<usize> {
-        self.items.iter().position(|i| i.cmd.is_some() && i.rect.contains(x, y))
+        let start = self.layer_start();
+        let found = self.items.iter().skip(start).position(|i| i.cmd.is_some() && i.rect.contains(x, y));
+        // the box that opened a popup stays usable beside it
+        found.map(|i| i + start).or_else(|| self.items.iter().position(|i| matches!(i.kind, Kind::Search { .. } | Kind::Appearance) && i.rect.contains(x, y)))
+    }
+
+    /// Which background a file dropped on a display becomes.
+    fn drop_target(&self) -> Target {
+        if self.page == Page::Wallpaper { self.layer } else { Target::Windows }
+    }
+
+    /// The display card or library chip under a point.
+    fn screen_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.items.iter().find(|i| i.rect.contains(x, y)).and_then(|i| match i.cmd {
+            Some(Cmd::Screen(index)) => Some(index),
+            _ => None,
+        })
     }
 
     fn slide(&mut self, x: i32) {
         if let Some((_, r, value, max)) = &mut self.drag {
-            *value = (((x - r.x - 16) as f32 / (r.w - 32) as f32).clamp(0.0, 1.0) * *max as f32).round() as u8;
+            let pad = ui::slider_pad(*r);
+            *value = (((x - r.x - pad) as f32 / (r.w - 2 * pad) as f32).clamp(0.0, 1.0) * *max as f32).round() as u8;
         }
     }
 
     /// Keys that only move within the window. Returns a command to run.
     fn key(&mut self, vk: u16) -> Option<(Cmd, Option<u8>)> {
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
-        let targets: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].cmd.is_some()).collect();
+        let targets: Vec<usize> = (self.layer_start()..self.items.len()).filter(|&i| self.items[i].cmd.is_some()).collect();
         let now = self.focus.and_then(|f| targets.iter().position(|&i| i == f));
+        if let Popup::Search(_) = self.popup {
+            match vk {
+                // the chosen result, or the first
+                VK_RETURN => {
+                    let at = self.focus.or_else(|| targets.first().copied())?;
+                    return self.items.get(at)?.cmd.map(|c| (c, None));
+                }
+                VK_SPACE | VK_LEFT | VK_RIGHT => return None,
+                _ => {}
+            }
+        }
         match vk {
+            VK_ESCAPE if self.popup != Popup::None => {
+                (self.popup, self.focus) = (Popup::None, None);
+                self.refresh();
+            }
             VK_ESCAPE => return Some((Cmd::Close, None)),
             VK_TAB | VK_UP | VK_DOWN if !targets.is_empty() => {
                 let back = vk == VK_UP || (vk == VK_TAB && shift);
@@ -393,15 +506,85 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
     if !matches!(cmd, Cmd::EditKey(_)) {
         stop_recording(hwnd);
     }
+    // the appearance box stays while a colour or mode is tried
+    if !matches!(cmd, Cmd::Search | Cmd::Appearance | Cmd::Accent(_) | Cmd::Mode) {
+        on(hwnd, |w| {
+            if w.popup != Popup::None {
+                w.popup = Popup::None;
+                w.focus = None;
+                w.refresh();
+            }
+        });
+    }
     match cmd {
         Cmd::Go(page) => {
             on(hwnd, |w| {
-                if w.page==Page::Library && page!=Page::Library{super::library::leave()}
-                w.page = page;
-                w.focus = None;
-                w.hover = None;
+                w.go(page);
                 w.refresh();
             });
+        }
+        Cmd::Search => {
+            on(hwnd, Window::open_search);
+        }
+        Cmd::Appearance => {
+            on(hwnd, |w| {
+                w.popup = if w.popup == Popup::Appearance { Popup::None } else { Popup::Appearance };
+                w.focus = None;
+                w.refresh();
+            });
+        }
+        Cmd::Wallpaper(index) => {
+            on(hwnd, |w| w.go(Page::Wallpaper));
+            super::command(Cmd::Screen(index), None);
+        }
+        Cmd::Pick(index) => {
+            on(hwnd, |w| {
+                w.pick = w.state.view.library.cards.iter().find(|c| c.0 == index).map(|c| (index, c.1.clone()));
+                w.refresh();
+            });
+        }
+        Cmd::CancelPick => {
+            on(hwnd, |w| {
+                w.pick = None;
+                w.refresh();
+            });
+        }
+        Cmd::ApplyPick => {
+            let chosen = on(hwnd, |w| w.pick.take().map(|p| (w.state.view.wall.selected, w.layer, p.1))).flatten();
+            if let Some((screen, layer, path)) = chosen
+                && library::plausible(&path)
+                && let Some(background) = library::media(&path)
+            {
+                super::assign_screen(screen, layer, background);
+            }
+            super::refresh();
+        }
+        // menus run with the window released: their message loop redraws it
+        Cmd::LayerMenu => {
+            if let Some(lang) = on(hwnd, |w| w.state.view.settings.language) {
+                let labels = [Target::Windows, Target::WinApril].map(|t| layer_name(t, lang));
+                if let Some(choice) = sys::menu(hwnd, &labels) {
+                    on(hwnd, |w| {
+                        w.layer = [Target::Windows, Target::WinApril][choice];
+                        w.refresh();
+                    });
+                }
+            }
+        }
+        Cmd::LayoutMenu => {
+            if let Some(lang) = on(hwnd, |w| w.state.view.settings.language) {
+                let layouts = [Layout::Each, Layout::Sync, Layout::Span];
+                if let Some(choice) = sys::menu(hwnd, &layouts.map(|l| layout_name(l, lang))) {
+                    super::command(Cmd::Layout(layouts[choice]), None);
+                }
+            }
+        }
+        Cmd::ProfileMenu => {
+            if let Some(lang) = on(hwnd, |w| w.state.view.settings.language)
+                && let Some(choice) = sys::menu(hwnd, &gaming::names(lang))
+            {
+                super::command(Cmd::Display(profiles::Action::Card(choice)), None);
+            }
         }
         Cmd::Minimize => unsafe {
             ShowWindow(hwnd, SW_MINIMIZE);
@@ -423,8 +606,35 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
 
 /// The players stop while their windows still exist.
 fn close(hwnd: HWND) {
-    on(hwnd, |w| w.videos = [None, None]);
+    on(hwnd, |w| w.video = None);
     unsafe { DestroyWindow(hwnd) };
+}
+
+/// A file from Explorer let go over a display card or one of the two previews.
+unsafe fn dropped_file(hwnd: HWND, drop: HDROP) {
+    let (path, at) = unsafe {
+        let mut at = POINT { x: 0, y: 0 };
+        DragQueryPoint(drop, &mut at);
+        let mut name = vec![0u16; DragQueryFileW(drop, 0, null_mut(), 0) as usize + 1];
+        let length = DragQueryFileW(drop, 0, name.as_mut_ptr(), name.len() as u32) as usize;
+        DragFinish(drop);
+        (String::from_utf16_lossy(&name[..length]), at)
+    };
+    let Some(background) = library::media(&path).filter(|_| library::plausible(&path)) else { return };
+    let found = on(hwnd, |w| {
+        let (x, y) = ((at.x as f32 / w.scale) as i32, (at.y as f32 / w.scale) as i32);
+        if let Some(index) = w.screen_at(x, y) {
+            return Some((index, w.drop_target()));
+        }
+        w.items.iter().find(|i| i.rect.contains(x, y)).and_then(|i| match i.cmd {
+            Some(Cmd::Menu(target)) => Some((w.state.view.wall.selected, target)),
+            _ => None,
+        })
+    })
+    .flatten();
+    if let Some((index, target)) = found {
+        super::assign_screen(index, target, background);
+    }
 }
 
 fn point(lp: LPARAM, scale: f32) -> (i32, i32) {
@@ -468,7 +678,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_LBUTTONDOWN => {
                 on(hwnd, |w| {
                     let (x, y) = point(lp, w.scale);
+                    w.swallow = w.dismiss(x, y);
+                    if w.swallow {
+                        return;
+                    }
                     w.focus = None;
+                    w.carry = w.at(x, y).and_then(|i| w.items[i].cmd).filter(|c| matches!(c, Cmd::Pick(_) | Cmd::Library(Action::Select(_)))).map(|c| (c, x, y));
+                    if w.carry.is_some() {
+                        SetCapture(hwnd);
+                    }
                     if let Some(item) = w.at(x, y).map(|i| &w.items[i])
                         && let (Some(cmd), Kind::Slider { value, max }) = (item.cmd, item.kind)
                     {
@@ -480,6 +698,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 });
             }
             WM_LBUTTONUP => {
+                let dropped = on(hwnd, |w| {
+                    let (x, y) = point(lp, w.scale);
+                    let (cmd, from_x, from_y) = w.carry.take()?;
+                    if (x - from_x).abs() + (y - from_y).abs() < 8 {
+                        return None;
+                    }
+                    let index = w.screen_at(x, y)?;
+                    let target = w.drop_target();
+                    match cmd {
+                        Cmd::Pick(card) | Cmd::Library(Action::Select(card)) => super::library::media_at(card).map(|b| (index, target, b)),
+                        _ => None,
+                    }
+                })
+                .flatten();
+                if let Some((index, target, background)) = dropped {
+                    ReleaseCapture();
+                    super::assign_screen(index, target, background);
+                    return 0;
+                }
+                if on(hwnd, |w| std::mem::take(&mut w.swallow)) == Some(true) {
+                    return 0;
+                }
                 let done = on(hwnd, |w| {
                     let (x, y) = point(lp, w.scale);
                     match w.drag.take() {
@@ -492,6 +732,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     run(hwnd, cmd, value);
                 }
             }
+            WM_DROPFILES => dropped_file(hwnd, wp as HDROP),
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let vk = wp as u16;
                 let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
@@ -510,6 +751,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                             super::refresh();
                         }
                     }
+                    Some(None) if down && vk == u16::from(b'K') && GetKeyState(VK_CONTROL as i32) < 0 => {
+                        on(hwnd, Window::open_search);
+                    }
                     Some(None) if down => {
                         if let Some(Some((cmd, value))) = on(hwnd, |w| w.key(vk)) {
                             run(hwnd, cmd, value);
@@ -519,6 +763,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
                 if message == WM_SYSKEYDOWN && vk == VK_F4 {
                     close(hwnd);
+                }
+            }
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(wp as u32) {
+                    on(hwnd, |w| w.typed(c));
                 }
             }
             // Alt+letter would beep or open the system menu during a recording
@@ -549,6 +798,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     }
                 }
             }
+            // dropped on another display: its own see-through
+            WM_EXITSIZEMOVE => {
+                on(hwnd, Window::refresh);
+            }
             WM_MOVE | WM_SIZE => {
                 on(hwnd, Window::place_videos);
                 if message==WM_SIZE {on(hwnd,Window::sync_videos);}
@@ -567,7 +820,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 for slot in [&PANEL, &TRAY] {
                     if handle(slot) == hwnd {
                         let closed = slot.with(|s| s.try_borrow_mut().ok().and_then(|mut w| w.take()));
-                        if closed.as_ref().is_some_and(|w|w.page==Page::Library){super::library::leave()}
+                        if closed.as_ref().is_some_and(|w| shows_library(w.page)) {super::library::leave()}
                         if closed.is_some_and(|w| w.editing.is_some()) {
                             super::hotkeys(true);
                         }

@@ -231,6 +231,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 unsafe fn paint_preview(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
+    winrust_common::style::on_window(hwnd);
     let mut rc: RECT = zeroed();
     GetClientRect(hwnd, &mut rc);
     let (cw, ch) = (rc.right.max(2), rc.bottom.max(2));

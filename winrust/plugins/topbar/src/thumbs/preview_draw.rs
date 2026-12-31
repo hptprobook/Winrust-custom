@@ -121,6 +121,7 @@ pub(super) unsafe fn draw_dimmed_icon(dc: HDC, x: i32, y: i32, icon: HICON, size
 pub(super) unsafe fn paint_pv(host: HWND, p: &PvState) {
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(host, &mut ps);
+    winrust_common::style::on_window(host);
     let mut r: RECT = zeroed();
     GetClientRect(host, &mut r);
     let Some(frame) = preview_material::Frame::new(host, dc, r, ps.rcPaint, opt(Opt::PreviewGlass) != 0) else {

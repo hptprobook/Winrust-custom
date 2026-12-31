@@ -45,8 +45,16 @@ pub(super) unsafe fn is_desktop_setting(lp: LPARAM) -> bool {
     s.eq_ignore_ascii_case(r"Control Panel\Desktop") || s.eq_ignore_ascii_case(r"Control Panel\Colors")
 }
 
+/// The desktop's first picture. The choice is recorded before the picture is converted, so a change made during the
+/// conversion is still seen; the conversion is forced, as the copy may be missing or from before the desktop was off.
+pub(super) fn first_wallpaper() {
+    WALL_STAMP.set(Some(winrust_common::wallpaper::stamps()));
+    winrust_common::wallpaper::bmp(true);
+    reload_wall();
+}
+
 /// Repaints the desktop when the wallpaper was changed (#188). Without explorer a change is not always announced, so the
-/// desktop's 2 s timer asks too. The first call only remembers what is there. The picture is converted in the background:
+/// desktop's 2 s timer asks too. The first call only remembers what is there (see `first_wallpaper`). The picture is converted in the background:
 /// a slideshow changes it all day long, and a big one takes a second.
 pub(super) fn follow_wallpaper(h: HWND) {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // each conversion reads the choice anew, so the last one is right

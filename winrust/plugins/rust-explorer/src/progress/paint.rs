@@ -105,6 +105,7 @@ unsafe fn present_buffered(target: HDC, w: i32, h: i32, draw: impl FnOnce(HDC)) 
 pub(super) unsafe fn paint(hw: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(hw, &mut ps);
+    winrust_common::style::on_window(hw);
     let mut rc: RECT = zeroed();
     GetClientRect(hw, &mut rc);
     if rc.right <= 0 || rc.bottom <= 0 {

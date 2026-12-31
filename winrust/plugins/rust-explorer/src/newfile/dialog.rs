@@ -67,6 +67,7 @@ pub(super) unsafe fn button(dc: HDC, r: RECT, label: &str, primary: bool, is_hot
 unsafe fn dlg_paint(hw: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(hw, &mut ps);
+    winrust_common::style::on_window(hw);
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hw, &mut rc);
     let p = ui::pal();

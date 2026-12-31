@@ -49,7 +49,6 @@ pub struct Player {
     mpv: Handle,
     window: HWND,
     pub path: String,
-    paused: bool,
 }
 
 impl Player {
@@ -77,7 +76,7 @@ impl Player {
             for (name, value) in [(c"config", c"no"), (c"loop-file", c"inf"), (c"mute", c"yes"), (c"hwdec", c"auto-safe"), (c"panscan", c"1.0"), (c"osc", c"no"), (c"input-default-bindings", c"no")] {
                 (api.option)(mpv, name.as_ptr(), value.as_ptr());
             }
-            let player = Player { api, mpv, window, path: path.to_string(), paused: false };
+            let player = Player { api, mpv, window, path: path.to_string() };
             if (player.api.initialize)(mpv) < 0 {
                 return None;
             }
@@ -92,15 +91,6 @@ impl Player {
         unsafe {
             SetWindowRgn(self.window, CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2), 0);
             SetWindowPos(self.window, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
-        }
-    }
-
-    pub fn pause(&mut self, paused: bool) {
-        if paused != self.paused {
-            self.paused = paused;
-            let value = if paused { c"yes" } else { c"no" };
-            let command = [c"set".as_ptr(), c"pause".as_ptr(), value.as_ptr(), std::ptr::null()];
-            unsafe { (self.api.command)(self.mpv, 0, command.as_ptr()) };
         }
     }
 }

@@ -16,6 +16,7 @@ pub(crate) unsafe fn margin_dirty(list: HWND) {
 pub unsafe fn paint_status(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(h, &mut ps);
+    winrust_common::style::on_window(h);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
     // off screen first: a running copy repaints this five times a second, and the plain ground was seen before its glow and text

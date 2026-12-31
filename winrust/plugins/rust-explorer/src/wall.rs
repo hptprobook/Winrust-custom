@@ -196,7 +196,7 @@ pub fn load(vx: i32, vy: i32, cw: i32, ch: i32, fit: Fit) -> isize {
 /// Each monitor with its own picture's bitmap (0 = it shows the common one); empty when no monitor has one.
 fn own_pictures(vx: i32, vy: i32) -> Vec<(RECT, isize)> {
     use winrust_common::{live_wallpaper::displays, wallpaper};
-    let own = wallpaper::screens();
+    let own = wallpaper::display_pictures();
     if own.is_empty() { return Vec::new(); }
     displays().into_iter().map(|d| {
         let (l, t, r, b) = d.rect;

@@ -49,6 +49,7 @@ pub(crate) fn composite_island_pixel(bg: u32, fg: u32, bg_alpha: u8, mask: u8, a
 
 /// Draws the island into a 32-bit top-down DIB and hands it to the layered window.
 pub(super) unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>, alert: bool) {
+    winrust_common::style::on_window(hwnd);
     let (lw, lh, alpha, phase, hot, hot_f, timer_end) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.hot_f, s.timer_end));
     let dash = winrust_common::style::caelestia() && lh > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0;
     let zoom = if alert { alert_scale() } else if dash { 1.0 } else { island_scale() };

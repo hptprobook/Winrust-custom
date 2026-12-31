@@ -147,6 +147,7 @@ unsafe extern "system" fn pin_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hw, &mut ps);
+            winrust_common::style::on_window(hw);
             let mut rc: RECT = zeroed();
             GetClientRect(hw, &mut rc);
             let ptr = GetWindowLongPtrW(hw, GWLP_USERDATA) as *const PinState;

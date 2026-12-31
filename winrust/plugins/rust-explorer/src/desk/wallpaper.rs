@@ -226,6 +226,7 @@ pub unsafe extern "system" fn workerw_proc(h: HWND, m: u32, wp: WPARAM, lp: LPAR
                 // Validate without painting: DefWindowProc must never fill a top-level anchor's redirection surface with a solid brush.
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 BeginPaint(h, &mut ps);
+                winrust_common::style::on_window(h);
                 EndPaint(h, &ps);
                 return 0;
             }

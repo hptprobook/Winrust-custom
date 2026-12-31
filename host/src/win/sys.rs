@@ -116,9 +116,9 @@ pub fn wallpaper() -> String {
     String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())])
 }
 
-pub fn set_wallpaper(path: &str) {
+pub fn set_wallpaper(path: &str) -> bool {
     let mut path = wide(path);
-    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, path.as_mut_ptr().cast(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
+    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, path.as_mut_ptr().cast(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != 0 }
 }
 
 pub fn pick_file(owner: HWND, title: &str, filter: &str) -> Option<String> {
@@ -141,6 +141,27 @@ pub fn pick_file(owner: HWND, title: &str, filter: &str) -> Option<String> {
     }
     let end = file.iter().position(|&c| c == 0)?;
     Some(String::from_utf16_lossy(&file[..end]))
+}
+
+/// Several files with Ctrl or Shift. Empty when cancelled; `Err` when the choice was too large.
+pub fn pick_files(owner: HWND, title: &str, filter: &str) -> Result<Vec<String>, ()> {
+    let filter: Vec<u16> = filter.split('|').flat_map(|p| p.encode_utf16().chain([0])).chain([0]).collect();
+    let title = wide(title);
+    let mut files = vec![0u16; 1 << 18];
+    unsafe {
+        let mut dialog: OPENFILENAMEW = std::mem::zeroed();
+        dialog.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        dialog.hwndOwner = owner;
+        dialog.lpstrFilter = filter.as_ptr();
+        dialog.lpstrTitle = title.as_ptr();
+        dialog.lpstrFile = files.as_mut_ptr();
+        dialog.nMaxFile = files.len() as u32;
+        dialog.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if GetOpenFileNameW(&mut dialog) == 0 {
+            return if CommDlgExtendedError() == FNERR_BUFFERTOOSMALL { Err(()) } else { Ok(Vec::new()) };
+        }
+    }
+    Ok(winapril::library::selection(&files))
 }
 
 pub fn pick_folder(owner: HWND, title: &str) -> Option<String> {
@@ -189,5 +210,43 @@ pub fn open_github(url: &str) {
     if url.starts_with("https://github.com/") {
         let (verb, url) = (wide("open"), wide(url));
         unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    }
+}
+
+/// `\\.\DISPLAYn` of the display the window in front is on; empty when unknown.
+pub fn foreground_display() -> String {
+    window_display(unsafe { GetForegroundWindow() })
+}
+
+/// `\\.\DISPLAYn` of the monitor under a window; empty when there is none.
+pub fn window_display(window: HWND) -> String {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if monitor.is_null() || GetMonitorInfoW(monitor, (&raw mut info).cast()) == 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(info.szDevice.split(|c| *c == 0).next().unwrap_or_default())
+    }
+}
+
+/// A list at the pointer; the chosen place in it.
+pub fn menu(owner: HWND, labels: &[&str]) -> Option<usize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        for (i, label) in labels.iter().enumerate() {
+            AppendMenuW(menu, MF_STRING, i + 1, wide(label).as_ptr());
+        }
+        let mut at = std::mem::zeroed();
+        GetCursorPos(&mut at);
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, owner, std::ptr::null());
+        DestroyMenu(menu);
+        (choice as usize).checked_sub(1).filter(|i| *i < labels.len())
     }
 }

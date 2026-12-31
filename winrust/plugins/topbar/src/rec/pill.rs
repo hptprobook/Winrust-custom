@@ -103,6 +103,7 @@ pub(super) unsafe fn windows(r: Rt) -> (HWND, HWND) {
 unsafe fn paint_pill(hw: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hw, &mut ps);
+    winrust_common::style::on_window(hw);
     let mut c: RECT = zeroed();
     GetClientRect(hw, &mut c);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, c.right, c.bottom));

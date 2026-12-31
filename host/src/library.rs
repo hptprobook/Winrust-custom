@@ -90,6 +90,21 @@ impl Manifest {
             Err(e) => Err(e),
         }
     }
+    /// Adds several files at once. A duplicate or a bad file never stops the good ones.
+    pub fn add_all(&mut self, paths: &[String]) -> Batch {
+        let mut batch = Batch::default();
+        for p in paths {
+            if self.entries.iter().any(|x| key(x) == key(p)) {
+                batch.duplicates += 1;
+            } else if plausible(p) {
+                self.entries.push(p.clone());
+                batch.added += 1;
+            } else {
+                batch.failed += 1;
+            }
+        }
+        batch
+    }
     pub fn insert(&mut self, p: &str, replace: Option<usize>) -> usize {
         if let Some(i) = self.entries.iter().position(|x| key(x) == key(p)) {
             return i;
@@ -100,6 +115,38 @@ impl Manifest {
         }
         self.entries.push(p.into());
         self.entries.len() - 1
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Batch {
+    pub added: usize,
+    pub duplicates: usize,
+    pub failed: usize,
+}
+impl Batch {
+    pub fn message(&self, l: crate::text::Lang) -> String {
+        format!(
+            "{} {} · {} {} · {} {}",
+            l.pick("Đã thêm", "Added"), self.added,
+            l.pick("trùng", "duplicate"), self.duplicates,
+            l.pick("lỗi", "failed"), self.failed
+        )
+    }
+}
+/// The answer of a multiple-selection file dialog: one full path, or a folder followed by
+/// file names, each ended by a zero and the list by one more.
+pub fn selection(buffer: &[u16]) -> Vec<String> {
+    let parts: Vec<String> = buffer
+        .split(|c| *c == 0)
+        .take_while(|p| !p.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect();
+    match parts.split_first() {
+        Some((folder, names)) if !names.is_empty() => names
+            .iter()
+            .map(|n| format!("{}\\{n}", folder.trim_end_matches('\\')))
+            .collect(),
+        _ => parts,
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,15 +191,49 @@ pub struct View {
     pub page: usize,
     pub count: usize,
 }
-pub fn apply(s: &mut Settings, target: Target, b: Background) {
-    match target {
-        Target::Windows => s.windows_background = b,
-        Target::WinApril => s.winapril_background = b,
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bulk_add_counts_skips_and_persists() {
+        let dir = std::env::temp_dir().join(format!("wa-media-bulk-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n12345678";
+        let (a, b) = (file("a.png", png), file("b.png", png));
+        let video = file("c.mp4", b"\0\0\0\x18ftypmp42\0\0\0\0");
+        assert!(plausible(&video), "video fixture");
+        let bad = file("bad.png", b"not an image at all");
+        let f = dir.join("library.json");
+        let mut m = Manifest::load(&f, &Settings::default()).unwrap();
+        m.insert(&a, None);
+        let before = m.entries.len();
+        let missing = dir.join("gone.png").to_str().unwrap().to_string();
+        let chosen = [a.clone(), bad, b.clone(), missing, video.clone(), b.to_uppercase()];
+        let batch = m.add_all(&chosen);
+        assert_eq!(batch, Batch { added: 2, duplicates: 2, failed: 2 });
+        assert_eq!(&m.entries[before..], [b, video]);
+        write(&f, &m).unwrap();
+        assert_eq!(Manifest::load(&f, &Settings::default()).unwrap(), m);
+        // A cancelled dialog gives no files and changes nothing.
+        let same = m.clone();
+        assert_eq!(m.add_all(&selection(&[0, 0])), Batch::default());
+        assert_eq!(m, same);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn multiple_selection_buffer() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert_eq!(selection(&wide("C:\\ảnh\\one.png\0\0junk")), ["C:\\ảnh\\one.png"]);
+        assert_eq!(
+            selection(&wide("D:\\\0a.png\0b.mp4\0\0")),
+            ["D:\\a.png", "D:\\b.mp4"]
+        );
+    }
     #[test]
     fn library_lifecycle() {
         let dir = std::env::temp_dir().join(format!("wa-media-{}", std::process::id()));
@@ -163,7 +244,7 @@ mod tests {
         fs::write(&a, b"damaged image content").unwrap();
         assert!(!plausible(p));
         fs::write(&a, b"\x89PNG\r\n\x1a\n12345678").unwrap();
-        let mut s = Settings {
+        let s = Settings {
             windows_background: Background::Image(p.into()),
             ..Default::default()
         };
@@ -178,8 +259,6 @@ mod tests {
         };
         shelf.cancel();
         assert_eq!(shelf.preview(&m), Some(p));
-        apply(&mut s, Target::WinApril, media("new.mp4").unwrap());
-        assert_eq!(path(&s.windows_background), p);
         m.entries.remove(0);
         write(&f, &m).unwrap();
         assert!(a.exists());

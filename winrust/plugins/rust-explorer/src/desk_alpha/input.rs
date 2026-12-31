@@ -193,6 +193,7 @@ pub(super) unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, 
             // positions, and live mode validated before an early-return render that drew nothing, so icons vanished.
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(h, &mut ps);
+            winrust_common::style::on_window(h);
             if LIVE_MODE.get() { EndPaint(h, &ps); render_core(h, None, None); }
             else {
                 if !hdc.is_null() { render_core(h, None, Some(hdc)); }

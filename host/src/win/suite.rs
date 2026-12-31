@@ -1,14 +1,18 @@
 //! The running state: what is on, what crashed, and how Windows gets back to normal.
 
 use super::{
+    desktop, display,
     frames::Stream,
     sys::{self, Job},
     theme,
 };
 use winapril::{
     capture::{self, Pen},
+    displays::{self, Desktop, Displays, Monitor},
+    original::Original,
+    profiles,
     hotkey::{self, Conflict},
-    plan::{EngineGate, Gate, Plan, Restarts, panel_video, plan},
+    plan::{EngineGate, Gate, Plan, Restarts, plan},
     settings::{Settings, Taskbar},
 };
 use std::{
@@ -93,7 +97,9 @@ pub fn restore_shell(paths: &Paths) {
 
 pub fn restore_wallpaper(paths: &Paths) {
     if let Ok(old) = std::fs::read_to_string(paths.wallpaper_backup()) {
-        sys::set_wallpaper(&old);
+        if !desktop::restore(&Original::parse(&old)) {
+            log_line(&paths.data.join("engine.log"), "the previous wallpaper was not fully restored");
+        }
         let _ = std::fs::remove_file(paths.wallpaper_backup());
     }
 }
@@ -203,21 +209,33 @@ impl Part {
     }
 }
 
+/// A wallpaper process and the display it draws on (empty: all of them).
+struct Wallpaper {
+    key: String,
+    part: Part,
+    job: Job,
+}
+
 pub struct Suite {
     pub paths: Paths,
     pub settings: Settings,
     saved: Option<SystemTime>,
     pub bar: Part,
     pub desktop: Part,
-    pub engine: Part,
-    engine_job: Job,
+    engines: Vec<Wallpaper>,
+    pub displays: Displays,
+    /// The connected displays.
+    pub monitors: Vec<Monitor>,
+    /// The display the panel is editing.
+    pub selected: String,
     capture_job: Job,
     /// Running captures and the pen each was started with.
     captures: Vec<(Child, Pen)>,
     gate: EngineGate,
-    image: Option<String>,
-    /// The video behind the WinRust panels.
-    frames: Option<Stream>,
+    /// The Windows wallpaper we put up.
+    wallpaper: Desktop,
+    /// The videos behind the WinRust panels.
+    frames: Vec<Stream>,
     pub conflicts: Vec<String>,
     /// Why the key just pressed was not taken.
     pub key_notice: String,
@@ -226,7 +244,6 @@ pub struct Suite {
 impl Suite {
     pub fn new(paths: Paths) -> Suite {
         let _ = std::fs::create_dir_all(&paths.data);
-        let log = paths.data.join("engine.log");
         let text = std::fs::read_to_string(paths.settings()).ok();
         let mut settings = Settings::parse(text.as_deref().unwrap_or(""));
         // a pen chosen inside Flameshot before the panel had one stays
@@ -241,13 +258,15 @@ impl Suite {
             saved: None,
             bar: Part::default(),
             desktop: Part::default(),
-            engine: Part { log: Some(log), ..Part::default() },
-            engine_job: Job::new(ENGINE_MEMORY, false),
+            engines: Vec::new(),
+            displays: Displays::default(),
+            monitors: Vec::new(),
+            selected: String::new(),
             capture_job: Job::new(0, true),
             captures: Vec::new(),
             gate: EngineGate::default(),
-            image: None,
-            frames: None,
+            wallpaper: Desktop::Keep,
+            frames: Vec::new(),
             conflicts: Vec::new(),
             key_notice: String::new(),
         };
@@ -257,7 +276,38 @@ impl Suite {
         } else {
             suite.saved = suite.modified();
         }
+        suite.load_displays();
+        suite.refresh_monitors();
         suite
+    }
+
+    fn load_displays(&mut self) {
+        let file = self.paths.data.join(displays::FILE);
+        match Displays::parse(std::fs::read_to_string(&file).ok().as_deref()) {
+            Some(d) => self.displays = d,
+            // set aside, so that saving cannot destroy what a person may still repair
+            None => {
+                let _ = std::fs::rename(&file, file.with_extension("bad"));
+                log_line(&self.paths.data.join("engine.log"), "the per-display wallpaper file was damaged");
+            }
+        }
+    }
+
+    pub fn save_displays(&self) {
+        if let Err(e) = profiles::write(&self.paths.data.join(displays::FILE), &self.displays) {
+            log_line(&self.paths.data.join("engine.log"), &format!("per-display choices not saved: {e}"));
+        }
+    }
+
+    /// An empty answer (a mode change in progress) keeps the displays already known.
+    pub fn refresh_monitors(&mut self) {
+        let found = displays::monitors(&display::screens());
+        if !found.is_empty() {
+            self.monitors = found;
+        }
+        if !self.monitors.iter().any(|m| m.key == self.selected) {
+            self.selected = self.monitors.first().map(|m| m.key.clone()).unwrap_or_default();
+        }
     }
 
     fn modified(&self) -> Option<SystemTime> {
@@ -281,23 +331,46 @@ impl Suite {
         true
     }
 
-    fn plan(&self) -> Plan {
+    fn suspended(&self) -> bool {
         let power = theme::power();
-        let s = &self.settings;
-        let suspended = (s.pause_battery && power.on_battery) || (s.pause_saver && power.saver);
-        plan(s, &self.paths.data.join("engine.json").to_string_lossy(), suspended)
+        (self.settings.pause_battery && power.on_battery) || (self.settings.pause_saver && power.saver)
+    }
+
+    fn plan(&self) -> Plan {
+        plan(&self.settings, &self.displays, &self.monitors, &self.paths.data.join("engine.json").to_string_lossy(), self.suspended())
+    }
+
+    pub fn engine_state(&self) -> State {
+        let states: Vec<State> = self.engines.iter().map(|e| e.part.state()).collect();
+        if states.contains(&State::Failed) {
+            State::Failed
+        } else if states.contains(&State::Running) {
+            State::Running
+        } else {
+            State::Off
+        }
+    }
+
+    /// Writes the colours and pictures the WinRust panels use.
+    pub fn publish(&self) -> bool {
+        self.publish_as(&self.settings, &self.displays)
+    }
+
+    pub fn publish_as(&self, settings: &Settings, displays: &Displays) -> bool {
+        let see_through = displays.see_through(settings, &self.monitors);
+        theme::publish(settings, &displays.panels(settings, &self.monitors, false, None).own, &see_through)
     }
 
     /// The Windows wallpaper the user had, also while ours is up.
     pub fn own_wallpaper(&self) -> String {
-        std::fs::read_to_string(self.paths.wallpaper_backup()).unwrap_or_else(|_| sys::wallpaper())
+        std::fs::read_to_string(self.paths.wallpaper_backup()).map_or_else(|_| sys::wallpaper(), |text| Original::parse(&text).path)
     }
 
     /// Applies everything a settings change may touch. Returns new problems to tell the user.
     pub fn apply(&mut self, hwnd: HWND) -> Vec<String> {
         sys::set_autostart(self.settings.autostart.then_some(self.paths.exe.as_path()));
         self.write_bar_language();
-        let published = theme::publish(&self.settings);
+        let published = self.publish();
         let told = self.register_hotkeys(hwnd);
         let mut problems = self.supervise();
         problems.extend(told);
@@ -412,38 +485,66 @@ impl Suite {
             restore_shell(&self.paths);
         }
 
-        if self.image != want.image {
-            match &want.image {
-                Some(path) => {
-                    if !self.paths.wallpaper_backup().exists() {
-                        let _ = std::fs::write(self.paths.wallpaper_backup(), sys::wallpaper());
-                    }
-                    sys::set_wallpaper(path);
-                }
-                None => restore_wallpaper(&self.paths),
-            }
-            self.image = want.image;
-        } else if self.image.is_none() {
-            restore_wallpaper(&self.paths); // left over from a crash
+        if want.desktop == Desktop::Keep {
+            // also what a crash left up
+            restore_wallpaper(&self.paths);
+        } else if self.wallpaper != want.desktop {
+            self.show(&want.desktop);
         }
+        self.wallpaper = want.desktop;
 
         // the icon desktop lies over Explorer's: the engine draws in it, so it starts after it
         let starting = self.desktop.state() == State::Running;
         let window = if starting { sys::find_window("Progman", Some("rs-desktop")) as isize } else { 0 };
-        let engine = match self.gate.step(starting && want.engine.is_some(), window, Instant::now()) {
-            Gate::Wait => None,
+        let engines = match self.gate.step(starting && !want.engines.is_empty(), window, Instant::now()) {
+            Gate::Wait => &[][..],
             gate => {
-                if gate == Gate::Restart && want.engine.is_some() {
+                if gate == Gate::Restart && !want.engines.is_empty() {
                     self.reset_engine();
                 }
-                want.engine.as_deref()
+                &want.engines[..]
             }
         };
-        if self.engine.keep(&self.paths.engine, engine, &env, Some(&self.engine_job)) {
+        self.engines.retain_mut(|e| {
+            let wanted = engines.iter().any(|w| w.key == e.key);
+            if !wanted {
+                e.part.stop();
+            }
+            wanted
+        });
+        let mut failed = false;
+        for wanted in engines {
+            let found = self.engines.iter().position(|e| e.key == wanted.key).unwrap_or_else(|| {
+                let part = Part { log: Some(self.paths.data.join("engine.log")), ..Part::default() };
+                self.engines.push(Wallpaper { key: wanted.key.clone(), part, job: Job::new(ENGINE_MEMORY, false) });
+                self.engines.len() - 1
+            });
+            let e = &mut self.engines[found];
+            failed |= e.part.keep(&self.paths.engine, Some(&wanted.args), &env, Some(&e.job));
+        }
+        if failed {
             problems.push(gave_up("frame-rust"));
         }
         self.reap_captures();
         problems
+    }
+
+    fn show(&self, want: &Desktop) {
+        let backup = self.paths.wallpaper_backup();
+        let original = match std::fs::read_to_string(&backup) {
+            Ok(text) => Original::parse(&text),
+            Err(_) => {
+                let original = desktop::capture();
+                // without the way back, nothing is changed
+                if profiles::write(&backup, &original).is_err() {
+                    return log_line(&self.paths.data.join("engine.log"), "wallpaper not changed: the previous one cannot be saved");
+                }
+                original
+            }
+        };
+        if !desktop::apply(want, &original) {
+            log_line(&self.paths.data.join("engine.log"), &format!("Windows refused the wallpaper: {want:?}"));
+        }
     }
 
     /// Forgets the captures that ended and keeps a pen picked inside them.
@@ -463,32 +564,33 @@ impl Suite {
         }
     }
 
-    /// Starts, holds or ends the video behind the WinRust panels, following the running bar.
+    /// Starts, holds or ends the videos behind the WinRust panels, following the running bar.
     fn stream(&mut self) {
-        let power = theme::power();
-        let s = &self.settings;
-        let suspended = (s.pause_battery && power.on_battery) || (s.pause_saver && power.saver);
-        let Some((path, paused)) = panel_video(s, suspended, theme::busy()).filter(|_| self.bar.state() == State::Running) else {
-            self.frames = None;
-            return;
-        };
-        let bg = theme::current(s).bg;
-        match &self.frames {
-            Some(running) if running.path == path => running.set(paused, bg),
-            _ => {
-                // the old one first: both write the same memory
-                self.frames = None;
-                self.frames = Stream::start(&self.paths.engine.with_file_name("libmpv-2.dll"), path, paused, bg);
-                if self.frames.is_none() {
-                    log_line(&self.paths.data.join("engine.log"), &format!("panel video cannot start: {path}"));
-                }
+        let busy = theme::busy().then(|| {
+            let covered = sys::foreground_display();
+            self.monitors.iter().find(|m| m.device == covered).map_or("", |m| m.key.as_str())
+        });
+        let mut wanted = self.displays.panels(&self.settings, &self.monitors, self.suspended(), busy).streams;
+        if self.bar.state() != State::Running {
+            wanted.clear();
+        }
+        let bg = theme::current(&self.settings).bg;
+        // the ended ones first: a successor writes the same memory
+        self.frames.retain(|f| wanted.iter().any(|w| w.index == f.index && w.path == f.path));
+        for w in wanted {
+            match self.frames.iter().find(|f| f.index == w.index) {
+                Some(running) => running.set(w.paused, bg),
+                None => match Stream::start(&self.paths.engine.with_file_name("libmpv-2.dll"), w.index, &w.path, w.paused, bg) {
+                    Some(stream) => self.frames.push(stream),
+                    None => log_line(&self.paths.data.join("engine.log"), &format!("panel video cannot start: {}", w.path)),
+                },
             }
         }
     }
 
     /// The user asked: try the failed parts again and replace the running wallpaper.
     pub fn restart(&mut self) {
-        self.frames = None;
+        self.frames.clear();
         self.reset_engine();
         self.desktop.stop();
         self.desktop = Part::default();
@@ -499,8 +601,10 @@ impl Suite {
 
     /// Stops the engine and forgets its failures: the next tick starts it afresh.
     fn reset_engine(&mut self) {
-        self.engine.stop();
-        self.engine.args.clear();
+        for e in &mut self.engines {
+            e.part.stop();
+            e.part.args.clear();
+        }
     }
 
     /// Explorer came back: its windows, where the wallpaper lived, are new.
@@ -538,8 +642,8 @@ impl Suite {
     }
 
     pub fn shutdown(&mut self) {
-        self.frames = None;
-        self.engine.stop();
+        self.frames.clear();
+        self.engines.iter_mut().for_each(|e| e.part.stop());
         self.desktop.stop();
         if self.paths.shell_marker().exists() {
             restore_shell(&self.paths);

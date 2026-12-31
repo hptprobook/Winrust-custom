@@ -250,6 +250,7 @@ pub(super) unsafe fn tick_and_render(hwnd: HWND) {
         ShowWindow(hwnd, SW_HIDE);
         return HOST.with_borrow_mut(|h| { h.shown = false; h.present = None; });
     }
+    winrust_common::style::on_window(hwnd);
     let theme = CardTheme::live();
     if let Some((br, pose)) = cap_only {
         let cb = LiquidGeom::cap_only_bounds(br, pose, anchor.scale, anchor.mon);

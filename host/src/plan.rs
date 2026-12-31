@@ -1,51 +1,30 @@
 //! What has to run, and when to give up restarting it.
 
-use crate::settings::{Background, Settings, Taskbar};
+use crate::{
+    displays::{Desktop, Displays, Engine, Monitor},
+    settings::{Settings, Taskbar},
+};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Plan {
     pub bar: bool,
     pub desktop_icons: bool,
-    pub image: Option<String>,
-    /// Arguments of `frame-tools`, when a live background has to play.
-    pub engine: Option<Vec<String>>,
+    /// Windows' own wallpaper.
+    pub desktop: Desktop,
+    /// The `frame-tools` processes, when live backgrounds have to play.
+    pub engines: Vec<Engine>,
 }
 
 /// `suspended`: a power rule stops live backgrounds for now.
-pub fn plan(s: &Settings, engine_config: &str, suspended: bool) -> Plan {
+pub fn plan(s: &Settings, displays: &Displays, monitors: &[Monitor], engine_config: &str, suspended: bool) -> Plan {
     let winapril = s.taskbar == Taskbar::WinApril;
-    let (image, engine) = match &s.windows_background {
-        Background::Keep => (None, None),
-        Background::Image(p) => (Some(p.clone()), None),
-        Background::Live(_) if s.paused || suspended => (None, None),
-        Background::Live(p) => {
-            let mut a: Vec<String> = ["run-wallpaper", p, "--no-tray", "--all-displays", "--fps"].map(String::from).into();
-            a.push(s.fps.to_string());
-            if s.volume == 0 {
-                a.push("--mute".into());
-            } else {
-                a.extend(["--unmute".into(), "--volume".into(), s.volume.to_string()]);
-            }
-            a.extend(["--config".into(), engine_config.into()]);
-            if !s.pause_fullscreen {
-                a.push("--no-pause".into());
-            }
-            (None, Some(a))
-        }
-    };
-    Plan { bar: winapril, desktop_icons: winapril && s.desktop_icons, image, engine }
-}
-
-/// The video to play behind the WinRust panels and whether it holds its picture. Web pages and scene
-/// folders need a browser engine and cannot be painted there. `busy`: something covers the screen.
-pub fn panel_video(s: &Settings, suspended: bool, busy: bool) -> Option<(&str, bool)> {
-    let Background::Live(path) = &s.winapril_background else { return None };
-    let lower = path.to_lowercase();
-    if s.taskbar != Taskbar::WinApril || [".html", ".htm", ".json"].iter().any(|end| lower.ends_with(end)) {
-        return None;
+    Plan {
+        bar: winapril,
+        desktop_icons: winapril && s.desktop_icons,
+        desktop: displays.desktop(s, monitors),
+        engines: displays.engines(s, monitors, engine_config, suspended),
     }
-    Some((path, s.winapril_paused || suspended || (busy && s.pause_fullscreen)))
 }
 
 /// What to do with the wallpaper engine, given the desktop window it has to draw in.
@@ -109,40 +88,31 @@ impl Restarts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Background;
+
+    fn simple(s: &Settings, suspended: bool) -> Plan {
+        plan(s, &Displays::default(), &[], "c.json", suspended)
+    }
 
     #[test]
     fn the_windows_taskbar_mode_starts_no_shell_part() {
         let s = Settings { desktop_icons: true, ..Settings::default() };
-        let p = plan(&s, "c.json", false);
-        assert!(!p.bar && !p.desktop_icons && p.engine.is_none() && p.image.is_none());
+        let p = simple(&s, false);
+        assert!(!p.bar && !p.desktop_icons && p.engines.is_empty() && p.desktop == Desktop::Keep);
     }
 
     #[test]
     fn a_live_background_starts_the_engine_unless_paused() {
         let mut s = Settings { windows_background: Background::Live("a b.mp4".into()), ..Settings::default() };
-        let args = plan(&s, "c.json", false).engine.unwrap();
-        assert!(plan(&s, "c.json", true).engine.is_none());
+        let engines = simple(&s, false).engines;
+        let args = engines[0].args.clone();
+        assert!(simple(&s, true).engines.is_empty());
         s.taskbar = Taskbar::WinApril;
-        assert_eq!(plan(&s, "c.json", false).engine.unwrap(), args, "the taskbar choice never changes the desktop background");
+        assert_eq!(simple(&s, false).engines, engines, "the taskbar choice never changes the desktop background");
         assert_eq!(args[..2], ["run-wallpaper".to_string(), "a b.mp4".to_string()]);
         assert!(args.contains(&"--mute".to_string()) && args.ends_with(&["--config".into(), "c.json".into()]));
         s.paused = true;
-        assert!(plan(&s, "c.json", false).engine.is_none());
-    }
-
-    #[test]
-    fn the_panel_video_needs_the_winapril_taskbar_and_holds_when_told() {
-        let mut s = Settings { winapril_background: Background::Live("w.MP4".into()), ..Settings::default() };
-        assert_eq!(panel_video(&s, false, false), None);
-        s.taskbar = Taskbar::WinApril;
-        assert_eq!(panel_video(&s, false, false), Some(("w.MP4", false)));
-        assert_eq!(panel_video(&s, true, false), Some(("w.MP4", true)));
-        assert_eq!(panel_video(&s, false, true), Some(("w.MP4", true)));
-        s.pause_fullscreen = false;
-        assert_eq!(panel_video(&s, false, true), Some(("w.MP4", false)));
-        assert!(plan(&s, "c.json", false).engine.is_none(), "it never reaches the Windows desktop");
-        s.winapril_background = Background::Live("page.html".into());
-        assert_eq!(panel_video(&s, false, false), None);
+        assert!(simple(&s, false).engines.is_empty());
     }
 
     #[test]

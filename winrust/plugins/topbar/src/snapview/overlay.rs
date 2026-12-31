@@ -124,6 +124,7 @@ unsafe fn accent() -> u32 {
 unsafe fn paint(h: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(h, &mut ps);
+    winrust_common::style::on_window(h);
     let mut cr: RECT = zeroed();
     GetClientRect(h, &mut cr);
     let fill = ACCENT.get().unwrap_or_else(|| {

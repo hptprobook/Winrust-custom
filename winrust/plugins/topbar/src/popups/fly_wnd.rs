@@ -67,6 +67,7 @@ pub(crate) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let wdc = BeginPaint(hwnd, &mut ps);
+            winrust_common::style::on_window(hwnd);
             let mut r: RECT = zeroed();
             GetClientRect(hwnd, &mut r);
             // drawn off screen first: painting every animation frame straight to the window flickered (#199)

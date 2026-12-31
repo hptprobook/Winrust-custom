@@ -45,6 +45,7 @@ unsafe fn draw_dib_preview(dc: HDC, thumb: &[u8], w: i32, h: i32, dst: RECT) {
 pub(super) unsafe fn paint(hw: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hw, &mut ps);
+    winrust_common::style::on_window(hw);
     let mut cr: RECT = zeroed();
     GetClientRect(hw, &mut cr);
     let (w, h) = (cr.right.max(1), cr.bottom.max(1));

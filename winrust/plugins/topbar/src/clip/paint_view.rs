@@ -6,6 +6,7 @@ use super::draw::*;
 pub(super) unsafe fn paint(hw: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hw, &mut ps);
+    winrust_common::style::on_window(hw);
     let p = ps.rcPaint;
     let (pw, ph) = ((p.right - p.left).max(1), (p.bottom - p.top).max(1));
     let (hdc, back) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, pw, ph));

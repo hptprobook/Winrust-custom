@@ -47,6 +47,7 @@ pub(crate) unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
     }
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
+    winrust_common::style::on_window(hwnd);
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
     if let Some(kind) = TIP_OSD.get() {

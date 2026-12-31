@@ -193,9 +193,15 @@ static OPACITY: CachedU8 = CachedU8::new("bar-opacity.txt", 100);
 
 /// How opaque the topbar's background is, percent (0..=100; 0 = only the icons and texts show). Re-read once a second.
 pub fn bar_opacity() -> u8 {
-    if let Some(d) = super::winapril::current() { return d.alpha; }
+    // of the display under the window being painted
+    if let Some(alpha) = super::winapril::opacity() { return alpha; }
     if let Some(look) = windows_looks::active() { return look.opacity; }
     OPACITY.get(|s| s.and_then(|s| s.trim().parse::<u8>().ok()).map_or(100, |v| v.min(100)))
+}
+
+/// What decides the opacity on any display: for change detection, which has no window.
+pub fn bar_opacity_key() -> (u8, &'static [(&'static str, u8)]) {
+    super::winapril::current().map_or_else(|| (bar_opacity(), &[][..]), |d| (d.alpha, d.see))
 }
 
 pub fn try_set_bar_opacity(v: u8) -> io::Result<()> {

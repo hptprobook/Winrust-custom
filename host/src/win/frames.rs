@@ -31,6 +31,10 @@ const PIXELS: usize = W * H * 4;
 /// One writer at a time: a stream that is being torn down must not overwrite its successor.
 static WRITE: Mutex<()> = Mutex::new(());
 
+fn name(index: usize) -> String {
+    if index == 0 { NAME.into() } else { format!("{NAME}.{index}") }
+}
+
 struct Shared {
     mapping: HANDLE,
     view: *mut u8,
@@ -41,9 +45,10 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
-    fn open() -> Option<Shared> {
+    /// Index 0 is the memory every panel reads; displays with their own video have `.n` after it.
+    fn open(index: usize) -> Option<Shared> {
         unsafe {
-            let mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, null(), PAGE_READWRITE, 0, (HEADER + PIXELS) as u32, wide(NAME).as_ptr());
+            let mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, null(), PAGE_READWRITE, 0, (HEADER + PIXELS) as u32, wide(name(index)).as_ptr());
             if mapping.is_null() {
                 return None;
             }
@@ -149,20 +154,21 @@ struct Control {
 
 /// A running stream; dropping it takes the video away at once and tears mpv down on its own thread.
 pub struct Stream {
+    pub index: usize,
     pub path: String,
     control: Arc<Control>,
     shared: Arc<Shared>,
 }
 
 impl Stream {
-    pub fn start(dll: &Path, path: &str, paused: bool, bg: u32) -> Option<Stream> {
+    pub fn start(dll: &Path, index: usize, path: &str, paused: bool, bg: u32) -> Option<Stream> {
         let api = api(dll)?;
         let file = CString::new(path).ok()?;
-        let shared = Arc::new(Shared::open()?);
+        let shared = Arc::new(Shared::open(index)?);
         let control = Arc::new(Control { stop: false.into(), paused: paused.into(), wash: bg.into() });
         let (theirs, view) = (control.clone(), shared.clone());
         std::thread::Builder::new().name("winapril-frames".into()).spawn(move || unsafe { run(api, file, &theirs, &view) }).ok()?;
-        Some(Stream { path: path.to_string(), control, shared })
+        Some(Stream { index, path: path.to_string(), control, shared })
     }
 
     pub fn set(&self, paused: bool, bg: u32) {

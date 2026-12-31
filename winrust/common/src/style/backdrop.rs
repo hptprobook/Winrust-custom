@@ -1,5 +1,6 @@
 //! GDI style backdrop painter and Win32 acrylic glass composition helper.
 use super::{Style, mix, pal, rgb, style};
+pub use super::winapril::{behind, on_window};
 
 /// The user's picture covering `r`, under a wash that keeps the panel readable. False when it cannot be read.
 ///
@@ -8,15 +9,17 @@ use super::{Style, mix, pal, rgb, style};
 unsafe fn picture(g: *mut windows_sys::Win32::Graphics::GdiPlus::GpGraphics, r: windows_sys::Win32::Foundation::RECT, path: &'static str, wash: u32) -> bool {
     use std::sync::Mutex;
     use windows_sys::Win32::Graphics::GdiPlus::*;
-    /// Decoded once per path, shrunk to screen-panel size: (path, image pointer, width, height).
-    static LAST: Mutex<Option<(&str, usize, i32, i32)>> = Mutex::new(None);
+    /// Decoded once per path, shrunk to screen-panel size: (path, image pointer, width, height). Displays
+    /// with different pictures take turns, so the last few are kept.
+    static LAST: Mutex<Vec<(&str, usize, i32, i32)>> = Mutex::new(Vec::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        if last.is_none_or(|l| l.0 != path) {
-            if let Some((_, old, ..)) = last.take()
-                && old != 0
-            {
-                GdipDisposeImage(old as *mut GpImage);
+        if !last.iter().any(|l| l.0 == path) {
+            if last.len() >= 6 {
+                let (_, old, ..) = last.remove(0);
+                if old != 0 {
+                    GdipDisposeImage(old as *mut GpImage);
+                }
             }
             let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
             let (mut full, mut small): (*mut GpImage, *mut GpImage) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -32,9 +35,9 @@ unsafe fn picture(g: *mut windows_sys::Win32::Graphics::GdiPlus::GpGraphics, r: 
                 }
                 GdipDisposeImage(full); // also lets go of the file
             }
-            *last = Some((path, small as usize, w as i32, h as i32));
+            last.push((path, small as usize, w as i32, h as i32));
         }
-        let Some((_, image, w, h)) = *last else { return false };
+        let Some(&(_, image, w, h)) = last.iter().find(|l| l.0 == path) else { return false };
         if image == 0 {
             return false;
         }
@@ -59,7 +62,8 @@ pub unsafe fn backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sy
         return;
     }
     if let Some(d) = super::winapril::current() {
-        if unsafe { super::live::paint(dc, r) } {
+        let (image, frames) = super::winapril::behind();
+        if frames.is_some_and(|index| unsafe { super::live::paint(dc, r, index) }) {
             return;
         }
         // the WinApril theme: the video frame, else the picture, else its surface with soft glows of the accent
@@ -70,7 +74,7 @@ pub unsafe fn backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sy
         let argb = |c: u32, a: f32| ((a.clamp(0.0, 1.0) * 255.0) as u32) << 24 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
         unsafe {
             GdipSetClipRectI(g, r.left, r.top, r.right - r.left, r.bottom - r.top, CombineModeIntersect);
-            if !d.backdrop.is_some_and(|path| picture(g, r, path, argb(d.bg, 0.74))) {
+            if !image.is_some_and(|path| picture(g, r, path, argb(d.bg, 0.74))) {
                 tinted(g, r, [d.accent, d.hover, d.bg], |c, a| argb(c, a * 0.55));
             }
             GdipDeleteGraphics(g);

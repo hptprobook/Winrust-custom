@@ -2,7 +2,7 @@
 
 One Windows desktop app: WinRust taskbar and Start menu, frame-rust live wallpapers and
 Flameshot capture, run by one host with one tray icon. Vietnamese (default) and English.
-Version 0.2.1 (pre-release). Status: tested under Wine only; **0.2.1 is not yet checked on Windows**.
+Version 0.2.2 (pre-release). Status: tested under Wine only; **0.2.2 is not yet checked on Windows**.
 
 Run `WinApril.exe` from the assembled folder (see `BUILD.md`). Explorer stays the
 Windows shell. Autostart is off.
@@ -12,12 +12,21 @@ Windows shell. Autostart is off.
 - Theme: purple (default), blue, teal, orange, pink; light, dark or follow Windows; transparency
   slider; effects are reduced in battery saver. The host writes
   `%ProgramData%\WinRust\winapril-theme.txt`, read by WinRust and Flameshot.
-- Wallpapers: two independent choices, each a picture or a video (MP4). "Windows background" is
-  the desktop itself, also while WinApril draws the desktop icons. "WinApril background" is drawn
-  behind the taskbar, Start and the other bar panels only (640x360, silent); it never changes the
-  desktop. Videos stop on a full screen app and follow the battery rules. Settings saved by an
-  earlier build that showed the panel wallpaper on the desktop keep that desktop: it becomes the
-  "Windows" choice. The wallpaper engine writes `%APPDATA%\WinApril\engine.log`.
+- Wallpapers: two independent choices per display, each a picture or a video (MP4). "Windows
+  background" is the desktop itself, also while WinApril draws the desktop icons. "WinApril
+  background" is drawn behind the taskbar, Start and the other bar panels only (640x360, silent);
+  it never changes the desktop. The page shows the real displays with resolution and refresh rate.
+  Choose "Each display", "Same on all" or "Span", and pick from the menu under a preview, from the
+  library, or drag a preview, a library card or a file onto a display. Choices follow a display
+  when it is unplugged and connected again (`%APPDATA%\WinApril\wallpapers-displays.json`).
+  Videos stop on a full screen app on their display and follow the battery rules.
+  Volume, transparency and "pause while gaming" are set per display in "Each display"; "Same on all"
+  and "Span" share one value, taken from the selected display, and every display gets its own back
+  afterwards. Span is one picture, so a full screen or maximized window on any display holds all of
+  it. The same video on several displays is heard once, at the loudest volume.
+  When the desktop picture cannot be decoded, WinApril
+  uses Windows' own copy, then the last good picture, then the system colour, and logs it. The
+  wallpaper engine writes `%APPDATA%\WinApril\engine.log`.
 - Keys: also Ctrl+Shift+P (pause wallpaper) and Ctrl+Shift+D (open the panel). Configurable.
 - Capture keys: Print Screen (region), Ctrl+Print Screen (full screen to clipboard). Configurable.
 - Recording a key: Print Screen, F1-F24, Insert, Home, End, Page Up, Page Down, Pause and Scroll
@@ -86,7 +95,7 @@ for.
 - Frosted glass is layered translucency over a blurred picture, not a Windows (DWM) blur.
 - The panel and tray window are custom drawn: keyboard works, screen readers do not.
 - WinRust's own screenshot shortcut settings do nothing while the host owns the keys.
-- Restoring a static wallpaper does not restore per-monitor images or a slideshow.
+- Restoring the Windows wallpaper does not restore a slideshow.
 - With Explorer running, Win+Shift+S stays with Windows. Windows 11 can give Print Screen
   to the Snipping Tool; this behaviour is not verified.
 - The editor's Save dialog follows the Windows language.

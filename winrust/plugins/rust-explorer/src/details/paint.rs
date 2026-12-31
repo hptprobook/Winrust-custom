@@ -53,6 +53,7 @@ unsafe fn draw_chars(dc: HDC, font: HFONT, chars: &[char], x: i32, y: i32, lh: i
 pub(super) unsafe fn paint(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(h, &mut ps);
+    winrust_common::style::on_window(h);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
     if cr.right <= 0 || cr.bottom <= 0 { EndPaint(h, &ps); return; }

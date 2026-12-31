@@ -118,6 +118,7 @@ pub(super) fn summary() -> String {
 pub(super) unsafe fn paint(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(h, &mut ps);
+    winrust_common::style::on_window(h);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
     thread_local!(static FRAME: winrust_common::backbuf::BackBuffer = const { winrust_common::backbuf::BackBuffer::new() });

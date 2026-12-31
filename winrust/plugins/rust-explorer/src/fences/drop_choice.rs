@@ -193,6 +193,7 @@ unsafe extern "system" fn choice_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let dc = BeginPaint(h, &mut ps);
+            winrust_common::style::on_window(h);
             EndPaint(h, &ps);
             if !dc.is_null() { paint_window(h); }
             0

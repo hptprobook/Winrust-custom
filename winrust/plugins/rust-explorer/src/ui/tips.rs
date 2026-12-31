@@ -71,6 +71,7 @@ unsafe extern "system" fn tip_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
     if m != WM_PAINT { return DefWindowProcW(h, m, wp, lp); }
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(h, &mut ps);
+    winrust_common::style::on_window(h);
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(h, &mut r);
     fill(dc, r, pal().line, sc(8));

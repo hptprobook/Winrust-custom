@@ -59,6 +59,7 @@ fn problem_text(p: &Problem) -> String {
 unsafe fn on_paint(hw: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(hw, &mut ps);
+    winrust_common::style::on_window(hw);
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hw, &mut rc);
     let dc = CreateCompatibleDC(wdc);

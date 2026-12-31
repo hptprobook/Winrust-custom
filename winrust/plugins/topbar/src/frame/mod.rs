@@ -69,6 +69,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             BeginPaint(h, &mut ps);
+            winrust_common::style::on_window(h);
             EndPaint(h, &ps);
             0
         }

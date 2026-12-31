@@ -2,8 +2,22 @@
 //! sign-in; the desktop makes it again when the wallpaper changes while it runs (#188).
 use std::{path::{Path, PathBuf}, ptr, time::SystemTime};
 
+mod copy;
 mod screens;
+mod system;
 pub use screens::{clear_screens, screens, set_everywhere, set_screen};
+
+/// What each display with a picture of its own shows: the one chosen in WinRust, else Windows' picture for that display.
+pub fn display_pictures() -> Vec<(String, PathBuf)> {
+    merged(screens(), system::per_display())
+}
+
+fn merged(mut own: Vec<(String, PathBuf)>, windows: Vec<(String, PathBuf)>) -> Vec<(String, PathBuf)> {
+    for (key, p) in windows {
+        if !own.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) { own.push((key, p)); }
+    }
+    own
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -208,7 +222,7 @@ pub type Stamps = Vec<(String, Option<PathBuf>, Option<SystemTime>)>;
 /// Changes when `stamp` does, for the common picture or for a screen's own.
 pub fn stamps() -> Stamps {
     let (src, time) = stamp();
-    let own = screens().into_iter().map(|(key, p)| { let time = modified(&p); (key, Some(p), time) });
+    let own = display_pictures().into_iter().map(|(key, p)| { let time = modified(&p); (key, Some(p), time) });
     [(String::new(), src, time)].into_iter().chain(own).collect()
 }
 
@@ -248,35 +262,32 @@ fn replace_file(tmp: &Path, dst: &Path) -> bool {
     ok
 }
 
+/// The pictures to try, best first: the chosen one, then Explorer's own decoded copy.
+fn candidates() -> Vec<PathBuf> {
+    let transcoded = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Themes\TranscodedWallpaper"));
+    value().map(PathBuf::from).into_iter().chain(transcoded).filter(|p| p.is_file()).collect()
+}
+
+fn decode(src: &Path, dst: &Path) -> bool {
+    if !src.extension().is_some_and(|e| e.eq_ignore_ascii_case("bmp")) { return to_bmp(&src.to_string_lossy(), dst); }
+    if std::fs::copy(src, dst).is_err() { return false; }
+    let loaded = bitmap(dst);
+    if loaded != 0 { unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(loaded as _) }; }
+    loaded != 0
+}
+
 /// Makes the BMP and returns the file to show. Writes via a temp file and replaces atomically so a concurrent
 /// desktop reload never reads a missing or half-written BMP, and records the source path so switching to an
 /// older image before restart is never skipped (#108, #111, #3771).
 pub fn bmp(changed: bool) -> Option<PathBuf> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dst = copy_path()?;
-    let Some(src) = source() else {
-        // a solid colour (or no picture): drop the old BMP so the desktop paints the colour instead of the last picture
+    if solid_color() {
+        // drop the old BMP so the desktop paints the colour instead of the last picture
         let _ = std::fs::remove_file(&dst);
         let _ = std::fs::remove_file(dst.with_extension("src"));
         return None;
-    };
-    let src_s = src.to_string_lossy();
-    // the system wallpaper may be our own copy (rs-shell sets it): removing it here would delete the source
-    if src_s.eq_ignore_ascii_case(&dst.to_string_lossy()) { return Some(src); }
-    std::fs::create_dir_all(dst.parent()?).ok()?;
-    let stamp = dst.with_extension("src");
-    let recorded = std::fs::read_to_string(&stamp).ok();
-    let is_bmp = src.extension().is_some_and(|e| e.eq_ignore_ascii_case("bmp"));
-    if needs_convert(changed, dst.is_file(), modified(&dst), modified(&src), recorded.as_deref(), &src) {
-        let tmp = dst.with_file_name(format!("wallpaper.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        let written = if is_bmp { std::fs::copy(&src, &tmp).is_ok() } else { to_bmp(&src_s, &tmp) };
-        if written && replace_file(&tmp, &dst) {
-            let _ = std::fs::write(&stamp, src_s.as_bytes());
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-        }
     }
-    if is_bmp { Some(src) } else { dst.is_file().then_some(dst) }
+    copy::refresh(changed, &candidates(), &dst, decode, |line| copy::log_beside(&dst, line))
 }
 
 #[cfg(test)]
