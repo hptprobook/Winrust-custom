@@ -1,0 +1,435 @@
+//! The running state: what is on, what crashed, and how Windows gets back to normal.
+
+use super::{
+    frames::Stream,
+    sys::{self, Job},
+    theme,
+};
+use winapril::{
+    hotkey::{self, Conflict},
+    plan::{Plan, Restarts, panel_video, plan},
+    settings::{Settings, Taskbar},
+};
+use std::{
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command},
+    time::{Duration, Instant, SystemTime},
+};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// A runaway wallpaper is ended (and restarted within the limit) before it takes the machine.
+const ENGINE_MEMORY: usize = 2 << 30;
+
+/// Where the parts are (next to the host) and where the user's files are.
+pub struct Paths {
+    pub exe: PathBuf,
+    pub bar: PathBuf,
+    pub explorer: PathBuf,
+    pub engine: PathBuf,
+    pub capture: PathBuf,
+    pub data: PathBuf,
+}
+
+impl Paths {
+    pub fn new() -> Paths {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let root = exe.parent().map(PathBuf::from).unwrap_or_default();
+        let appdata = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default());
+        let data = appdata.join("WinApril");
+        // settings and recovery files saved while the app was called Dragon Desktop
+        if !data.exists() {
+            let _ = std::fs::rename(appdata.join("DragonDesktop"), &data);
+        }
+        Paths {
+            bar: root.join(r"shell\topbar.exe"),
+            explorer: root.join(r"shell\rust-explorer.exe"),
+            engine: root.join(r"engine\frame-tools.exe"),
+            capture: root.join(r"capture\flameshot.exe"),
+            exe,
+            data,
+        }
+    }
+
+    pub fn settings(&self) -> PathBuf {
+        self.data.join("settings.ini")
+    }
+    /// Present while the WinRust shell is up: Windows' taskbar has to be given back.
+    pub fn shell_marker(&self) -> PathBuf {
+        self.data.join("shell.lock")
+    }
+    /// The Windows background from before our picture.
+    fn wallpaper_backup(&self) -> PathBuf {
+        self.data.join("wallpaper.bak")
+    }
+}
+
+/// Stops the shell parts and gives the taskbar back. Safe to call when nothing runs.
+pub fn restore_shell(paths: &Paths) {
+    let bar = sys::find_window("topbar", None);
+    if !bar.is_null() {
+        unsafe { PostMessageW(bar, WM_CLOSE, 0, 0) };
+        let until = Instant::now() + Duration::from_secs(3);
+        while !sys::find_window("topbar", None).is_null() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        sys::kill_window_owner(sys::find_window("topbar", None));
+    }
+    sys::kill_window_owner(sys::find_window("Progman", Some("rs-desktop")));
+    if paths.bar.exists() {
+        let _ = Command::new(&paths.bar).arg("--restore").status();
+    }
+    let _ = std::fs::remove_file(paths.shell_marker());
+}
+
+pub fn restore_wallpaper(paths: &Paths) {
+    if let Ok(old) = std::fs::read_to_string(paths.wallpaper_backup()) {
+        sys::set_wallpaper(&old);
+        let _ = std::fs::remove_file(paths.wallpaper_backup());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Off,
+    Running,
+    /// Missing, or it stopped too often.
+    Failed,
+}
+
+#[derive(Default)]
+pub struct Part {
+    child: Option<Child>,
+    args: Vec<String>,
+    restarts: Restarts,
+    failed: bool,
+}
+
+impl Part {
+    pub fn state(&self) -> State {
+        match (&self.child, self.failed) {
+            (_, true) => State::Failed,
+            (Some(_), _) => State::Running,
+            _ => State::Off,
+        }
+    }
+
+    /// Brings the part to `want`. Returns true when it has just been given up.
+    fn keep(&mut self, exe: &PathBuf, want: Option<&[String]>, env: &[(&str, &str)], job: Option<&Job>) -> bool {
+        let exited = self.child.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
+        if exited {
+            self.child = None;
+        }
+        let Some(args) = want else {
+            self.stop();
+            self.args.clear();
+            self.restarts.reset();
+            self.failed = false;
+            return false;
+        };
+        if self.args != args {
+            self.stop();
+            self.args = args.to_vec();
+            self.restarts.reset();
+            self.failed = false;
+        }
+        if self.child.is_some() || self.failed {
+            return false;
+        }
+        // the first start counts too: a part that dies at once is tried three times
+        let child = self.restarts.allow(Instant::now()).then(|| {
+            let mut command = Command::new(exe);
+            command.args(args).envs(env.iter().copied()).creation_flags(CREATE_NO_WINDOW | if job.is_some() { BELOW_NORMAL_PRIORITY_CLASS } else { 0 });
+            if let Some(dir) = exe.parent() {
+                command.current_dir(dir);
+            }
+            command.spawn().ok()
+        });
+        match child.flatten() {
+            Some(child) => {
+                if let Some(job) = job {
+                    job.adopt(&child);
+                }
+                self.child = Some(child);
+                false
+            }
+            None => {
+                self.failed = true;
+                true
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+pub struct Suite {
+    pub paths: Paths,
+    pub settings: Settings,
+    saved: Option<SystemTime>,
+    pub bar: Part,
+    pub desktop: Part,
+    pub engine: Part,
+    engine_job: Job,
+    capture_job: Job,
+    captures: Vec<Child>,
+    image: Option<String>,
+    /// The video behind the WinRust panels.
+    frames: Option<Stream>,
+    pub conflicts: Vec<String>,
+}
+
+impl Suite {
+    pub fn new(paths: Paths) -> Suite {
+        let _ = std::fs::create_dir_all(&paths.data);
+        let text = std::fs::read_to_string(paths.settings()).ok();
+        let settings = Settings::parse(text.as_deref().unwrap_or(""));
+        let mut suite = Suite {
+            paths,
+            settings,
+            saved: None,
+            bar: Part::default(),
+            desktop: Part::default(),
+            engine: Part::default(),
+            engine_job: Job::new(ENGINE_MEMORY, false),
+            capture_job: Job::new(0, true),
+            captures: Vec::new(),
+            image: None,
+            frames: None,
+            conflicts: Vec::new(),
+        };
+        if text.is_none() {
+            suite.save();
+        } else {
+            suite.saved = suite.modified();
+        }
+        suite
+    }
+
+    fn modified(&self) -> Option<SystemTime> {
+        std::fs::metadata(self.paths.settings()).and_then(|m| m.modified()).ok()
+    }
+
+    pub fn save(&mut self) {
+        let _ = std::fs::write(self.paths.settings(), self.settings.text());
+        self.saved = self.modified();
+    }
+
+    /// True when the file was edited outside (by hand, or by another part of the suite).
+    pub fn reload_if_changed(&mut self) -> bool {
+        let now = self.modified();
+        if now == self.saved {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(self.paths.settings()) else { return false };
+        self.saved = now;
+        self.settings = Settings::parse(&text);
+        true
+    }
+
+    fn plan(&self) -> Plan {
+        let power = theme::power();
+        let s = &self.settings;
+        let suspended = (s.pause_battery && power.on_battery) || (s.pause_saver && power.saver);
+        plan(s, &self.paths.data.join("engine.json").to_string_lossy(), suspended)
+    }
+
+    /// The Windows wallpaper the user had, also while ours is up.
+    pub fn own_wallpaper(&self) -> String {
+        std::fs::read_to_string(self.paths.wallpaper_backup()).unwrap_or_else(|_| sys::wallpaper())
+    }
+
+    /// Applies everything a settings change may touch. Returns new problems to tell the user.
+    pub fn apply(&mut self, hwnd: HWND) -> Vec<String> {
+        sys::set_autostart(self.settings.autostart.then_some(self.paths.exe.as_path()));
+        self.write_bar_language();
+        let published = theme::publish(&self.settings);
+        let told = self.register_hotkeys(hwnd);
+        let mut problems = self.supervise();
+        problems.extend(told);
+        if !published {
+            problems.push(self.settings.language.pick("Không ghi được tệp màu chủ đề", "Cannot write the theme file").into());
+        }
+        problems
+    }
+
+    /// WinRust keeps its language in its own file, shared by all its programs.
+    fn write_bar_language(&self) {
+        if let Some(root) = std::env::var_os("ProgramData") {
+            let dir = PathBuf::from(root).join("WinRust");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("lang.txt"), self.settings.language.code());
+        }
+    }
+
+    fn keys(&self) -> [&str; 4] {
+        let s = &self.settings;
+        [&s.capture_key, &s.screen_key, &s.pause_key, &s.panel_key]
+    }
+
+    pub fn unregister_hotkeys(hwnd: HWND) {
+        for id in 1..=4 {
+            unsafe { UnregisterHotKey(hwnd, id) };
+        }
+    }
+
+    pub fn register_hotkeys(&mut self, hwnd: HWND) -> Vec<String> {
+        let lang = self.settings.language;
+        let winrust = (self.settings.taskbar == Taskbar::WinApril).then(|| {
+            let appdata = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default());
+            std::fs::read_to_string(appdata.join(r"WinRust\shortcuts.txt")).unwrap_or_default()
+        });
+        let (keys, conflicts) = hotkey::resolve(self.keys(), winrust.as_deref());
+        let mut told: Vec<String> = conflicts
+            .into_iter()
+            .map(|c| match c {
+                Conflict::Invalid(k) => format!("{}: {k}", lang.pick("Phím tắt không hợp lệ", "Invalid shortcut")),
+                Conflict::Duplicate(k) => format!("{}: {k}", lang.pick("Hai lệnh dùng chung phím", "Two commands use the same key")),
+                Conflict::WinRust(k, id) => format!("{k} {} {id}", lang.pick("đã được WinRust dùng cho", "is used by WinRust for")),
+            })
+            .collect();
+        Self::unregister_hotkeys(hwnd);
+        for (i, key) in keys.iter().enumerate() {
+            if let Some(k) = key
+                && unsafe { RegisterHotKey(hwnd, i as i32 + 1, k.mods | MOD_NOREPEAT, k.vk) } == 0
+            {
+                told.push(format!("{}: {}", self.keys()[i], lang.pick("chương trình khác đang giữ phím này", "another program holds this key")));
+            }
+        }
+        self.conflicts = told.clone();
+        told
+    }
+
+    /// Called on every tick: starts, stops and restarts the parts.
+    pub fn supervise(&mut self) -> Vec<String> {
+        let want = self.plan();
+        let lang = self.settings.language;
+        let env = [("WINAPRIL_MANAGED", "1"), ("WINAPRIL_LANG", lang.code())];
+        let mut problems = Vec::new();
+        let gave_up = |name: &str| format!("{name}: {}", lang.pick("không chạy được (thiếu tệp hoặc dừng liên tục)", "cannot run (missing file or keeps stopping)"));
+
+        let shell_was_up = self.paths.shell_marker().exists();
+        if want.bar && !shell_was_up && self.paths.bar.exists() {
+            let _ = std::fs::write(self.paths.shell_marker(), "1");
+            // gives Windows' taskbar back if the host itself dies
+            let _ = Command::new(&self.paths.exe).args(["--guard", &std::process::id().to_string()]).spawn();
+        }
+        let none: [String; 0] = [];
+        if self.bar.keep(&self.paths.bar, want.bar.then_some(&none[..]), &env, None) {
+            problems.push(gave_up("WinRust"));
+        }
+        self.stream();
+        let desktop_args = ["--desktop".to_string()];
+        let icons = want.desktop_icons && self.bar.state() == State::Running;
+        if self.desktop.keep(&self.paths.explorer, icons.then_some(&desktop_args[..]), &env, None) {
+            problems.push(gave_up("rust-explorer"));
+        }
+        // no bar (off, or given up): Windows gets its taskbar back
+        if self.bar.state() != State::Running && self.paths.shell_marker().exists() {
+            self.desktop.stop();
+            restore_shell(&self.paths);
+        }
+
+        if self.image != want.image {
+            match &want.image {
+                Some(path) => {
+                    if !self.paths.wallpaper_backup().exists() {
+                        let _ = std::fs::write(self.paths.wallpaper_backup(), sys::wallpaper());
+                    }
+                    sys::set_wallpaper(path);
+                }
+                None => restore_wallpaper(&self.paths),
+            }
+            self.image = want.image;
+        } else if self.image.is_none() {
+            restore_wallpaper(&self.paths); // left over from a crash
+        }
+
+        if self.engine.keep(&self.paths.engine, want.engine.as_deref(), &env, Some(&self.engine_job)) {
+            problems.push(gave_up("frame-rust"));
+        }
+        self.captures.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        problems
+    }
+
+    /// Starts, holds or ends the video behind the WinRust panels, following the running bar.
+    fn stream(&mut self) {
+        let power = theme::power();
+        let s = &self.settings;
+        let suspended = (s.pause_battery && power.on_battery) || (s.pause_saver && power.saver);
+        let Some((path, paused)) = panel_video(s, suspended, theme::busy()).filter(|_| self.bar.state() == State::Running) else {
+            self.frames = None;
+            return;
+        };
+        let bg = theme::current(s).bg;
+        match &self.frames {
+            Some(running) if running.path == path => running.set(paused, bg),
+            _ => {
+                // the old one first: both write the same memory
+                self.frames = None;
+                self.frames = Stream::start(&self.paths.engine.with_file_name("libmpv-2.dll"), path, paused, bg);
+            }
+        }
+    }
+
+    /// The user asked: try the failed parts again and replace the running wallpaper.
+    pub fn restart(&mut self) {
+        self.frames = None;
+        self.engine.stop();
+        self.engine = Part::default();
+        self.desktop.stop();
+        self.desktop = Part::default();
+        self.bar.stop();
+        self.bar = Part::default();
+        restore_shell(&self.paths);
+    }
+
+    /// Explorer came back: its windows, where the wallpaper lived, are new.
+    pub fn explorer_restarted(&mut self) {
+        self.engine.stop();
+        self.engine.args.clear();
+    }
+
+    pub fn capture(&mut self, whole_screen: bool) -> Result<(), String> {
+        // an overlay in front already: a second one would capture the first
+        unsafe {
+            let front = GetForegroundWindow();
+            let pid = sys::window_pid(front);
+            let mut r = std::mem::zeroed();
+            if self.captures.iter().any(|c| c.id() == pid) && GetWindowRect(front, &mut r) != 0 && r.right - r.left >= GetSystemMetrics(SM_CXSCREEN) {
+                return Ok(());
+            }
+        }
+        let args: &[&str] = if whole_screen { &["full", "-c"] } else { &["gui"] };
+        let child = Command::new(&self.paths.capture)
+            .args(args)
+            .env("WINAPRIL_LANG", self.settings.language.code())
+            .spawn()
+            .map_err(|e| format!("Flameshot: {e}"))?;
+        self.capture_job.adopt(&child);
+        unsafe { AllowSetForegroundWindow(child.id()) };
+        self.captures.push(child);
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) {
+        self.frames = None;
+        self.engine.stop();
+        self.desktop.stop();
+        if self.paths.shell_marker().exists() {
+            restore_shell(&self.paths);
+        }
+        self.bar.stop();
+        restore_wallpaper(&self.paths);
+    }
+}
