@@ -53,8 +53,9 @@ void CaptureToolButton::initButton()
       ConfigHandler().shortcut(QVariant::fromValue(m_buttonType).toString());
     if (m_buttonType == CaptureTool::TYPE_COPY &&
         ConfigHandler().copyOnDoubleClick()) {
-        tooltip += QStringLiteral(" (%1Left Double-Click)")
-                     .arg(shortcut.isEmpty() ? QString() : shortcut + " or ");
+        tooltip += QStringLiteral(" (%1)").arg(
+          shortcut.isEmpty() ? tr("Left Double-Click")
+                             : tr("%1 or Left Double-Click").arg(shortcut));
     } else if (!shortcut.isEmpty()) {
         tooltip += QStringLiteral(" (%1)").arg(shortcut);
     }

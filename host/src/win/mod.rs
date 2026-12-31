@@ -1,11 +1,13 @@
 //! The host window: tray icon, shortcuts, timer, and what the WinApril windows ask for.
 
 mod frames;
+mod http;
 mod paint;
 mod panel;
 mod suite;
 mod sys;
 mod theme;
+mod update;
 mod video;
 
 use winapril::{
@@ -28,11 +30,16 @@ const TRAY: u32 = WM_APP + 1;
 const CAPTURE: u32 = WM_APP + 40;
 /// A second start of the program asks the running one to show its panel.
 const SHOW: u32 = WM_APP + 41;
+/// An update job has news.
+const UPDATE: u32 = WM_APP + 42;
+const BALLOON_CLICK: u32 = WM_USER + 5;
 
 thread_local! {
     static SUITE: RefCell<Option<Suite>> = const { RefCell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static HOST: Cell<isize> = const { Cell::new(0) };
+    /// The last balloon was about an update: clicking it opens that page.
+    static UPDATE_BALLOON: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Runs `f` unless the suite is busy further up the stack (a modal loop re-entered us).
@@ -112,6 +119,7 @@ pub fn run() {
         HOST.set(hwnd as isize);
         panel::register_class(instance);
         let first = !paths.settings().exists();
+        update::start(&paths.data, hwnd, UPDATE);
         SUITE.set(Some(Suite::new(paths)));
         tray(hwnd, NIM_ADD, None);
         let problems = with(|s| s.apply(hwnd)).unwrap_or_default();
@@ -119,6 +127,7 @@ pub fn run() {
         if first {
             open_panel(None);
         }
+        check_updates();
         SetTimer(hwnd, 1, 1000, None);
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
@@ -154,8 +163,57 @@ fn fill(target: &mut [u16], text: &str) {
     }
 }
 
+/// The client ID and skipped version the update jobs need, and the language.
+fn update_settings() -> Option<(String, String, Lang)> {
+    with(|s| (s.settings.github_client_id.clone(), s.settings.skipped_version.clone(), s.settings.language))
+}
+
+fn check_updates() {
+    if let Some((client, skipped, _)) = update_settings() {
+        update::check(&client, &skipped);
+        refresh();
+    }
+}
+
+fn update_news(hwnd: HWND) {
+    let Some((_, _, lang)) = update_settings() else { return };
+    for news in update::receive(lang) {
+        match news {
+            update::News::Nothing => {}
+            update::News::Found(version) => {
+                let text = format!("{} {version}. {}", lang.pick("Đã có WinApril", "WinApril"), lang.pick("Nhấn để xem và cập nhật.", "is available. Click to see it."));
+                UPDATE_BALLOON.set(true);
+                unsafe { tray(hwnd, NIM_MODIFY, Some(&text)) };
+            }
+            update::News::ShowCode(code, url) => {
+                sys::copy_text(hwnd, &code);
+                sys::open_github(&url);
+            }
+            update::News::CheckNow => check_updates(),
+            update::News::Install(path, hash) => {
+                // its own steps close this host
+                update::install(&path, &hash, lang);
+            }
+        }
+    }
+    refresh();
+}
+
+/// True when the user agreed and the offer is still the version they were asked about.
+fn confirm_update(lang: Lang) -> bool {
+    let Some(version) = update::offered_version() else { return false };
+    let text = wide(match lang {
+        Lang::Vi => format!("Tải và cài đặt WinApril {version}?\n\nBộ cài chỉ chạy khi SHA-256 khớp. WinApril sẽ đóng trong lúc cài."),
+        Lang::En => format!("Download and install WinApril {version}?\n\nThe installer only runs if its SHA-256 matches. WinApril closes while it installs."),
+    });
+    let title = wide("WinApril");
+    let yes = unsafe { MessageBoxW(panel::owner(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES };
+    yes && update::offered_version() == Some(version)
+}
+
 fn report(hwnd: HWND, problems: &[String]) {
     if !problems.is_empty() {
+        UPDATE_BALLOON.set(false);
         unsafe { tray(hwnd, NIM_MODIFY, Some(&problems.join("\n"))) };
     }
 }
@@ -172,6 +230,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             CAPTURE => capture(hwnd, wp == 1),
             TRAY => match lp as u32 {
                 WM_LBUTTONUP => capture(hwnd, false),
+                BALLOON_CLICK if UPDATE_BALLOON.get() => open_panel(Some(Page::Update)),
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     if let Some(state) = state() {
                         panel::open_tray(state);
@@ -179,7 +238,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
                 _ => {}
             },
+            UPDATE => update_news(hwnd),
             WM_TIMER => {
+                if update::owed() {
+                    check_updates();
+                }
                 let problems = with(|s| {
                     if s.reload_if_changed() {
                         return s.apply(hwnd);
@@ -244,6 +307,7 @@ fn state() -> Option<panel::State> {
         };
         panel::State {
             view: View {
+                update: update::view(lang, &s.settings.github_client_id),
                 settings: s.settings.clone(),
                 floating: shared("floating.txt"),
                 align_left: shared("align-left.txt"),
@@ -403,6 +467,66 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             s.autostart &= !autostart_off;
         }),
         Cmd::OpenPanel => open_panel(None),
+        Cmd::PenColor(color) => change(|s| s.pen_color = color),
+        // dialogs, like the file one, run outside of `with`
+        Cmd::PenCustom => {
+            if let Some(color) = sys::pick_color(panel::owner(), state.view.settings.pen_color) {
+                change(|s| s.pen_color = color);
+            }
+        }
+        Cmd::Thickness => change(|s| s.pen_thickness = value.unwrap_or(s.pen_thickness).max(1)),
+        Cmd::Folder => {
+            if let Some(folder) = sys::pick_folder(panel::owner(), lang.pick("Chọn thư mục lưu ảnh chụp", "Choose where screenshots are saved")) {
+                change(|s| s.save_folder = folder);
+            }
+        }
+        Cmd::FolderDefault => change(|s| s.save_folder.clear()),
+        Cmd::ToolShow(position) => change(|s| s.toolbar.flip(position)),
+        Cmd::ToolShift(position, later) => change(|s| s.toolbar.shift(position, later)),
+        Cmd::ToolReset => change(|s| s.toolbar = Default::default()),
+        Cmd::OpenUpdate => open_panel(Some(Page::Update)),
+        Cmd::CheckUpdate => {
+            // asked for: a skipped version counts again
+            change(|s| s.skipped_version.clear());
+            check_updates();
+        }
+        Cmd::UpdateNow => {
+            if confirm_update(lang) {
+                update::download(&state.view.settings.github_client_id);
+                refresh();
+            }
+        }
+        Cmd::UpdateLater => {
+            update::later();
+            refresh();
+        }
+        Cmd::UpdateSkip => {
+            if let Some(version) = update::skip() {
+                change(|s| s.skipped_version = version);
+            }
+        }
+        Cmd::ReleasePage => {
+            if let Some(url) = update::release_page() {
+                sys::open_github(&url);
+            }
+        }
+        Cmd::SignIn => {
+            update::sign_in(&state.view.settings.github_client_id);
+            refresh();
+        }
+        Cmd::VerifyPage => {
+            if let Some(url) = update::verify_page() {
+                sys::open_github(&url);
+            }
+        }
+        Cmd::CancelSignIn => {
+            update::cancel();
+            refresh();
+        }
+        Cmd::SignOut => {
+            update::sign_out();
+            refresh();
+        }
         Cmd::Exit => unsafe {
             DestroyWindow(host());
         },

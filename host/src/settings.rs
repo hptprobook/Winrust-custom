@@ -1,6 +1,7 @@
 //! `%APPDATA%\WinApril\settings.ini`: one `key=value` per line, shared by the whole suite.
 
 use crate::{
+    capture::{MAX_THICKNESS, Pen, Toolbar, parse_color},
     text::Lang,
     theme::{Accent, MAX_TRANSPARENCY, Mode},
 };
@@ -49,6 +50,15 @@ pub struct Settings {
     pub volume: u8,
     pub fps: u8,
     pub paused: bool,
+    pub toolbar: Toolbar,
+    pub pen_color: u32,
+    pub pen_thickness: u8,
+    /// Where screenshots are saved; empty = wherever the last one went.
+    pub save_folder: String,
+    /// The GitHub App's public client ID; empty = the one built in, if any.
+    pub github_client_id: String,
+    /// The one version the user does not want to hear about.
+    pub skipped_version: String,
 }
 
 impl Default for Settings {
@@ -74,6 +84,12 @@ impl Default for Settings {
             volume: 0,
             fps: 30,
             paused: false,
+            toolbar: Toolbar::default(),
+            pen_color: 0xFF0000,
+            pen_thickness: 3,
+            save_folder: String::new(),
+            github_client_id: String::new(),
+            skipped_version: String::new(),
         }
     }
 }
@@ -133,6 +149,12 @@ impl Settings {
                 "volume" => s.volume = v.parse().map_or(s.volume, |n: u8| n.min(100)),
                 "fps" => s.fps = v.parse().map_or(s.fps, |n: u8| n.clamp(1, 240)),
                 "paused" => s.paused = flag(s.paused),
+                "toolbar" => s.toolbar = Toolbar::parse(v),
+                "pen_color" => s.pen_color = parse_color(v).unwrap_or(s.pen_color),
+                "pen_thickness" => s.pen_thickness = v.parse().map_or(s.pen_thickness, |n: u8| n.clamp(1, MAX_THICKNESS)),
+                "save_folder" => s.save_folder = v.into(),
+                "github_client_id" => s.github_client_id = v.into(),
+                "skipped_version" => s.skipped_version = v.into(),
                 _ => {}
             }
         }
@@ -149,13 +171,19 @@ impl Settings {
         }
     }
 
+    pub fn pen(&self) -> Pen {
+        Pen { color: self.pen_color, thickness: self.pen_thickness }
+    }
+
     pub fn text(&self) -> String {
         format!(
             "# WinApril\naccent={}\nmode={}\ntransparency={}\npause_fullscreen={}\npause_battery={}\n\
              pause_saver={}\npause_key={}\npanel_key={}\nwinapril_paused={}\nlanguage={}\ntaskbar={}\ndesktop_icons={}\nautostart={}\n\
              # Keys: PrintScreen, Ctrl+Shift+A, F9 ... or none\ncapture_key={}\nscreen_key={}\n\
              # keep, image|<path> or live|<path>\nwindows_background={}\nwinapril_background={}\n\
-             volume={}\nfps={}\npaused={}\n",
+             volume={}\nfps={}\npaused={}\n\
+             # Screenshots: tool order (-name hides it), pen, save folder\ntoolbar={}\npen_color=#{:06X}\npen_thickness={}\nsave_folder={}\n\
+             # Updates: the GitHub App's client ID (not a secret)\ngithub_client_id={}\nskipped_version={}\n",
             self.accent.code(),
             self.mode.code(),
             self.transparency,
@@ -176,6 +204,12 @@ impl Settings {
             self.volume,
             self.fps,
             self.paused,
+            self.toolbar.text(),
+            self.pen_color,
+            self.pen_thickness,
+            self.save_folder,
+            self.github_client_id,
+            self.skipped_version,
         )
     }
 }
@@ -208,6 +242,15 @@ mod tests {
         s.windows_background = Background::Image(r"C:\a = b|c.png".into());
         s.winapril_background = Background::Live(r"D:\wall.mp4".into());
         assert_eq!(Settings::parse(&s.text()), s);
+    }
+
+    #[test]
+    fn capture_and_update_choices_are_kept() {
+        let mut s = Settings { pen_color: 0x00B050, pen_thickness: 12, save_folder: r"D:\Ảnh chụp".into(), github_client_id: "Iv1.a".into(), skipped_version: "0.3.0".into(), ..Settings::default() };
+        s.toolbar.shift(3, true);
+        s.toolbar.flip(0);
+        assert_eq!(Settings::parse(&s.text()), s);
+        assert_eq!(Settings::parse("pen_thickness=0\npen_color=red\n").pen(), Pen { color: 0xFF0000, thickness: 1 });
     }
 
     #[test]

@@ -19,7 +19,9 @@ Because `engine/` is GPL-3.0-only, the combined work is GPL-3.0-only.
   update row hidden, Vietnamese language added. Unused parts of the repository removed.
 - frame-rust: the settings UI crate and `xtask` removed; bindgen for the gnullvm target.
 - Flameshot: `WINAPRIL_MANAGED` build option (no tray, updater, hotkeys or own settings UI
-  entry), icon resource fix, missing Vietnamese strings added, shared WinApril theme.
+  entry), icon resource fix, missing Vietnamese strings added, shared WinApril theme (also
+  buttons, borders, inputs and tooltips); the host passes the toolbar buttons and their order,
+  pen colour and thickness and the save folder for each capture.
 - WinRust and host: shared WinApril theme (accent, light/dark, transparency, panel backdrop); new
   host control panel and tray window.
 
@@ -27,6 +29,7 @@ Because `engine/` is GPL-3.0-only, the combined work is GPL-3.0-only.
 
 - Qt 6 (LGPL-3.0), dynamically linked.
 - libmpv, LGPL-2.1-or-later build from zhongfly/mpv-winbuild, tag 2026-12-19-af46702b05.
+- Rust crates in the host, among them windows-sys, serde_json and sha2 (MIT OR Apache-2.0).
 - KDSingleApplication (MIT), Qt-Color-Widgets (LGPL-3.0 with exception).
 - Microsoft WebView2 Loader (cross build only; Microsoft WebView2 SDK license).
 - LLVM libc++ and libunwind (cross build only; Apache-2.0 with LLVM exception).

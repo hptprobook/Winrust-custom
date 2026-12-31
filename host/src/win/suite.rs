@@ -6,6 +6,7 @@ use super::{
     theme,
 };
 use winapril::{
+    capture::{self, Pen},
     hotkey::{self, Conflict},
     plan::{Plan, Restarts, panel_video, plan},
     settings::{Settings, Taskbar},
@@ -182,7 +183,8 @@ pub struct Suite {
     pub engine: Part,
     engine_job: Job,
     capture_job: Job,
-    captures: Vec<Child>,
+    /// Running captures and the pen each was started with.
+    captures: Vec<(Child, Pen)>,
     image: Option<String>,
     /// The video behind the WinRust panels.
     frames: Option<Stream>,
@@ -193,7 +195,13 @@ impl Suite {
     pub fn new(paths: Paths) -> Suite {
         let _ = std::fs::create_dir_all(&paths.data);
         let text = std::fs::read_to_string(paths.settings()).ok();
-        let settings = Settings::parse(text.as_deref().unwrap_or(""));
+        let mut settings = Settings::parse(text.as_deref().unwrap_or(""));
+        // a pen chosen inside Flameshot before the panel had one stays
+        if !text.as_deref().is_some_and(|t| t.contains("pen_color=")) {
+            let (color, thickness) = capture::read_pen(&std::fs::read_to_string(paths.data.join("capture.ini")).unwrap_or_default());
+            settings.pen_color = color.unwrap_or(settings.pen_color);
+            settings.pen_thickness = thickness.unwrap_or(settings.pen_thickness);
+        }
         let mut suite = Suite {
             paths,
             settings,
@@ -358,8 +366,25 @@ impl Suite {
         if self.engine.keep(&self.paths.engine, want.engine.as_deref(), &env, Some(&self.engine_job)) {
             problems.push(gave_up("frame-rust"));
         }
-        self.captures.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        self.reap_captures();
         problems
+    }
+
+    /// Forgets the captures that ended and keeps a pen picked inside them.
+    fn reap_captures(&mut self) {
+        let mut pen = self.settings.pen();
+        let data = &self.paths.data;
+        self.captures.retain_mut(|(child, sent)| {
+            let running = matches!(child.try_wait(), Ok(None));
+            if !running {
+                pen = capture::adopt(pen, *sent, &std::fs::read_to_string(data.join("capture.ini")).unwrap_or_default());
+            }
+            running
+        });
+        if pen != self.settings.pen() {
+            (self.settings.pen_color, self.settings.pen_thickness) = (pen.color, pen.thickness);
+            self.save();
+        }
     }
 
     /// Starts, holds or ends the video behind the WinRust panels, following the running bar.
@@ -406,19 +431,24 @@ impl Suite {
             let front = GetForegroundWindow();
             let pid = sys::window_pid(front);
             let mut r = std::mem::zeroed();
-            if self.captures.iter().any(|c| c.id() == pid) && GetWindowRect(front, &mut r) != 0 && r.right - r.left >= GetSystemMetrics(SM_CXSCREEN) {
+            if self.captures.iter().any(|c| c.0.id() == pid) && GetWindowRect(front, &mut r) != 0 && r.right - r.left >= GetSystemMetrics(SM_CXSCREEN) {
                 return Ok(());
             }
         }
         let args: &[&str] = if whole_screen { &["full", "-c"] } else { &["gui"] };
+        let pen = self.settings.pen();
         let child = Command::new(&self.paths.capture)
             .args(args)
             .env("WINAPRIL_LANG", self.settings.language.code())
+            .env("WINAPRIL_TOOLBAR", self.settings.toolbar.numbers())
+            .env("WINAPRIL_PEN_COLOR", format!("#{:06X}", pen.color))
+            .env("WINAPRIL_PEN_SIZE", pen.thickness.to_string())
+            .env("WINAPRIL_SAVE_DIR", &self.settings.save_folder)
             .spawn()
             .map_err(|e| format!("Flameshot: {e}"))?;
         self.capture_job.adopt(&child);
         unsafe { AllowSetForegroundWindow(child.id()) };
-        self.captures.push(child);
+        self.captures.push((child, pen));
         Ok(())
     }
 

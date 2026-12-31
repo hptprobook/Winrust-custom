@@ -254,6 +254,13 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                         canvas.stroke(r, r.w / 2, text, if on { 2.0 } else { 1.0 });
                     }
                 }
+                Kind::Dot { color, on } => {
+                    canvas.fill(inner(4, 4, r.w - 8, r.h - 8), (r.w - 8) / 2, argb(color, 255));
+                    canvas.stroke(inner(4, 4, r.w - 9, r.h - 9), (r.w - 8) / 2, argb(c.line, 255), 1.0);
+                    if on || hovered {
+                        canvas.stroke(r, r.w / 2, text, if on { 2.0 } else { 1.0 });
+                    }
+                }
                 Kind::Preview { target } => {
                     canvas.fill(r, 17, argb(c.active, 255));
                     canvas.glow(r.x + r.w * 3 / 4, r.y + r.h / 3, r.h / 2, c.accent, 120);

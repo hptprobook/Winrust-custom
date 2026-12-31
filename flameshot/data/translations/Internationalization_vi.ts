@@ -87,6 +87,18 @@
 <context>
     <name>ArrowTool</name>
     <message>
+        <source>Arrow style:</source>
+        <translation>Kiểu mũi tên:</translation>
+    </message>
+    <message>
+        <source>Default</source>
+        <translation>Mặc định</translation>
+    </message>
+    <message>
+        <source>Curved</source>
+        <translation>Cong</translation>
+    </message>
+    <message>
         <location filename="../../src/tools/arrow/arrowtool.cpp" line="78"/>
         <source>Arrow</source>
         <translation>Mũi tên</translation>
@@ -204,6 +216,14 @@
 </context>
 <context>
     <name>CaptureWidget</name>
+    <message>
+        <source>Yes</source>
+        <translation>Có</translation>
+    </message>
+    <message>
+        <source>No</source>
+        <translation>Không</translation>
+    </message>
     <message>
         <source>Unable to capture screen</source>
         <translatorcomment>Impossible capturar la pantalla</translatorcomment>
@@ -1757,6 +1777,12 @@ Vui lòng xử lí chúng thủ công trong tệp cấu hình.</translation>
 </context>
 <context>
     <name>MonitorPreview</name>
+    <message>
+        <source>Monitor %1: %2
+Click or press %1 to select</source>
+        <translation>Màn hình %1: %2
+Nhấp hoặc nhấn %1 để chọn</translation>
+    </message>
     <message>
         <location filename="../../src/utils/monitorpreview.cpp" line="31"/>
         <source>Monitor %1: %2
@@ -3347,6 +3373,17 @@ Bạn có thể cần phải thoát khỏi dấu &apos;#&apos; như trong &apos;
         <location filename="../../build/_deps/qtcolorwidgets-src/src/QtColorWidgets/swatch.cpp" line="864"/>
         <source>%1 (%2)</source>
         <translation>%1 (%2)</translation>
+    </message>
+</context>
+<context>
+    <name>CaptureToolButton</name>
+    <message>
+        <source>Left Double-Click</source>
+        <translation>Nhấp đúp chuột trái</translation>
+    </message>
+    <message>
+        <source>%1 or Left Double-Click</source>
+        <translation>%1 hoặc nhấp đúp chuột trái</translation>
     </message>
 </context>
 </TS>

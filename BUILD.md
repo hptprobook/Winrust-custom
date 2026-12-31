@@ -1,6 +1,6 @@
 # Building WinApril
 
-Target: Windows 10/11, x64. Output: `dist\WinApril\` (a portable folder, no installer).
+Target: Windows 10/11, x64. Output: `dist\WinApril\` (portable folder). The installer is made from it.
 
 ## Native Windows build (MSVC). Not yet run.
 
@@ -37,6 +37,37 @@ export LIBMPV_DLL=/opt/mpv/libmpv-2.dll
 export LIBCLANG_PATH=/opt/libclang   # folder that contains libclang.so
 scripts/build-cross.sh
 ```
+
+## Installer and release
+
+```bash
+(cd dist && zip -qr /some/dir/WinApril-portable.zip WinApril)
+installer/build-installer.sh /some/dir/WinApril-portable.zip dist   # needs Docker
+```
+
+This writes `dist/WinApril-Setup-x64.exe` and `dist/WinApril-Setup-x64.exe.sha256`.
+The version is in two places: `host/Cargo.toml` and `AppVersion` in `installer/WinApril.iss`.
+
+The app updates itself from a GitHub release of `hptprobook/Winrust-custom` that has:
+
+- a tag that is the version, for example `v0.3.0` (a draft is ignored, a prerelease is offered);
+- both files above as assets, with exactly those names.
+
+A release without both assets is not offered.
+
+## GitHub sign-in setup (needed once, by the repository owner)
+
+The repository is private, so the app needs the owner's GitHub App. No secret or token is built in.
+
+1. GitHub > Settings > Developer settings > GitHub Apps > New GitHub App.
+2. Any name and homepage URL. Turn **Webhook** off. Turn **Enable Device Flow** on.
+3. Repository permissions: **Contents: Read-only**. Nothing else (Metadata is added by GitHub).
+4. Install the app on `hptprobook` with "Only select repositories": `Winrust-custom`.
+5. Copy the **Client ID** (not the App ID, no client secret is needed). Give it to the build:
+   `export WINAPRIL_GITHUB_CLIENT_ID=<client id>` before the build script, or set
+   `github_client_id=<client id>` in `%APPDATA%\WinApril\settings.ini`.
+
+A user who signs in must already have access to the repository.
 
 ## Tests
 

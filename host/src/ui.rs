@@ -2,6 +2,7 @@
 //! are in `win/panel.rs`; this half is plain data, so it is tested on any OS.
 
 use crate::{
+    capture::{MAX_THICKNESS, PEN_COLORS, TOOLS},
     settings::{Background, Settings, Taskbar},
     text::Lang,
     theme::{ACCENTS, Accent, MAX_TRANSPARENCY, Mode},
@@ -25,9 +26,11 @@ pub enum Page {
     Components,
     Explorer,
     Recovery,
+    Toolbar,
+    Update,
 }
 
-pub const PAGES: [(Page, &str, &str); 9] = [
+pub const PAGES: [(Page, &str, &str); 11] = [
     (Page::Overview, "Tổng quan", "Overview"),
     (Page::Wallpaper, "Hình nền", "Wallpaper"),
     (Page::Capture, "Chụp màn hình", "Screenshots"),
@@ -37,6 +40,8 @@ pub const PAGES: [(Page, &str, &str); 9] = [
     (Page::Components, "Thành phần", "Components"),
     (Page::Explorer, "Explorer", "Explorer"),
     (Page::Recovery, "Khôi phục", "Recovery"),
+    (Page::Toolbar, "Thanh công cụ chụp", "Capture toolbar"),
+    (Page::Update, "Cập nhật", "Updates"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -82,6 +87,28 @@ pub enum Cmd {
     /// Back to Windows; true also turns autostart off.
     Restore(bool),
     OpenPanel,
+    PenColor(u32),
+    /// Windows' own colour dialog.
+    PenCustom,
+    Thickness,
+    Folder,
+    FolderDefault,
+    /// Show or hide the tool at this toolbar position.
+    ToolShow(usize),
+    /// Move it one place; true = later.
+    ToolShift(usize, bool),
+    ToolReset,
+    OpenUpdate,
+    CheckUpdate,
+    UpdateNow,
+    UpdateLater,
+    UpdateSkip,
+    ReleasePage,
+    SignIn,
+    /// Open GitHub's code page again.
+    VerifyPage,
+    CancelSignIn,
+    SignOut,
     Exit,
     Minimize,
     Close,
@@ -97,6 +124,8 @@ pub enum Kind {
     Toggle { on: bool },
     Slider { value: u8, max: u8 },
     Swatch { accent: Accent, on: bool },
+    /// A pen colour, 0xRRGGBB.
+    Dot { color: u32, on: bool },
     /// The picture or video of a background.
     Preview { target: Target },
     Title,
@@ -128,6 +157,45 @@ pub struct Item {
     pub cmd: Option<Cmd>,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Downloading,
+    SigningIn,
+    /// Ready to show, in the panel's language.
+    Failed(String),
+}
+
+#[derive(Clone, Default)]
+pub struct Offer {
+    pub version: String,
+    pub prerelease: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct UpdateView {
+    pub current: String,
+    pub status: UpdateStatus,
+    pub offer: Option<Offer>,
+    /// "Later": quiet until the next check.
+    pub postponed: bool,
+    pub signed_in: bool,
+    pub has_client_id: bool,
+    /// The code to type on GitHub while signing in.
+    pub code: String,
+}
+
+impl UpdateView {
+    /// The version to tell the user about, outside the Updates page too.
+    pub fn news(&self) -> Option<&str> {
+        self.offer.as_ref().filter(|_| !self.postponed).map(|o| o.version.as_str())
+    }
+}
+
 /// What the pages show besides the settings.
 #[derive(Clone, Default)]
 pub struct View {
@@ -139,6 +207,7 @@ pub struct View {
     pub status: Vec<String>,
     pub problems: Vec<String>,
     pub editing_key: Option<usize>,
+    pub update: UpdateView,
 }
 
 struct Builder {
@@ -162,6 +231,19 @@ impl Builder {
     }
     fn toggle(&mut self, y: i32, text: String, sub: String, on: bool, cmd: Switch) {
         self.push(LEFT, y, BODY, 58, Kind::Toggle { on }, text, sub, Some(Cmd::Flip(cmd)));
+    }
+    /// One row: what it does, the key (press to change), and "off".
+    fn key_row(&mut self, view: &View, i: usize, y: i32, vi: &str, en: &str) {
+        let s = &view.settings;
+        let key = [&s.capture_key, &s.screen_key, &s.pause_key, &s.panel_key][i];
+        self.label(LEFT, y + 8, 260, Kind::Text, self.t(vi, en));
+        let text = match key.as_str() {
+            _ if view.editing_key == Some(i) => self.t("Nhấn phím… (Esc: huỷ)", "Press keys… (Esc: cancel)"),
+            "none" | "" => self.t("Tắt", "Off"),
+            k => k.to_string(),
+        };
+        self.button(LEFT + 270, y, 240, text, view.editing_key == Some(i), Cmd::EditKey(i));
+        self.button(LEFT + 520, y, 80, self.t("Tắt", "Off"), false, Cmd::ClearKey(i));
     }
     fn card(&mut self, column: i32, row: i32, top: i32, text: String, sub: String, cmd: Cmd) {
         let w = (BODY - 24) / 3;
@@ -200,6 +282,10 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
         b.push(LEFT + i as i32 * 34, 14, 28, 28, Kind::Swatch { accent, on: accent == s.accent }, text, String::new(), Some(Cmd::Accent(accent)));
     }
     b.button(636, 10, 130, mode_name(s.mode, s.language).into(), false, Cmd::Mode);
+    if let Some(version) = view.update.news() {
+        let text = format!("{} {version}", b.t("Bản mới", "Update"));
+        b.button(428, 10, 200, text, true, Cmd::Go(Page::Update));
+    }
     b.button(774, 10, 100, b.t("Tiếng Việt", "English"), false, Cmd::Language);
     b.button(882, 10, 40, "–".into(), false, Cmd::Minimize);
     b.button(930, 10, 40, "×".into(), false, Cmd::Close);
@@ -257,27 +343,60 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
             b.push(LEFT, y + 408, BODY, 56, Kind::Slider { value: s.volume, max: 100 }, text, String::new(), Some(Cmd::Volume));
         }
         Page::Capture => {
-            b.label(LEFT, y, BODY, Kind::Text, b.t("Chụp bằng Flameshot, theo màu chủ đề đang chọn.", "Captured with Flameshot, in the theme you picked."));
-            b.button(LEFT, y + 34, 200, b.t("Chụp vùng chọn", "Capture region"), true, Cmd::Capture(false));
-            b.button(LEFT + 212, y + 34, 200, b.t("Chụp toàn màn hình", "Capture full screen"), false, Cmd::Capture(true));
+            b.button(LEFT, y, 200, b.t("Chụp vùng chọn", "Capture region"), true, Cmd::Capture(false));
+            b.button(LEFT + 212, y, 200, b.t("Chụp toàn màn hình", "Capture full screen"), false, Cmd::Capture(true));
+            b.button(LEFT + 424, y, 230, b.t("Nút trên thanh công cụ…", "Toolbar buttons…"), false, Cmd::Go(Page::Toolbar));
+            b.label(LEFT, y + 50, BODY, Kind::Heading, b.t("Phím chụp", "Capture keys"));
+            b.key_row(view, 0, y + 76, "Chụp vùng chọn", "Capture region");
+            b.key_row(view, 1, y + 118, "Chụp toàn màn hình", "Capture full screen");
+            for (i, problem) in view.problems.iter().take(2).enumerate() {
+                b.label(LEFT, y + 160 + i as i32 * 22, BODY, Kind::Warning, problem.clone());
+            }
+            b.label(LEFT, y + 212, BODY, Kind::Heading, b.t("Bút vẽ", "Pen"));
+            for (i, (color, vi, en)) in PEN_COLORS.into_iter().enumerate() {
+                let text = b.t(vi, en);
+                b.push(LEFT + i as i32 * 40, y + 240, 32, 32, Kind::Dot { color, on: color == s.pen_color }, text, String::new(), Some(Cmd::PenColor(color)));
+            }
+            let custom = !PEN_COLORS.iter().any(|c| c.0 == s.pen_color);
+            if custom {
+                b.push(LEFT + 320, y + 240, 32, 32, Kind::Dot { color: s.pen_color, on: true }, b.t("Màu riêng", "Custom"), String::new(), Some(Cmd::PenCustom));
+            }
+            b.button(LEFT + 364, y + 238, 140, b.t("Màu khác…", "Other color…"), false, Cmd::PenCustom);
+            let text = format!("{}: {} px", b.t("Độ dày nét", "Line thickness"), s.pen_thickness);
+            b.push(LEFT, y + 282, BODY, 56, Kind::Slider { value: s.pen_thickness, max: MAX_THICKNESS }, text, String::new(), Some(Cmd::Thickness));
+            b.label(LEFT, y + 350, BODY, Kind::Heading, b.t("Thư mục lưu ảnh", "Save folder"));
+            let folder = if s.save_folder.is_empty() { b.t("Theo lần lưu gần nhất", "Wherever you saved last") } else { s.save_folder.clone() };
+            b.label(LEFT, y + 376, BODY, Kind::Text, folder);
+            b.button(LEFT, y + 404, 180, b.t("Chọn thư mục…", "Choose folder…"), false, Cmd::Folder);
+            if !s.save_folder.is_empty() {
+                b.button(LEFT + 192, y + 404, 180, b.t("Bỏ cố định", "Don't fix a folder"), false, Cmd::FolderDefault);
+            }
         }
+        Page::Toolbar => {
+            b.label(LEFT, y, BODY, Kind::Text, b.t("Bật/tắt từng nút; mũi tên để đổi thứ tự. Phím tắt của nút ẩn vẫn dùng được.", "Show or hide buttons; arrows reorder them. Hidden tools keep their shortcuts."));
+            let rows = TOOLS.len().div_ceil(2);
+            let w = (BODY - 16) / 2;
+            for (position, &(tool, shown)) in s.toolbar.0.iter().enumerate() {
+                let x = LEFT + (position / rows) as i32 * (w + 16);
+                let row = y + 28 + (position % rows) as i32 * 38;
+                let text = format!("{}. {}", position + 1, b.t(TOOLS[tool].vi, TOOLS[tool].en));
+                b.push(x, row, w - 88, 34, Kind::Toggle { on: shown }, text, String::new(), Some(Cmd::ToolShow(position)));
+                b.push(x + w - 82, row, 38, 34, Kind::Button { primary: false }, "↑".into(), String::new(), Some(Cmd::ToolShift(position, false)));
+                b.push(x + w - 40, row, 38, 34, Kind::Button { primary: false }, "↓".into(), String::new(), Some(Cmd::ToolShift(position, true)));
+            }
+            b.button(LEFT, y + 452, 260, b.t("Khôi phục mặc định", "Restore the defaults"), false, Cmd::ToolReset);
+            b.button(LEFT + 272, y + 452, 200, b.t("Thử chụp", "Try a capture"), true, Cmd::Capture(false));
+        }
+        Page::Update => update_page(&mut b, &view.update, y),
         Page::Shortcuts => {
             let rows = [
-                (&s.capture_key, "Chụp vùng chọn", "Capture region"),
-                (&s.screen_key, "Chụp toàn màn hình", "Capture full screen"),
-                (&s.pause_key, "Tạm dừng hình nền", "Pause wallpaper"),
-                (&s.panel_key, "Mở bảng điều khiển", "Open the control panel"),
+                ("Chụp vùng chọn", "Capture region"),
+                ("Chụp toàn màn hình", "Capture full screen"),
+                ("Tạm dừng hình nền", "Pause wallpaper"),
+                ("Mở bảng điều khiển", "Open the control panel"),
             ];
-            for (i, (key, vi, en)) in rows.into_iter().enumerate() {
-                let row = y + i as i32 * 46;
-                b.label(LEFT, row + 8, 260, Kind::Text, b.t(vi, en));
-                let text = match key.as_str() {
-                    _ if view.editing_key == Some(i) => b.t("Nhấn phím… (Esc: huỷ)", "Press keys… (Esc: cancel)"),
-                    "none" | "" => b.t("Tắt", "Off"),
-                    k => k.to_string(),
-                };
-                b.button(LEFT + 270, row, 240, text, view.editing_key == Some(i), Cmd::EditKey(i));
-                b.button(LEFT + 520, row, 80, b.t("Tắt", "Off"), false, Cmd::ClearKey(i));
+            for (i, (vi, en)) in rows.into_iter().enumerate() {
+                b.key_row(view, i, y + i as i32 * 46, vi, en);
             }
             b.button(LEFT, y + 196, 260, b.t("Khôi phục cấu hình mẫu", "Restore the default keys"), false, Cmd::ResetKeys);
             for (i, problem) in view.problems.iter().take(5).enumerate() {
@@ -318,6 +437,51 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
     b.items
 }
 
+fn update_page(b: &mut Builder, u: &UpdateView, y: i32) {
+    b.label(LEFT, y, BODY, Kind::Text, format!("{} {}", b.t("Phiên bản đang dùng:", "Installed version:"), u.current));
+    let status = match &u.status {
+        UpdateStatus::Idle if u.signed_in => b.t("Kiểm tra khi khởi động và mỗi 24 giờ.", "Checked at startup and every 24 hours."),
+        UpdateStatus::Idle => b.t("Đăng nhập GitHub để kiểm tra bản mới.", "Sign in to GitHub to check for updates."),
+        UpdateStatus::Checking => b.t("Đang kiểm tra…", "Checking…"),
+        UpdateStatus::UpToDate => b.t("Không có bản mới.", "You are up to date."),
+        UpdateStatus::Downloading => b.t("Đang tải và kiểm tra SHA-256…", "Downloading and checking SHA-256…"),
+        UpdateStatus::SigningIn => b.t("Đang chờ bạn xác nhận trên GitHub…", "Waiting for you to confirm on GitHub…"),
+        UpdateStatus::Failed(message) => message.clone(),
+    };
+    let kind = if matches!(u.status, UpdateStatus::Failed(_)) { Kind::Warning } else { Kind::Text };
+    b.label(LEFT, y + 24, BODY, kind, status);
+    if let Some(offer) = &u.offer {
+        let pre = if offer.prerelease { b.t(" (bản thử nghiệm)", " (pre-release)") } else { String::new() };
+        b.label(LEFT, y + 56, BODY, Kind::Heading, format!("WinApril {}{pre}", offer.version));
+        for (i, line) in offer.notes.iter().take(9).enumerate() {
+            b.label(LEFT, y + 82 + i as i32 * 22, BODY, Kind::Text, line.clone());
+        }
+        if u.status != UpdateStatus::Downloading {
+            b.button(LEFT, y + 290, 160, b.t("Cập nhật ngay", "Update now"), true, Cmd::UpdateNow);
+            b.button(LEFT + 170, y + 290, 110, b.t("Để sau", "Later"), false, Cmd::UpdateLater);
+            b.button(LEFT + 290, y + 290, 170, b.t("Bỏ qua phiên bản", "Skip this version"), false, Cmd::UpdateSkip);
+            b.button(LEFT + 470, y + 290, 190, b.t("Ghi chú đầy đủ", "Full release notes"), false, Cmd::ReleasePage);
+        }
+    }
+    b.label(LEFT, y + 350, BODY, Kind::Heading, b.t("Kho GitHub riêng tư", "Private GitHub repository"));
+    if !u.code.is_empty() {
+        b.label(LEFT, y + 378, BODY, Kind::Title, format!("{}  {}", b.t("Mã:", "Code:"), u.code));
+        b.label(LEFT, y + 414, BODY, Kind::Text, b.t("Mã đã được sao chép. Dán vào trang GitHub vừa mở.", "The code is copied. Paste it on the GitHub page that opened."));
+        b.button(LEFT, y + 442, 200, b.t("Mở trang GitHub", "Open GitHub"), true, Cmd::VerifyPage);
+        b.button(LEFT + 212, y + 442, 120, b.t("Huỷ", "Cancel"), false, Cmd::CancelSignIn);
+    } else if u.signed_in {
+        b.label(LEFT, y + 378, BODY, Kind::Text, b.t("Đã đăng nhập. Token chỉ lưu trên máy này, được Windows mã hoá.", "Signed in. The token stays on this PC, encrypted by Windows."));
+        b.button(LEFT, y + 410, 200, b.t("Kiểm tra ngay", "Check now"), false, Cmd::CheckUpdate);
+        b.button(LEFT + 212, y + 410, 160, b.t("Đăng xuất", "Sign out"), false, Cmd::SignOut);
+    } else if u.has_client_id {
+        b.label(LEFT, y + 378, BODY, Kind::Text, b.t("Đăng nhập bằng trình duyệt; WinApril chỉ được đọc bản phát hành.", "Sign in with the browser; WinApril may only read releases."));
+        b.button(LEFT, y + 410, 220, b.t("Đăng nhập GitHub", "Sign in to GitHub"), true, Cmd::SignIn);
+    } else {
+        b.label(LEFT, y + 378, BODY, Kind::Warning, b.t("Chưa có client ID của GitHub App (github_client_id trong tệp cài đặt).", "No GitHub App client ID yet (github_client_id in the settings file)."));
+        b.button(LEFT, y + 410, 220, b.t("Mở tệp cài đặt", "Open settings file"), false, Cmd::SettingsFile);
+    }
+}
+
 /// The tray popup and its height.
 pub fn tray_items(view: &View) -> (Vec<Item>, i32) {
     let s = &view.settings;
@@ -325,7 +489,7 @@ pub fn tray_items(view: &View) -> (Vec<Item>, i32) {
     b.push(16, 12, TRAY_WIDTH - 32, 26, Kind::Heading, b.t("Khay hệ thống", "System tray"), String::new(), None);
     let paused = if s.paused { b.t("Tiếp tục hình nền", "Resume wallpaper") } else { b.t("Tạm dừng hình nền", "Pause wallpaper") };
     let taskbar = if s.taskbar == Taskbar::WinApril { b.t("Dùng thanh tác vụ Windows", "Use the Windows taskbar") } else { b.t("Dùng thanh tác vụ WinApril", "Use the WinApril taskbar") };
-    let rows = [
+    let mut rows = vec![
         (b.t("Bảng điều khiển", "Control panel"), Cmd::OpenPanel),
         (b.t("Chụp một vùng", "Capture region"), Cmd::Capture(false)),
         (b.t("Chụp toàn màn hình", "Capture full screen"), Cmd::Capture(true)),
@@ -336,6 +500,9 @@ pub fn tray_items(view: &View) -> (Vec<Item>, i32) {
         (b.t("Khôi phục giao diện Windows", "Restore the Windows desktop"), Cmd::Restore(false)),
         (b.t("Thoát", "Exit"), Cmd::Exit),
     ];
+    if let Some(version) = view.update.news() {
+        rows.insert(0, (format!("● {} {version}", b.t("Cập nhật", "Update to")), Cmd::OpenUpdate));
+    }
     let mut y = 46;
     for (text, cmd) in rows {
         b.push(8, y, TRAY_WIDTH - 16, 36, Kind::Nav { on: false }, text, String::new(), Some(cmd));
@@ -369,12 +536,38 @@ mod tests {
             view.settings.windows_background = Background::Live("b.mp4".into());
             view.problems = vec!["x".into(); 9];
             view.status = vec!["x".into(); 9];
+            view.settings.pen_color = 0x123456;
+            view.settings.save_folder = r"C:\a".into();
+            view.update = UpdateView { signed_in: true, offer: Some(Offer { version: "9.9.9".into(), prerelease: true, notes: vec!["x".into(); 20] }), ..Default::default() };
             for (page, ..) in PAGES {
                 check(&page_items(&view, page), WIDTH, HEIGHT, &format!("{page:?}"));
             }
             let (items, height) = tray_items(&view);
             check(&items, TRAY_WIDTH, height, "tray");
         }
+    }
+
+    #[test]
+    fn a_new_version_shows_in_the_panel_and_tray_until_put_off() {
+        let mut view = View::default();
+        view.update.offer = Some(Offer { version: "0.3.0".into(), ..Default::default() });
+        let has = |v: &View| page_items(v, Page::Overview).iter().any(|i| i.text.contains("0.3.0"));
+        assert!(has(&view) && tray_items(&view).0.iter().any(|i| i.cmd == Some(Cmd::OpenUpdate)));
+        view.update.postponed = true;
+        assert!(!has(&view) && !tray_items(&view).0.iter().any(|i| i.cmd == Some(Cmd::OpenUpdate)));
+        // the Updates page still offers it
+        for cmd in [Cmd::UpdateNow, Cmd::UpdateLater, Cmd::UpdateSkip] {
+            assert!(page_items(&view, Page::Update).iter().any(|i| i.cmd == Some(cmd)));
+        }
+    }
+
+    #[test]
+    fn sign_in_states_offer_the_right_step() {
+        let cmds = |u: UpdateView| page_items(&View { update: u, ..Default::default() }, Page::Update).iter().filter_map(|i| i.cmd).collect::<Vec<_>>();
+        assert!(cmds(Default::default()).contains(&Cmd::SettingsFile));
+        assert!(cmds(UpdateView { has_client_id: true, ..Default::default() }).contains(&Cmd::SignIn));
+        assert!(cmds(UpdateView { code: "AB".into(), ..Default::default() }).contains(&Cmd::CancelSignIn));
+        assert!(!cmds(UpdateView { has_client_id: true, ..Default::default() }).contains(&Cmd::UpdateNow));
     }
 
     #[test]

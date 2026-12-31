@@ -92,9 +92,11 @@ static void applyWinAprilTheme()
     };
     const QColor accent = color("accent"), onAccent = color("on_accent"),
                  bg = color("bg"), card = color("card"), text = color("text"),
-                 dim = color("dim");
+                 dim = color("dim"), border = color("line"),
+                 hover = color("hover"), active = color("active");
     if (!accent.isValid() || !bg.isValid() || !card.isValid() ||
-        !text.isValid() || !onAccent.isValid() || !dim.isValid()) {
+        !text.isValid() || !onAccent.isValid() || !dim.isValid() ||
+        !border.isValid() || !hover.isValid() || !active.isValid()) {
         return;
     }
     ConfigHandler().setUiColor(accent);
@@ -113,23 +115,63 @@ static void applyWinAprilTheme()
     palette.setColor(QPalette::PlaceholderText, dim);
     palette.setColor(QPalette::Highlight, accent);
     palette.setColor(QPalette::HighlightedText, onAccent);
+    palette.setColor(QPalette::Mid, border);
     QApplication::setStyle(QStringLiteral("Fusion"));
     QApplication::setPalette(palette);
-    qApp->setStyleSheet(QStringLiteral(
-      "QPushButton, QLineEdit, QComboBox, QSpinBox { border: 1px solid "
-      "palette(mid); border-radius: 9px; padding: 4px 10px; }"
-      "QPushButton:focus, QLineEdit:focus, QComboBox:focus, QSpinBox:focus "
-      "{ border: 2px solid palette(highlight); }"));
+    // Appended: the Flameshot constructor has already set the sheet of its
+    // round toolbar buttons, which have to stay.
+    const QString sheet =
+      QStringLiteral(
+        "QToolTip { background-color: %1; color: %2; border: 1px solid %3; "
+        "padding: 4px 8px; }"
+        "QDialog, QMessageBox { background-color: %4; color: %2; }"
+        "QPushButton, QLineEdit, QComboBox, QSpinBox { background-color: %1; "
+        "color: %2; border: 1px solid %3; border-radius: 9px; "
+        "padding: 4px 10px; }"
+        "QPushButton:hover, QComboBox:hover { background-color: %5; }"
+        "QPushButton:pressed, QPushButton:checked { background-color: %6; }"
+        "QPushButton:focus, QLineEdit:focus, QComboBox:focus, QSpinBox:focus "
+        "{ border: 2px solid %7; }"
+        "QComboBox QAbstractItemView, QListWidget { background-color: %1; "
+        "color: %2; border: 1px solid %3; "
+        "selection-background-color: %6; selection-color: %2; }")
+        .arg(card.name(),
+             text.name(),
+             border.name(),
+             bg.name(),
+             hover.name(),
+             active.name(),
+             accent.name());
+    qApp->setStyleSheet(qApp->styleSheet() + sheet);
+}
+
+// The choices made in the WinApril control panel. They arrive with each capture
+// so that the host's settings.ini is the one place they are kept.
+static void applyWinAprilChoices()
+{
+    ConfigHandler config;
+    const QColor pen(qEnvironmentVariable("WINAPRIL_PEN_COLOR"));
+    if (pen.isValid()) {
+        config.setDrawColor(pen);
+    }
+    bool ok = false;
+    const int size = qEnvironmentVariableIntValue("WINAPRIL_PEN_SIZE", &ok);
+    if (ok && size >= 1) {
+        config.setDrawThickness(size);
+    }
+    const QString folder = qEnvironmentVariable("WINAPRIL_SAVE_DIR");
+    if (!folder.isEmpty() && QDir(folder).exists()) {
+        config.setSavePath(folder);
+    }
 }
 #endif
 
 int requestCaptureAndWait(const CaptureRequest& req)
 {
-#ifdef WINAPRIL_MANAGED
-    applyWinAprilTheme();
-#endif
     Flameshot* flameshot = Flameshot::instance();
 #ifdef WINAPRIL_MANAGED
+    applyWinAprilTheme();
+    applyWinAprilChoices();
     // An in-process daemon without tray or hotkeys: it hosts the clipboard and
     // the pins, which would otherwise be sent to a daemon that does not exist.
     FlameshotDaemon::start();

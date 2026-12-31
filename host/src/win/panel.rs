@@ -5,7 +5,7 @@ use super::{paint, sys, video::Player};
 use winapril::{
     hotkey,
     settings::Background,
-    theme::{Colors, MAX_TRANSPARENCY},
+    theme::Colors,
     ui::{self, Cmd, Item, Kind, Page, Rect, Target, View},
 };
 use std::{cell::RefCell, path::PathBuf, ptr::null_mut};
@@ -40,7 +40,7 @@ struct Window {
     focus: Option<usize>,
     editing: Option<usize>,
     /// A slider being dragged, and its value so far.
-    drag: Option<(Cmd, Rect, u8)>,
+    drag: Option<(Cmd, Rect, u8, u8)>,
     opacity: u8,
     drawn: String,
     videos: [Option<Player>; 2],
@@ -182,9 +182,10 @@ impl Window {
     fn refresh(&mut self) {
         let mut view = self.state.view.clone();
         view.editing_key = self.editing;
-        if let Some((cmd, _, value)) = self.drag {
+        if let Some((cmd, _, value, _)) = self.drag {
             match cmd {
                 Cmd::Volume => view.settings.volume = value,
+                Cmd::Thickness => view.settings.pen_thickness = value.max(1),
                 _ => view.settings.transparency = value,
             }
         }
@@ -292,9 +293,8 @@ impl Window {
     }
 
     fn slide(&mut self, x: i32) {
-        if let Some((cmd, r, value)) = &mut self.drag {
-            let max = if *cmd == Cmd::Volume { 100 } else { MAX_TRANSPARENCY };
-            *value = (((x - r.x - 16) as f32 / (r.w - 32) as f32).clamp(0.0, 1.0) * max as f32).round() as u8;
+        if let Some((_, r, value, max)) = &mut self.drag {
+            *value = (((x - r.x - 16) as f32 / (r.w - 32) as f32).clamp(0.0, 1.0) * *max as f32).round() as u8;
         }
     }
 
@@ -321,6 +321,8 @@ impl Window {
                 let cmd = item.cmd?;
                 if let Kind::Slider { value, max } = item.kind {
                     let step: i32 = match vk {
+                        VK_LEFT if max <= 50 => -1,
+                        VK_RIGHT if max <= 50 => 1,
                         VK_LEFT => -5,
                         VK_RIGHT => 5,
                         _ => return None,
@@ -415,7 +417,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     w.refresh();
                 });
                 // the see-through amount shows while the slider moves
-                if let Some(Some((Cmd::Transparency, _, value))) = on(hwnd, |w| w.drag) {
+                if let Some(Some((Cmd::Transparency, _, value, _))) = on(hwnd, |w| w.drag) {
                     super::preview_transparency(value);
                 }
             }
@@ -430,9 +432,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     let (x, y) = point(lp, w.scale);
                     w.focus = None;
                     if let Some(item) = w.at(x, y).map(|i| &w.items[i])
-                        && let (Some(cmd), Kind::Slider { value, .. }) = (item.cmd, item.kind)
+                        && let (Some(cmd), Kind::Slider { value, max }) = (item.cmd, item.kind)
                     {
-                        w.drag = Some((cmd, item.rect, value));
+                        w.drag = Some((cmd, item.rect, value, max));
                         SetCapture(hwnd);
                         w.slide(x);
                         w.refresh();
@@ -443,7 +445,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 let done = on(hwnd, |w| {
                     let (x, y) = point(lp, w.scale);
                     match w.drag.take() {
-                        Some((cmd, _, value)) => Some((cmd, Some(value))),
+                        Some((cmd, _, value, _)) => Some((cmd, Some(value))),
                         None => w.at(x, y).and_then(|i| w.items[i].cmd).map(|c| (c, None)),
                     }
                 });

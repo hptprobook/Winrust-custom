@@ -29,6 +29,7 @@
 #include "widgets/panel/sidepanelwidget.h"
 #include "widgets/panel/utilitypanel.h"
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QCheckBox>
 #include <QDateTime>
@@ -440,6 +441,31 @@ void CaptureWidget::initButtons()
 {
     auto allButtonTypes = CaptureToolButton::getIterableButtonTypes();
     auto visibleButtonTypes = m_config.buttons();
+#ifdef WINAPRIL_MANAGED
+    // The WinApril control panel's toolbar: the shown tools, in its order. The
+    // others are still created (hidden) so their shortcuts keep working.
+    if (qEnvironmentVariableIsSet("WINAPRIL_TOOLBAR")) {
+        const QStringList wanted =
+          qEnvironmentVariable("WINAPRIL_TOOLBAR").split(',', Qt::SkipEmptyParts);
+        QList<CaptureTool::Type> ordered;
+        for (const QString& number : wanted) {
+            const auto t = static_cast<CaptureTool::Type>(number.toInt());
+            if (allButtonTypes.contains(t) && !ordered.contains(t)) {
+                ordered.append(t);
+            }
+        }
+        visibleButtonTypes = ordered;
+        if (allButtonTypes.contains(CaptureTool::TYPE_ACCEPT)) {
+            visibleButtonTypes.append(CaptureTool::TYPE_ACCEPT);
+        }
+        for (const auto t : std::as_const(allButtonTypes)) {
+            if (!ordered.contains(t)) {
+                ordered.append(t);
+            }
+        }
+        allButtonTypes = ordered;
+    }
+#endif
     if ((m_context.request.tasks() == CaptureRequest::NO_TASK) ||
         (m_context.request.tasks() == CaptureRequest::PRINT_GEOMETRY)) {
         allButtonTypes.removeOne(CaptureTool::TYPE_ACCEPT);
@@ -634,12 +660,18 @@ void CaptureWidget::initQuitPrompt()
     QColor text = ColorUtils::colorIsDark(m_uiColor) ? Qt::white : Qt::black;
     QString styleSheet = baseSheet.arg(m_uiColor.name(), text.name());
 
+#ifndef WINAPRIL_MANAGED
+    // managed: the application sheet carries the WinApril theme
     m_quitPrompt->setStyleSheet(styleSheet);
+#endif
     m_quitPrompt->setWindowTitle(tr("Quit Capture"));
     m_quitPrompt->setText(tr("Are you sure you want to quit capture?"));
     m_quitPrompt->setIcon(QMessageBox::Icon::Question);
     m_quitPrompt->setStandardButtons(QMessageBox::Yes | QMessageBox::No);
     m_quitPrompt->setDefaultButton(QMessageBox::No);
+    // Qt's own button texts are not translated in this build
+    m_quitPrompt->button(QMessageBox::Yes)->setText(tr("Yes"));
+    m_quitPrompt->button(QMessageBox::No)->setText(tr("No"));
 
     auto* check = new QCheckBox(tr("Do not show this again"));
     m_quitPrompt->setCheckBox(check);
