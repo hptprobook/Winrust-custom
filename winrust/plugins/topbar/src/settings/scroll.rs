@@ -9,7 +9,7 @@ thread_local!(static GRAB: Cell<Option<i32>> = const { Cell::new(None) }); // th
 
 /// The bar of rows `total` logical px tall in a client area `ch` device px high.
 fn bar(total: i32, ch: i32) -> Bar {
-    let view = (ch as f32 / SCALE.get()) as i32;
+    let view = (ch as f32 / window_scale()) as i32;
     let top = sc(TOP - 4);
     Bar { top, len: ch - top - sc(6), page: view - TOP, max: max_scroll(total, view), min_thumb: sc(36) }
 }

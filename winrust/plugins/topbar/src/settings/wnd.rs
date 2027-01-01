@@ -26,12 +26,17 @@ pub(crate) unsafe fn bar_settings() {
     GetMonitorInfoW(crate::barmon::hmon(), &mut mi); // not the hidden bar's own place: that can be on another monitor
     let a = mi.rcWork;
     let (ww, wh) = (sc(840).min(a.right - a.left), sc(600).min(a.bottom - a.top));
+    NAV_OPEN.set(None);
     SEC.set(0); FOCUS.set(None); IN_SIDE.set(true); SCROLL.set(0); ARMED.set(false); HOVER.set(None); POINTER.set(None);
-    let h = CreateWindowExW(0, class.as_ptr(), wide(title()).as_ptr(), WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX, a.left + (a.right - a.left - ww) / 2, a.top + (a.bottom - a.top - wh) / 2, ww, wh, null_mut(), null_mut(), hi, null());
+    let h = CreateWindowExW(0, class.as_ptr(), wide(title()).as_ptr(), WS_OVERLAPPEDWINDOW, a.left + (a.right - a.left - ww) / 2, a.top + (a.bottom - a.top - wh) / 2, ww, wh, null_mut(), null_mut(), hi, null());
     if h.is_null() {
         return;
     }
     WIN.set(h);
+    if let Some((x,y,w,height)) = placement::restore("taskbar-settings") {
+        SetWindowPos(h, null_mut(), x, y, w, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    WINDOW_SCALE.set(windows_sys::Win32::UI::HiDpi::GetDpiForWindow(h).max(96) as f32 / 96.);
     refresh_page();
     frame(h);
     winrust_common::icons::apply(h, 1);
@@ -59,7 +64,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             clear_measurements();
             InvalidateRect(h, null(), 0);
         }
+        WM_EXITSIZEMOVE => placement::save(h, "taskbar-settings"),
         WM_DPICHANGED => {
+            WINDOW_SCALE.set((wp & 65535).max(96) as f32 / 96.);
             clear_measurements();
             if lp != 0 {
                 let r = &*(lp as *const RECT);
@@ -114,7 +121,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
             }
             match clicked {
+                Some(Hit::Navigation) => {
+                    let mut rc: RECT = zeroed();
+                    GetClientRect(h, &mut rc);
+                    let width = (rc.right as f32 / window_scale()) as i32;
+                    NAV_OPEN.set(Some(nav_width(width, NAV_OPEN.get()) <= 68));
+                    clear_measurements();
+                    InvalidateRect(h, null(), 0);
+                }
                 Some(Hit::Search) => {
+                    NAV_OPEN.set(Some(true));
+                    clear_measurements();
                     point(h, x, true);
                     SEARCH_F.set(true); // the caret comes up: what is typed goes to the search
                     IN_SIDE.set(false);
@@ -135,6 +152,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     }
                 }
                 Some(Hit::Side(s)) => {
+                    let mut rc: RECT = zeroed();
+                    GetClientRect(h, &mut rc);
+                    if rc.right < sc(900) { NAV_OPEN.set(None); clear_measurements(); }
                     RESET_ARMED.set(false);
                     IN_SIDE.set(true);
                     goto(h, s);
@@ -177,7 +197,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let mut pt: POINT = zeroed();
                 GetCursorPos(&mut pt);
                 _ = ScreenToClient(h, &mut pt);
-                let dy = ((pt.y - MIDS.get().1) as f32 / SCALE.get()) as i32;
+                let dy = ((pt.y - MIDS.get().1) as f32 / window_scale()) as i32;
                 let dead = sc(8);
                 MID_V.set(if dy.abs() <= dead { 0 } else { (dy - dead * dy.signum()) / 5 });
                 let now = crate::now_ms();
@@ -215,7 +235,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             return DefWindowProcW(h, msg, wp, lp);
         }
         winrust_common::touch::WM_GESTURE => {
-            if let Some(dy) = winrust_common::touch::vertical_pan_logical(h, lp, crate::sc(96).max(96) as u32) {
+            if let Some(dy) = winrust_common::touch::vertical_pan_logical(h, lp, sc(96).max(96) as u32) {
                 if dy != 0 {
                     SCROLL.set(SCROLL.get().saturating_add(dy).max(0)); // paint clamps the bottom end
                     POINTER.set(None);
@@ -243,6 +263,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
         }
         WM_DESTROY => {
+            WINDOW_SCALE.set(0.);
             super::cache::PAGE.take();
             MENU_ROWS.take();
             clear_measurements();

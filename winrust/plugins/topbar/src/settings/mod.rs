@@ -4,15 +4,31 @@
 use super::*;
 use std::rc::Rc;
 
+#[path = "../../../../../host/src/win/placement.rs"]
+mod placement;
+
+// Settings can move to a monitor with a different DPI from the running bar.
+thread_local! { static WINDOW_SCALE: Cell<f32> = const { Cell::new(0.) }; }
+fn window_scale() -> f32 {
+    let k = WINDOW_SCALE.get();
+    if k > 0. { k } else { crate::display_scale().max(1.) }
+}
+fn sc(px: i32) -> i32 { (px as f32 * window_scale()) as i32 }
+
 const CLASS: &str = "WinRustBarSettings"; // fg_covers() never takes it for a fullscreen app
-const SIDE_W: i32 = 220; // the section list, logical px
-const NAV_TOP: i32 = 12;
+thread_local! {
+    static NAV_OPEN: Cell<Option<bool>> = const { Cell::new(None) };
+}
+mod layout;
+use layout::{nav_width, line_bottom};
+const NAV_TOP: i32 = 48;
 const NAV_H: i32 = 40;
 const TOP: i32 = 76; // the first row under the section title
-const ROW: i32 = 44;
+const ROW: i32 = 48;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
+    Navigation,
     Side(usize),
     Row(usize),
     MenuRow(usize), // a row of the Bar menu editor's picture of the menu

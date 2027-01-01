@@ -213,7 +213,7 @@ impl Window {
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if !bitmap.is_null() {
                 let old = SelectObject(dc, bitmap);
-                let scene = paint::Scene { items: &self.items, colors: self.look.colors, size: (WIDTH, HEIGHT), popup: true, hover: self.hover, focus: None, backdrop: None, preview: None };
+                let scene = paint::Scene { viewport:None, items: &self.items, colors: self.look.colors, size: (WIDTH, HEIGHT), popup: true, hover: self.hover, focus: None, backdrop: None, preview: None, board: None };
                 paint::draw(&scene, bits.cast(), (w, h), k);
                 self.pictures(dc);
                 BitBlt(window, 0, 0, w, h, dc, 0, 0, SRCCOPY);

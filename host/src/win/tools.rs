@@ -37,17 +37,25 @@ use winapril::artwork;
 
 struct Dialog {
     lang: Lang,
-    accent: u32,
+    colors: winapril::theme::Colors,
     images: Vec<PathBuf>,
 }
 
-pub(super) fn show(owner: HWND, lang: Lang, accent: u32) {
-    let mut state = Dialog { lang, accent, images: vec![] };
-    unsafe {
-        if DialogBoxParamW(GetModuleHandleW(std::ptr::null()), 310usize as _, owner, Some(proc), (&raw mut state) as isize) == -1 {
-            report(host(), &["WinApril • 310".into()]);
-        }
-    }
+mod view;
+thread_local! { static MODEL: RefCell<Option<Box<Dialog>>> = const { RefCell::new(None) }; }
+
+pub(super) fn create(owner: HWND, lang: Lang, colors: winapril::theme::Colors) -> HWND {
+    let mut state = Box::new(Dialog { lang, colors:winapril::theme::panel(colors), images: vec![] });
+    let h=unsafe{CreateDialogParamW(GetModuleHandleW(std::ptr::null()),310usize as _,owner,Some(proc),(&raw mut *state) as isize)};
+    if !h.is_null(){MODEL.set(Some(state));}
+    h
+}
+pub(super) fn palette(h:HWND,colors:winapril::theme::Colors){
+    let colors=winapril::theme::panel(colors);
+    MODEL.with_borrow_mut(|state|if let Some(d)=state && d.colors!=colors{
+        d.colors=colors;
+        unsafe{windows_sys::Win32::Graphics::Gdi::InvalidateRect(h,std::ptr::null(),1);}
+    });
 }
 fn put(h: HWND, id: i32, s: &str) {
     unsafe {
@@ -75,11 +83,22 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
             return 0;
         }
         // Modal child pickers can pump messages. Do not retain a mutable state borrow across them.
+        if matches!(msg, WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
+            use windows_sys::Win32::Graphics::Gdi::*;
+            let dc = wp as HDC;
+            let palette = (*p).colors;
+            let rgb = |c: u32| c.swap_bytes() >> 8;
+            let bg = rgb(if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) { palette.card } else { palette.bg });
+            SetTextColor(dc, rgb(palette.text));
+            SetBkColor(dc, bg);
+            SetDCBrushColor(dc, bg);
+            return GetStockObject(DC_BRUSH) as isize;
+        }
         let lang = (*p).lang;
         let t = |vi: &'static str, en: &'static str| lang.pick(vi, en);
         let id = (wp & 65535) as i32;
         if msg == WM_DRAWITEM && wp == 117 && lp != 0 {
-            preview_zones(h, &*(lp as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT), (*p).accent);
+            preview_zones(h, &*(lp as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT), (*p).colors.accent);
             return 1;
         }
         if msg == WM_COMMAND && id == 104 && wp >> 16 == EN_CHANGE as usize {
@@ -153,11 +172,23 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
             SetWindowLongPtrW(h, GWLP_USERDATA, 0);
             return 0;
         }
+        if msg==WM_SIZE || msg==0x02E3 || msg==WM_MOUSEWHEEL || msg==WM_VSCROLL {
+            let delta=if msg==WM_MOUSEWHEEL {-(wp as i32>>16)/2}
+            else if msg==WM_VSCROLL {
+                match (wp&65535) as i32 {
+                    0=>-32,1=>32,2=>-200,3=>200,
+                    4|5=> (wp>>16) as i32-GetScrollPos(h,SB_VERT),
+                    6=>-1000,7=>1000,_=>0,
+                }
+            }else{0};
+            view::arrange(h,delta);
+            return 1;
+        }
         if msg != WM_COMMAND {
             return 0;
         }
         if id == IDCANCEL {
-            EndDialog(h, 0);
+            PostMessageW(GetParent(h),embedded::RETURN,0,0);
             return 1;
         }
         if id == 102 && wp >> 16 == CBN_SELCHANGE as usize {

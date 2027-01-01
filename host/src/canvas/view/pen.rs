@@ -1,4 +1,4 @@
-//! Draws in the units of one widget.
+//! Draws in design units inside one tile of `w` by `h`.
 
 use super::{Act, Align, Picture, Shape};
 use crate::{canvas::theme::Palette, ui::Rect};
@@ -8,12 +8,17 @@ pub struct Pen<'a> {
     pub left: f32,
     pub top: f32,
     pub scale: f32,
+    pub w: f32,
+    pub h: f32,
     pub accent: u32,
     pub palette: &'static Palette,
 }
 
 /// Left, top, width, height.
 pub type Place = (f32, f32, f32, f32);
+
+/// Room at the sides of a tile.
+pub const PAD: f32 = 18.0;
 
 impl Pen<'_> {
     pub fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -38,24 +43,10 @@ impl Pen<'_> {
         self.out.shapes.push(Shape::Edge { rect, radius, color, alpha: 255, width: width * self.scale });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn string(&mut self, place: Place, text: String, size: f32, bold: bool, mono: bool, align: Align, color: u32) {
+    pub fn write(&mut self, place: Place, text: impl Into<String>, size: f32, bold: bool, align: Align, color: u32) {
         let rect = self.rect(place.0, place.1, place.2, place.3);
         let size = size * self.scale;
-        self.out.shapes.push(Shape::Text { rect, text, size, bold, struck: false, mono, align, color });
-    }
-
-    pub fn write(&mut self, place: Place, text: impl Into<String>, size: f32, bold: bool, align: Align, color: u32) {
-        self.string(place, text.into(), size, bold, false, align, color);
-    }
-
-    /// With letters of one width: numbers do not jump as they change.
-    pub fn mono(&mut self, place: Place, text: impl Into<String>, size: f32, bold: bool, align: Align, color: u32) {
-        self.string(place, text.into(), size, bold, true, align, color);
-    }
-
-    pub fn text(&mut self, x: f32, y: f32, w: f32, size: f32, text: impl Into<String>, color: u32) {
-        self.write((x, y, w, size * 1.6), text, size, false, Align::Left, color);
+        self.out.shapes.push(Shape::Text { rect, text: text.into(), size, bold, struck: false, align, color });
     }
 
     /// Crosses out the text drawn last.
@@ -65,25 +56,35 @@ impl Pen<'_> {
         }
     }
 
-    /// The top line of a card: a square of the accent, the name and a value at the right.
-    pub fn header(&mut self, title: &str, value: impl Into<String>, width: f32) {
-        self.fill(14.0, 16.0, 7.0, 7.0, 0.0, self.accent, 255);
-        self.mono((26.0, 10.0, width - 40.0, 20.0), title.to_uppercase(), 11.5, true, Align::Left, self.palette.muted);
+    /// The small name at the top of a tile, and a value at the right.
+    pub fn label(&mut self, title: &str, value: impl Into<String>) {
+        let (w, muted) = (self.w, self.palette.muted);
         let value = value.into();
+        let room = if value.is_empty() { w - 36.0 } else { (w - 36.0) * 0.6 };
+        self.write((PAD, 12.0, room, 20.0), title, 13.0, true, Align::Left, muted);
         if !value.is_empty() {
-            self.mono((width / 2.0 - 10.0, 10.0, width / 2.0 - 4.0, 20.0), value, 11.5, false, Align::Right, self.palette.text);
+            self.write((PAD + room, 12.0, w - 36.0 - room, 20.0), value, 13.0, false, Align::Right, muted);
         }
     }
 
-    /// A bar made of blocks, filled up to `percent`.
-    pub fn segments(&mut self, x: f32, y: f32, w: f32, percent: u8, color: u32) {
-        let count = ((w + 2.0) / 8.0).floor().max(1.0) as usize;
-        let block = (w + 2.0) / count as f32;
-        let full = (usize::from(percent.min(100)) * count + 50) / 100;
-        for i in 0..count {
-            let color = if i < full { color } else { self.palette.line };
-            self.fill(x + block * i as f32, y, block - 2.0, 7.0, 0.0, color, 255);
+    /// A thin rounded bar filled up to `percent`.
+    pub fn bar(&mut self, x: f32, y: f32, w: f32, percent: u8, color: u32) {
+        self.fill(x, y, w, 6.0, 3.0, self.palette.line, 140);
+        let full = w * f32::from(percent.min(100)) / 100.0;
+        if full > 0.0 {
+            self.fill(x, y, full.max(6.0), 6.0, 3.0, color, 255);
         }
+    }
+
+    /// One large value in the middle of the tile with a line under it.
+    pub fn hero(&mut self, value: &str, note: &str, color: u32) {
+        let (w, h) = (self.w, self.h);
+        // digits of the light face are a little over half as wide as they are tall
+        let fit = (w - 2.0 * PAD) / (value.chars().count().max(2) as f32 * 0.56);
+        let size = fit.min((h - 62.0) * 0.78).max(20.0);
+        let top = 34.0 + (h - 58.0 - size * 1.2).max(0.0) / 2.0;
+        self.write((PAD, top, w - 2.0 * PAD, size * 1.2), value, size, false, Align::Center, color);
+        self.write((PAD, h - 28.0, w - 2.0 * PAD, 18.0), note, 13.0, false, Align::Center, self.palette.muted);
     }
 
     pub fn polygon(&mut self, points: &[(f32, f32)], color: u32, alpha: u8) {
@@ -131,14 +132,14 @@ impl Pen<'_> {
 
     pub fn button(&mut self, place: Place, text: &str, fill: (u32, u8), color: u32, act: Act) {
         let (x, y, w, h) = place;
-        self.fill(x, y, w, h, 6.0, fill.0, fill.1);
-        self.write(place, text, 12.5, true, Align::Center, color);
+        self.fill(x, y, w, h, 12.0, fill.0, fill.1);
+        self.write(place, text, 13.0, true, Align::Center, color);
         self.hit(x, y, w, h, act);
     }
 
     /// A button that is lit with the accent, or quiet.
     pub fn choice(&mut self, place: Place, text: &str, on: bool, act: Act) {
-        let (fill, ink) = if on { ((self.accent, 255), self.palette.bg) } else { ((self.palette.line, 200), self.palette.text) };
+        let (fill, ink) = if on { ((self.accent, 255), self.palette.bg) } else { ((self.palette.line, 120), self.palette.text) };
         self.button(place, text, fill, ink, act);
     }
 }
@@ -161,4 +162,29 @@ pub fn bytes(value: u64) -> String {
     } else {
         format!("{:.0} KB", value / 1024.0)
     }
+}
+
+/// Words of `text` in lines of at most `most` letters. A longer word is cut.
+pub fn wrap(text: &str, most: usize) -> Vec<String> {
+    let most = most.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            let used = line.chars().count();
+            if used > 0 && used + 1 + word.len() > most {
+                lines.push(std::mem::take(&mut line));
+            }
+            while word.len() > most {
+                lines.push(word.drain(..most).collect());
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.extend(word);
+        }
+        lines.push(line);
+    }
+    lines
 }

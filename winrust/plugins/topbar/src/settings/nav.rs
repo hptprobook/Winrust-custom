@@ -129,7 +129,7 @@ pub(super) unsafe fn wrapped_h(dc: HDC, s: &str, w: i32) -> i32 {
     let ws = wide(s);
     let mut r = RECT { left: 0, top: 0, right: w.max(1), bottom: 0 };
     DrawTextW(dc, ws.as_ptr(), -1, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_LEFT);
-    (r.bottom as f32 / SCALE.get()).ceil() as i32
+    (r.bottom as f32 / window_scale()).ceil() as i32
 }
 
 
@@ -147,7 +147,7 @@ pub(super) unsafe fn frame(h: HWND) {
 pub(super) unsafe fn content_h(h: HWND) -> i32 {
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
-    (rc.bottom as f32 / SCALE.get()) as i32
+    (rc.bottom as f32 / window_scale()) as i32
 }
 
 pub(super) unsafe fn goto(h: HWND, s: usize) {
@@ -246,7 +246,7 @@ pub(super) unsafe fn key(h: HWND, vk: u16) {
         if let Some(i) = FOCUS.get() {
             // the rows as the last paint laid them out (a note may be taller than a row)
             let (t, b) = TOPS.with_borrow(|v| match (v.get(i), v.get(i + 1)) {
-                (Some(&t), Some(&b)) => (t, b),
+                (Some(&t), Some(_)) => (t, line_bottom(v,i)),
                 _ => (ROW * i as i32, ROW * (i as i32 + 1)),
             });
             SCROLL.set(keep_visible(SCROLL.get(), t, b, content_h(h)));

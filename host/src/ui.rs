@@ -2,18 +2,21 @@
 //! are in `win/panel.rs`; this half is plain data, so it is tested on any OS.
 
 mod canvas;
+pub mod flow;
 mod downloads;
 pub use downloads::summary as download_summary;
 pub mod clipboard;
 mod library;
 mod overview;
 mod pages;
+pub mod responsive;
 mod select;
 mod shell;
 pub mod wallpaper;
 #[cfg(test)]
 mod tests;
 pub use library::{DENSITIES, density_name, filter_name};
+pub use canvas::BOARD;
 pub use select::List;
 pub use shell::{hit, layer_start, leaves, name as page_name};
 pub use crate::displays::Target;
@@ -33,6 +36,14 @@ pub const HEIGHT: i32 = 720;
 pub const HEADER: i32 = 68;
 pub const SIDE: i32 = 232;
 pub const TRAY_WIDTH: i32 = 300;
+
+/// How large the settings window is on a page. The Canvas page needs room for its board.
+pub fn size(page: Page) -> (i32, i32) {
+    match page {
+        Page::Canvas => (1280, 800),
+        _ => (WIDTH, HEIGHT),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Page {
@@ -101,6 +112,10 @@ pub enum Cmd {
     OpenDownloads,
     Tools,
     Go(Page),
+    /// The buttons of the box with a line to type.
+    EntryDone,
+    EntryCancel,
+    EntryPaste,
     Library(crate::library::Action),
     Accent(Accent),
     Mode,
@@ -163,6 +178,8 @@ pub enum Cmd {
     ReleasePage,
     Exit,
     Minimize,
+    Maximize,
+    Navigation,
     Close,
     /// Open the wallpaper page on this display.
     Wallpaper(usize),
@@ -225,6 +242,10 @@ pub enum Kind {
     /// The picture or video of a background.
     Thumbnail {selected:bool,ready:bool},
     Preview,
+    /// The Canvas as the second display shows it, to edit with the mouse.
+    Board,
+    /// A line being typed.
+    Input,
     /// A closed list: its value and an arrow.
     Dropdown { open: bool },
     /// A row of an open list; `on` = the value in use.
@@ -346,9 +367,27 @@ pub enum Popup {
     /// With what has been typed.
     Search(String),
     Select(List),
+    /// A line to type for a widget of the Canvas.
+    Entry { entry: Entry, text: String },
 }
 
+/// What the typed line is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Entry {
+    /// A shortcut to a web address.
+    Site,
+    /// Words to show on a tile.
+    Text,
+    /// A new name for the widget of this id.
+    Rename(u32),
+}
+
+/// The longest address or text that can be typed.
+pub const MAX_ENTRY: usize = 500;
+
 struct Builder {
+    /// How far the right edge of this page is from that of the others.
+    wide: i32,
     lang: Lang,
     items: Vec<Item>,
 }
@@ -393,7 +432,7 @@ pub fn slider_pad(r: Rect) -> i32 {
 }
 
 pub fn page_items(view: &View, page: Page) -> Vec<Item> {
-    let mut b = Builder { lang: view.settings.language, items: Vec::new() };
+    let mut b = Builder { wide: 0, lang: view.settings.language, items: Vec::new() };
     shell::frame(&mut b, view, page);
     match page {
         Page::Downloads => downloads::page(&mut b, &view.downloads, &view.settings),
@@ -423,7 +462,7 @@ fn key_lines(view: &View) -> Vec<(Kind, String)> {
 /// The tray popup and its height.
 pub fn tray_items(view: &View) -> (Vec<Item>, i32) {
     let s = &view.settings;
-    let mut b = Builder { lang: s.language, items: Vec::new() };
+    let mut b = Builder { wide: 0, lang: s.language, items: Vec::new() };
     b.push(16, 12, TRAY_WIDTH - 32, 26, Kind::Heading, b.t("Khay hệ thống", "System tray"), String::new(), None);
     let paused = if s.paused { b.t("Tiếp tục hình nền", "Resume wallpaper") } else { b.t("Tạm dừng hình nền", "Pause wallpaper") };
     let taskbar = if s.taskbar == Taskbar::WinApril { b.t("Dùng thanh tác vụ Windows", "Use the Windows taskbar") } else { b.t("Dùng thanh tác vụ WinApril", "Use the WinApril taskbar") };
@@ -455,6 +494,10 @@ pub fn tray_items(view: &View) -> (Vec<Item>, i32) {
         y += 24;
     }
     for (text, cmd) in rows {
+        if matches!(cmd,Cmd::Capture(false)|Cmd::OpenExplorer|Cmd::Restore(_)) {
+            b.push(16,y+3,TRAY_WIDTH-32,1,Kind::Divider,String::new(),String::new(),None);
+            y+=8;
+        }
         b.push(8, y, TRAY_WIDTH - 16, 36, Kind::Nav { on: false }, text, String::new(), Some(cmd));
         y += 38;
     }

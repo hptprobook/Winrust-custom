@@ -51,7 +51,8 @@ fn every_page_fits_in_both_languages() {
         view.settings.save_folder = r"C:\a".into();
         view.update = UpdateView { offer: Some(Offer { version: "9.9.9".into(), prerelease: true, notes: vec!["x".into(); 20] }), ..Default::default() };
         for (page, ..) in PAGES {
-            check(&page_items(&view, page), WIDTH, HEIGHT, &format!("{page:?}"));
+            let (w, h) = size(page);
+            check(&page_items(&view, page), w, h, &format!("{page:?}"));
         }
         let (items, height) = tray_items(&view);
         check(&items, TRAY_WIDTH, height, "tray");
@@ -99,10 +100,10 @@ fn five_accents_are_offered_and_the_chosen_one_is_marked() {
 fn every_destination_is_a_full_sidebar_row() {
     let items = page_items(&View::default(), Page::Overview);
     let rows: Vec<&Item> = items.iter().filter(|i| matches!(i.kind, Kind::Side { .. })).collect();
-    assert_eq!(rows.len(), PAGES.len());
-    for (page, ..) in PAGES {
-        let row = rows.iter().find(|i| i.cmd == Some(Cmd::Go(page))).unwrap();
-        assert_eq!((row.rect.w, row.rect.h), (208, 35));
+    assert_eq!(rows.len(), PAGES.len() + 2);
+    for cmd in PAGES.iter().map(|p| Cmd::Go(p.0)).chain([Cmd::ManageApps, Cmd::Tools]) {
+        let row = rows.iter().find(|i| i.cmd == Some(cmd)).unwrap();
+        assert_eq!((row.rect.w, row.rect.h), (208, 32));
     }
 }
 
@@ -321,34 +322,67 @@ fn the_quick_pick_strip_keeps_its_six_named_thumbnails() {
 }
 
 #[test]
-fn the_canvas_page_fits_while_off_locked_and_editing() {
-    use crate::canvas::{Action, Layout, MAX_APPS, Scene, Status, Widget};
+fn the_canvas_page_fits_in_every_state() {
+    use crate::canvas::{Action, CustomKind, Item, Layout, MAX_APPS, MAX_CUSTOM, Make, Scene, Shelf, Status, Widget};
+    let (width, height) = size(Page::Canvas);
     for language in [Lang::Vi, Lang::En] {
         let mut view = View::default();
         view.settings.language = language;
+        let fits = |v: &View, what: &str| check(&page_items(v, Page::Canvas), width, height, what);
         let has = |v: &View, a: Action| page_items(v, Page::Canvas).iter().any(|i| i.cmd == Some(Cmd::Canvas(a)));
-        check(&page_items(&view, Page::Canvas), WIDTH, HEIGHT, "one display");
-        assert!(!has(&view, Action::Lock));
+        let board = |v: &View| page_items(v, Page::Canvas).iter().any(|i| i.kind == Kind::Board && i.rect == BOARD);
+        fits(&view, "one display");
+        assert!(!board(&view) && !has(&view, Action::Add(Widget::Clock)));
 
         view.settings.canvas = true;
-        let mut layout = Layout::default();
-        layout.apps = vec![Default::default(); MAX_APPS - 1];
+        let layout = Layout { apps: vec![Default::default(); MAX_APPS - 1], ..Default::default() };
         view.canvas = Status { displays: vec!["x".into(); 3], running: true, layout, ..Default::default() };
-        check(&page_items(&view, Page::Canvas), WIDTH, HEIGHT, "locked");
-        assert!(has(&view, Action::Lock) && has(&view, Action::AddApp) && has(&view, Action::Scene(Scene::Music)));
-        assert!(has(&view, Action::Gallery) && has(&view, Action::Auto) && !has(&view, Action::Tidy));
+        fits(&view, "nothing selected");
+        assert!(board(&view) && has(&view, Action::Scene(Scene::Music)) && has(&view, Action::Auto) && has(&view, Action::Tidy));
+        assert!(!has(&view, Action::Delete) && !has(&view, Action::Undo));
 
-        view.canvas.layout.locked = false;
         view.canvas.can_undo = true;
         view.canvas.can_redo = true;
-        view.canvas.layout.scene = Scene::Gaming;
-        for widget in Widget::ALL {
-            let item = crate::canvas::Item::new(Scene::Gaming, widget, 0.0, 0.0);
-            view.canvas.layout.items_mut().push(item);
+        view.canvas.selected = view.canvas.layout.items().iter().position(|i| i.widget == Widget::Fps);
+        fits(&view, "fps selected");
+        assert!(has(&view, Action::Size(0)) && has(&view, Action::Delete) && has(&view, Action::AllowFps) && has(&view, Action::Undo));
+
+        view.canvas.layout.items_mut().push(Item::new(Widget::Launcher, 0, 0));
+        view.canvas.selected = Some(view.canvas.layout.items().len() - 1);
+        fits(&view, "launcher selected");
+        assert!(has(&view, Action::AddApp) && has(&view, Action::RemoveApp(0)));
+
+        view.canvas.selected = None;
+        for group in crate::canvas::Group::ALL {
+            view.canvas.shelf = Shelf::Group(group);
+            fits(&view, "library");
         }
-        view.canvas.selected = view.canvas.layout.items().iter().position(|i| i.widget == Widget::Notes);
-        check(&page_items(&view, Page::Canvas), WIDTH, HEIGHT, "editing");
-        assert!(has(&view, Action::Size) && has(&view, Action::OpenNotes) && has(&view, Action::Layers(1)) && has(&view, Action::Tidy));
+        view.canvas.shelf = Shelf::Own;
+        for id in 1..=MAX_CUSTOM as u32 {
+            let custom = crate::canvas::Custom { id, name: format!("w{id}"), kind: CustomKind::Text, value: "v".into() };
+            view.canvas.layout.custom.push(custom);
+        }
+        fits(&view, "own widgets, full");
+        assert!(!has(&view, Action::Create(Make::Text)) && has(&view, Action::AddCustom(1)) && has(&view, Action::DeleteCustom(1)));
+        view.canvas.layout.custom.truncate(1);
+        view.canvas.layout.items_mut().push(Item { custom: 1, ..Item::new(Widget::Custom, 0, 0) });
+        view.canvas.selected = Some(view.canvas.layout.items().len() - 1);
+        fits(&view, "own widget selected");
+        assert!(has(&view, Action::Create(Make::App)) && has(&view, Action::Rename));
+    }
+}
+
+#[test]
+fn the_entry_box_fits_and_can_be_left() {
+    let (width, height) = size(Page::Canvas);
+    for entry in [Entry::Site, Entry::Text, Entry::Rename(1)] {
+        let view = View { popup: Popup::Entry { entry, text: "dài ".repeat(100) }, ..Default::default() };
+        let items = page_items(&view, Page::Canvas);
+        let layer = &items[layer_start(&items)..];
+        check(layer, width, height, "entry");
+        for cmd in [Cmd::EntryDone, Cmd::EntryCancel, Cmd::EntryPaste] {
+            assert!(layer.iter().any(|i| i.cmd == Some(cmd)), "{cmd:?}");
+        }
     }
 }
 
@@ -421,4 +455,64 @@ fn a_field_under_another_popup_cannot_be_pressed() {
 fn a_list_whose_field_is_not_shown_draws_nothing() {
     let view = View { popup: Popup::Select(List::Density), ..Default::default() };
     assert!(!page_items(&view, Page::Overview).iter().any(|i| matches!(i.kind, Kind::Popup | Kind::Option { .. })));
+}
+
+#[test]
+fn responsive_pages_keep_hit_targets_separate() {
+    for language in [Lang::Vi, Lang::En] {
+        let mut view = View::default();
+        view.settings.language = language;
+        view.update.offer = Some(Offer { version: "1.0".into(), ..Default::default() });
+        view.wall.monitors=(1..=2).map(|number|Tile {number,..Default::default()}).collect();
+        for (page, _, _) in PAGES {
+            for width in [480, 639, 640, 899, 900, 1199, 1200, 1600] {
+                for open in [None, Some(false), Some(true)] {
+                    let layout = responsive::LayoutBox::new(page, (width, 760), 96, open);
+                    let mut items = page_items(&view, page);
+                    let mut viewport=flow::Viewport::default();
+                    viewport.layout(layout,&mut items,page,language,false,None);
+                    check(&items, layout.width, layout.height+viewport.limit, &format!("{page:?} {width} {open:?}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn adaptive_content_and_caption_at_fractional_dpi() {
+    for (width,height) in [(480,420),(639,480),(640,600),(899,719),(900,620),(1199,720),(1200,900)] {
+        for dpi in [96,120,144,192] {
+            let mut v=View::default();
+            v.wall.monitors=(1..=4).map(|number|Tile{number,..Default::default()}).collect();
+            v.canvas.running=true;
+            v.settings.canvas=true;
+            v.canvas.displays=vec!["Display".into();3];
+            v.library.count=199;
+            v.library.total=199;
+            v.library.grid.range(199);
+            v.library.cards=(0..12).map(|n|(n,format!("D:/{n}.png"),false,true)).collect();
+            for page in [Page::Canvas,Page::Wallpaper,Page::Library,Page::Components,Page::Downloads]{
+                let l=responsive::LayoutBox::new(page,(width*dpi/96,height*dpi/96),dpi as u32,None);
+                assert_eq!(l.scale,dpi as f32/96.);
+                let mut viewport=flow::Viewport::default();
+                let mut items=page_items(&v,page);
+                viewport.layout(l,&mut items,page,Lang::Vi,false,None);
+                check(&items,l.width,l.height+viewport.limit,&format!("{page:?} {width} {dpi}"));
+                for cmd in [Cmd::Navigation,Cmd::Minimize,Cmd::Maximize,Cmd::Close] {
+                    let r=items.iter().find(|i|i.cmd==Some(cmd)).unwrap().rect;
+                    assert!(r.w>=28 && r.y+r.h<=HEADER);
+                    assert_eq!(items[hit(&items,r.x+8,r.y+8).unwrap()].cmd,Some(cmd));
+                }
+                if page==Page::Canvas && width<900 {
+                    let board=items.iter().find(|i|i.kind==Kind::Board).unwrap();
+                    assert!(board.rect.w>350 && viewport.limit>0);
+                }
+            }
+            v.library.preview=Background::Image("D:/0.png".into());
+            let l=responsive::LayoutBox::new(Page::Library,(width,height),96,None);
+            let mut items=page_items(&v,Page::Library);
+            flow::Viewport::default().layout(l,&mut items,Page::Library,Lang::Vi,true,None);
+            check(&items[layer_start(&items)..],width,height,"adaptive library detail");
+        }
+    }
 }

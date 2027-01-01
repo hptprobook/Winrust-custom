@@ -17,8 +17,8 @@ use windows_sys::Win32::{
 };
 
 const PARGB: i32 = 0x000E_200B;
-/// Pictures kept: the album, the photo frame and one spare.
-const PICTURES: usize = 3;
+/// Pictures kept: the album, the photo frame and the pictures of the user's widgets.
+const PICTURES: usize = 12;
 
 pub struct Surface {
     dc: HDC,
@@ -26,9 +26,12 @@ pub struct Surface {
     old: HGDIOBJ,
     bits: *mut core::ffi::c_void,
     size: (i32, i32),
-    /// The pictures on screen, each already cut down to its place. Null = the file cannot be read.
-    pictures: Vec<(PathBuf, (i32, i32), *mut GpImage)>,
+    pictures: Pictures,
 }
+
+/// The pictures on screen, each already cut down to its place. Null = the file cannot be read.
+#[derive(Default)]
+pub struct Pictures(Vec<(PathBuf, (i32, i32), *mut GpImage)>);
 
 impl Surface {
     pub fn new(width: i32, height: i32) -> Option<Surface> {
@@ -45,7 +48,7 @@ impl Surface {
                 return None;
             }
             let old = SelectObject(dc, bitmap);
-            Some(Surface { dc, bitmap, old, bits, size: (width, height), pictures: Vec::new() })
+            Some(Surface { dc, bitmap, old, bits, size: (width, height), pictures: Pictures::default() })
         }
     }
 
@@ -64,9 +67,7 @@ impl Surface {
             GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
             GdipSetInterpolationMode(g, InterpolationModeHighQualityBilinear);
             GdipGraphicsClear(g, 0);
-            for shape in &picture.shapes {
-                self.shape(g, shape);
-            }
+            paint(g, &picture.shapes, &mut self.pictures);
             GdipDeleteGraphics(g);
             GdipDisposeImage(bitmap.cast());
 
@@ -75,104 +76,141 @@ impl Surface {
             UpdateLayeredWindow(hwnd, null_mut(), &to, &size, self.dc, &from, 0, &blend, ULW_ALPHA);
         }
     }
+}
 
-    unsafe fn shape(&mut self, g: *mut GpGraphics, shape: &Shape) {
-        unsafe {
-            match shape {
-                Shape::Box { rect, radius, color, alpha } => fill(g, *rect, *radius, argb(*color, *alpha)),
-                Shape::Edge { rect, radius, color, alpha, width } => {
-                    let path = rounded(*rect, *radius);
-                    let mut pen = null_mut();
-                    GdipCreatePen1(argb(*color, *alpha), *width, UnitPixel, &mut pen);
-                    GdipDrawPath(g, pen, path);
-                    GdipDeletePen(pen);
-                    GdipDeletePath(path);
-                }
-                Shape::Text { rect, text, size, bold, struck, mono, align, color } => {
-                    let (mut family, mut font, mut format, mut brush) = (null_mut(), null_mut(), null_mut(), null_mut());
-                    // Cascadia comes with Windows 11, Consolas with every Windows
-                    let names: &[&str] = if *mono { &["Cascadia Mono", "Consolas"] } else { &["Segoe UI"] };
-                    for name in names {
-                        GdipCreateFontFamilyFromName(wide(name).as_ptr(), null_mut(), &mut family);
-                        if !family.is_null() {
-                            break;
-                        }
+/// Paints `shapes` onto `g`, whose transform says where they go.
+///
+/// # Safety
+/// `g` must be a live GDI+ graphics.
+pub unsafe fn paint(g: *mut GpGraphics, shapes: &[Shape], pictures: &mut Pictures) {
+    for shape in shapes {
+        unsafe { one(g, shape, pictures) };
+    }
+}
+
+unsafe fn one(g: *mut GpGraphics, shape: &Shape, pictures: &mut Pictures) {
+    unsafe {
+        match shape {
+            Shape::Box { rect, radius, color, alpha } => fill(g, *rect, *radius, argb(*color, *alpha)),
+            Shape::Edge { rect, radius, color, alpha, width } => {
+                let path = rounded(*rect, *radius);
+                let mut pen = null_mut();
+                GdipCreatePen1(argb(*color, *alpha), *width, UnitPixel, &mut pen);
+                GdipDrawPath(g, pen, path);
+                GdipDeletePen(pen);
+                GdipDeletePath(path);
+            }
+            Shape::Text { rect, text, size, bold, struck, align, color } => {
+                let (mut family, mut font, mut format, mut brush) = (null_mut(), null_mut(), null_mut(), null_mut());
+                // thin, large numbers
+                let names: &[&str] = if !*bold && *size >= 32.0 {
+                    &["Segoe UI Light", "Segoe UI"]
+                } else {
+                    &["Segoe UI"]
+                };
+                for name in names {
+                    GdipCreateFontFamilyFromName(wide(name).as_ptr(), null_mut(), &mut family);
+                    if !family.is_null() {
+                        break;
                     }
-                    if family.is_null() {
-                        GdipGetGenericFontFamilySansSerif(&mut family);
+                }
+                if family.is_null() {
+                    GdipGetGenericFontFamilySansSerif(&mut family);
+                }
+                let style = i32::from(*bold) | if *struck { 8 } else { 0 };
+                GdipCreateFont(family, *size, style, UnitPixel, &mut font);
+                GdipCreateStringFormat(StringFormatFlagsNoWrap | StringFormatFlagsNoClip, 0, &mut format);
+                let across = match align {
+                    Align::Left => StringAlignmentNear,
+                    Align::Center => StringAlignmentCenter,
+                    Align::Right => StringAlignmentFar,
+                };
+                GdipSetStringFormatAlign(format, across);
+                GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
+                GdipSetStringFormatTrimming(format, StringTrimmingEllipsisCharacter);
+                // a large number is made smaller rather than cut: fonts differ in width
+                if *size >= 28.0 {
+                    let room = RectF { X: 0.0, Y: 0.0, Width: 100_000.0, Height: rect.h as f32 };
+                    let mut used = RectF { X: 0.0, Y: 0.0, Width: 0.0, Height: 0.0 };
+                    let text = wide(text);
+                    GdipMeasureString(g, text.as_ptr(), -1, font, &room, format, &mut used, null_mut(), null_mut());
+                    // the measure is a little short of what is drawn
+                    let room = rect.w as f32 * 0.94;
+                    if used.Width > room {
+                        GdipDeleteFont(font);
+                        GdipCreateFont(family, size * room / used.Width, style, UnitPixel, &mut font);
                     }
-                    let style = i32::from(*bold) | if *struck { 8 } else { 0 };
-                    GdipCreateFont(family, *size, style, UnitPixel, &mut font);
-                    GdipCreateStringFormat(StringFormatFlagsNoWrap | StringFormatFlagsNoClip, 0, &mut format);
-                    let across = match align {
-                        Align::Left => StringAlignmentNear,
-                        Align::Center => StringAlignmentCenter,
-                        Align::Right => StringAlignmentFar,
-                    };
-                    GdipSetStringFormatAlign(format, across);
-                    GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
-                    GdipSetStringFormatTrimming(format, StringTrimmingEllipsisCharacter);
-                    GdipCreateSolidFill(argb(*color, 255), &mut brush);
-                    let area = RectF { X: rect.x as f32, Y: rect.y as f32, Width: rect.w as f32, Height: rect.h as f32 };
-                    GdipDrawString(g, wide(text).as_ptr(), -1, font, &area, format, brush.cast());
-                    GdipDeleteBrush(brush.cast());
-                    GdipDeleteStringFormat(format);
-                    GdipDeleteFont(font);
-                    GdipDeleteFontFamily(family);
+                    GdipSetStringFormatTrimming(format, StringTrimmingNone);
                 }
-                Shape::Polygon { points, color, alpha } => {
-                    let points = corners(points);
-                    let mut brush = null_mut();
-                    GdipCreateSolidFill(argb(*color, *alpha), &mut brush);
-                    GdipFillPolygonI(g, brush.cast(), points.as_ptr(), points.len() as i32, FillModeAlternate);
-                    GdipDeleteBrush(brush.cast());
+                GdipCreateSolidFill(argb(*color, 255), &mut brush);
+                let area = RectF { X: rect.x as f32, Y: rect.y as f32, Width: rect.w as f32, Height: rect.h as f32 };
+                GdipDrawString(g, wide(text).as_ptr(), -1, font, &area, format, brush.cast());
+                GdipDeleteBrush(brush.cast());
+                GdipDeleteStringFormat(format);
+                GdipDeleteFont(font);
+                GdipDeleteFontFamily(family);
+            }
+            Shape::Polygon { points, color, alpha } => {
+                let points = corners(points);
+                let mut brush = null_mut();
+                GdipCreateSolidFill(argb(*color, *alpha), &mut brush);
+                GdipFillPolygonI(g, brush.cast(), points.as_ptr(), points.len() as i32, FillModeAlternate);
+                GdipDeleteBrush(brush.cast());
+            }
+            Shape::Line { points, color, width } => {
+                let points = corners(points);
+                let mut pen = null_mut();
+                GdipCreatePen1(argb(*color, 255), *width, UnitPixel, &mut pen);
+                GdipSetPenLineJoin(pen, LineJoinRound);
+                GdipDrawLinesI(g, pen, points.as_ptr(), points.len() as i32);
+                GdipDeletePen(pen);
+            }
+            Shape::Arc { rect, start, sweep, color, width } => {
+                let mut pen = null_mut();
+                GdipCreatePen1(argb(*color, 255), *width, UnitPixel, &mut pen);
+                GdipDrawArc(g, pen, rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, *start, *sweep);
+                GdipDeletePen(pen);
+            }
+            Shape::Picture { rect, path, radius } => {
+                let picture = pictures.get(path, (rect.w, rect.h));
+                if picture.is_null() {
+                    return;
                 }
-                Shape::Line { points, color, width } => {
-                    let points = corners(points);
-                    let mut pen = null_mut();
-                    GdipCreatePen1(argb(*color, 255), *width, UnitPixel, &mut pen);
-                    GdipSetPenLineJoin(pen, LineJoinRound);
-                    GdipDrawLinesI(g, pen, points.as_ptr(), points.len() as i32);
-                    GdipDeletePen(pen);
-                }
-                Shape::Arc { rect, start, sweep, color, width } => {
-                    let mut pen = null_mut();
-                    GdipCreatePen1(argb(*color, 255), *width, UnitPixel, &mut pen);
-                    GdipDrawArc(g, pen, rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, *start, *sweep);
-                    GdipDeletePen(pen);
-                }
-                Shape::Picture { rect, path, radius } => {
-                    let picture = self.picture(path, (rect.w, rect.h));
-                    if picture.is_null() {
-                        return;
-                    }
-                    let (mut w, mut h) = (0, 0);
-                    GdipGetImageWidth(picture, &mut w);
-                    GdipGetImageHeight(picture, &mut h);
-                    let clip = rounded(*rect, *radius);
-                    GdipSetClipPath(g, clip, CombineModeReplace);
-                    // the middle of the picture, in the shape of its place
-                    let (x, y) = ((w as i32 - rect.w) / 2, (h as i32 - rect.h) / 2);
-                    GdipDrawImageRectRectI(g, picture, rect.x, rect.y, rect.w, rect.h, x, y, rect.w, rect.h, UnitPixel, null_mut(), 0, null_mut());
-                    GdipResetClip(g);
-                    GdipDeletePath(clip);
-                }
+                let (mut w, mut h) = (0, 0);
+                GdipGetImageWidth(picture, &mut w);
+                GdipGetImageHeight(picture, &mut h);
+                let clip = rounded(*rect, *radius);
+                GdipSetClipPath(g, clip, CombineModeReplace);
+                // the middle of the picture, in the shape of its place
+                let (x, y) = ((w as i32 - rect.w) / 2, (h as i32 - rect.h) / 2);
+                GdipDrawImageRectRectI(g, picture, rect.x, rect.y, rect.w, rect.h, x, y, rect.w, rect.h, UnitPixel, null_mut(), 0, null_mut());
+                GdipResetClip(g);
+                GdipDeletePath(clip);
             }
         }
     }
+}
 
-    unsafe fn picture(&mut self, path: &Path, size: (i32, i32)) -> *mut GpImage {
-        if let Some(held) = self.pictures.iter().find(|p| p.0 == path && p.1 == size) {
+impl Pictures {
+    unsafe fn get(&mut self, path: &Path, size: (i32, i32)) -> *mut GpImage {
+        if let Some(held) = self.0.iter().find(|p| p.0 == path && p.1 == size) {
             return held.2;
         }
-        while self.pictures.len() >= PICTURES {
-            release(self.pictures.remove(0).2);
+        while self.0.len() >= PICTURES {
+            release(self.0.remove(0).2);
         }
         let picture = unsafe { load(path, size) };
-        self.pictures.push((path.to_path_buf(), size, picture));
+        self.0.push((path.to_path_buf(), size, picture));
         picture
     }
+}
 
+impl Drop for Pictures {
+    fn drop(&mut self) {
+        for (_, _, picture) in self.0.drain(..) {
+            release(picture);
+        }
+    }
 }
 
 fn corners(points: &[(i32, i32)]) -> Vec<Point> {
@@ -235,9 +273,6 @@ unsafe fn turn(picture: *mut GpImage) {
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        for (_, _, picture) in self.pictures.drain(..) {
-            release(picture);
-        }
         unsafe {
             SelectObject(self.dc, self.old);
             DeleteObject(self.bitmap);

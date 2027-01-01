@@ -25,6 +25,16 @@ const PATHS: [&str; 16] = [
 
 pub type Line = Vec<(f32, f32)>;
 
+/// The icon of a sidebar row that opens a management page instead of one of `Page`.
+pub fn command(cmd: crate::ui::Cmd) -> Option<Vec<Line>> {
+    use crate::ui::Cmd;
+    match cmd {
+        Cmd::ManageApps => Some(parse("M12 2L21 7V17L12 22 3 17V7ZM3 7L12 12 21 7M12 12V22")),
+        Cmd::Tools => Some(parse("M3 4H21V20H3ZM3 9H21M12 9V20")),
+        _ => None,
+    }
+}
+
 pub fn lines(page: crate::ui::Page) -> Vec<Line> {
     parse(PATHS[page as usize])
 }

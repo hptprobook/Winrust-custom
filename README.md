@@ -2,7 +2,7 @@
 
 One Windows desktop app: WinRust taskbar and Start menu, frame-rust live wallpapers and
 Flameshot capture, run by one host with one tray icon. Vietnamese (default) and English.
-Version 0.7.0 (pre-release). Status: **0.7.0 is not yet checked on Windows or on any battery
+Version 0.8.0 (pre-release). Status: **0.8.0 is not yet checked on Windows or on any battery
 device**.
 
 Run `WinApril.exe` from the assembled folder (see `BUILD.md`). Explorer stays the

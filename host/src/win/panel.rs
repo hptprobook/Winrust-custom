@@ -2,7 +2,7 @@
 //! What they show comes from `ui`; what a click does is `super::command`.
 
 use super::{paint, sys, video::Player};
-use winapril::canvas::Action as CanvasAction;
+use winapril::canvas::{Action as CanvasAction, Make, view::Picture};
 use winapril::{
     hotkey,
     library::{self, Action},
@@ -43,6 +43,11 @@ struct Window {
     items: Vec<Item>,
     height: i32,
     scale: f32,
+    pixels: (i32,i32),
+    sidebar: Option<bool>,
+    logical_width: i32,
+    viewport: ui::flow::Viewport,
+    embedded: super::embedded::Pages,
     hover: Option<usize>,
     focus: Option<usize>,
     library_origin: Option<usize>,
@@ -66,6 +71,10 @@ struct Window {
     /// The click that only closed a popup.
     swallow: bool,
     state: State,
+    /// The Canvas preview as drawn last.
+    board: Option<Picture>,
+    /// The mouse holds a tile of the preview.
+    holding: bool,
 }
 
 thread_local! {
@@ -117,7 +126,7 @@ pub fn register_class(instance: windows_sys::Win32::Foundation::HINSTANCE) {
     let class = sys::wide(CLASS);
     paint::start();
     unsafe {
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, hIcon: sys::app_icon(SM_CXICON), lpszClassName: class.as_ptr(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), ..std::mem::zeroed() });
+        RegisterClassW(&WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(window_proc), hInstance: instance, hIcon: sys::app_icon(SM_CXICON), lpszClassName: class.as_ptr(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), ..std::mem::zeroed() });
     }
 }
 
@@ -128,7 +137,7 @@ pub fn open(state: State, page: Option<Page>) {
         create(&PANEL, state, false, page.unwrap_or_default());
     } else {
         unsafe {
-            ShowWindow(existing, SW_RESTORE);
+            if IsIconic(existing)!=0 {ShowWindow(existing, SW_RESTORE);}
             SetForegroundWindow(existing);
         }
         if let Some(page) = page {
@@ -136,6 +145,21 @@ pub fn open(state: State, page: Option<Page>) {
         }
         update(&state);
     }
+}
+
+pub fn manage(state: State,cmd:Cmd) {
+    open(state,None);
+    let hwnd=owner();
+    on(hwnd,|w|{
+        w.go(Page::Components);
+        w.embedded.select(hwnd,cmd,&w.state.view.settings,w.state.colors);
+        w.refresh();
+    });
+}
+
+pub fn dialog_key(message:&MSG)->bool{
+    let h=on(owner(),|w|w.embedded.tools).unwrap_or(null_mut());
+    unsafe{!h.is_null() && IsChild(h,message.hwnd)!=0 && IsDialogMessageW(h,message)!=0}
 }
 
 pub fn open_tray(state: State) {
@@ -177,11 +201,11 @@ fn create(slot: &'static Slot, state: State, tray: bool, page: Page) {
         let work = monitor.rcWork;
         let extra = WS_EX_LAYERED | if tray { WS_EX_TOOLWINDOW | WS_EX_TOPMOST } else { WS_EX_APPWINDOW };
         // created on the pointer's monitor first, so the DPI is that monitor's
-        let hwnd = CreateWindowExW(extra, class.as_ptr(), title.as_ptr(), WS_POPUP | WS_MINIMIZEBOX, work.left, work.top, 1, 1, null_mut(), null_mut(), null_mut(), std::ptr::null());
+        let hwnd = CreateWindowExW(extra, class.as_ptr(), title.as_ptr(), WS_POPUP | if tray {0} else {WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_SYSMENU}, work.left, work.top, 1, 1, null_mut(), null_mut(), null_mut(), std::ptr::null());
         if hwnd.is_null() {
             return;
         }
-        let (width, height) = if tray { (ui::TRAY_WIDTH, ui::tray_items(&state.view).1) } else { (ui::WIDTH, ui::HEIGHT) };
+        let (width, height) = if tray { (ui::TRAY_WIDTH, ui::tray_items(&state.view).1) } else { ui::size(page) };
         let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
         let fit = ((work.right - work.left) as f32 / width as f32).min((work.bottom - work.top) as f32 / height as f32);
         let scale = dpi.min(fit);
@@ -191,11 +215,12 @@ fn create(slot: &'static Slot, state: State, tray: bool, page: Page) {
         } else {
             ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2)
         };
+        let (x,y,w,h)=if tray {(x,y,w,h)} else {super::placement::restore("panel").unwrap_or((x,y,w,h))};
         SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         let mut animate = 0i32;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut animate).cast(), 0);
         let opacity = if animate != 0 && state.colors.effects { 40 } else { 255 };
-        slot.set(Some(Window { hwnd, tray, page, items: Vec::new(), height, scale, hover: None, focus: None, library_origin: None, wheel: 0, scroll_track: None, editing: None, drag: None, preview_pending: false, glass: false, carry: None, opacity, drawn: String::new(), video: None, popup: Popup::None, layer: Target::Windows, pick: None, swallow: false, state }));
+        slot.set(Some(Window { hwnd, tray, page, pixels:(w,h), sidebar:None, logical_width:width, viewport:Default::default(), embedded:Default::default(), items: Vec::new(), height, scale, hover: None, focus: None, library_origin: None, wheel: 0, scroll_track: None, editing: None, drag: None, preview_pending: false, glass: false, carry: None, opacity, drawn: String::new(), video: None, popup: Popup::None, layer: Target::Windows, pick: None, swallow: false, state, board: None, holding: false }));
         on(hwnd, Window::refresh);
         if !tray {
             DragAcceptFiles(hwnd, 1);
@@ -211,7 +236,35 @@ fn create(slot: &'static Slot, state: State, tray: bool, page: Page) {
 
 impl Window {
     fn width(&self) -> i32 {
-        if self.tray { ui::TRAY_WIDTH } else { ui::WIDTH }
+        self.logical_width
+    }
+
+    fn remember(&self) {
+        if !self.tray {super::placement::save(self.hwnd,"panel");}
+    }
+
+    /// Where the Canvas preview is, when a point is on it and nothing covers it.
+    fn on_board(&self, x: i32, y: i32) -> Option<Rect> {
+        let board = self.items.iter().find(|i| i.kind == Kind::Board)?.rect;
+        (self.popup == Popup::None && y>=ui::HEADER && board.contains(x, y)).then_some(board)
+    }
+
+    fn board_rect(&self) -> Option<Rect> {
+        self.items.iter().find(|i| i.kind == Kind::Board).map(|i| i.rect)
+    }
+
+    /// Opens the box with a line to type.
+    fn ask(&mut self, entry: ui::Entry, text: String) {
+        (self.popup, self.focus) = (Popup::Entry { entry, text }, None);
+        self.refresh();
+    }
+
+    fn paste(&mut self) {
+        let Popup::Entry { text, .. } = &mut self.popup else { return };
+        let Some(copied) = super::downloads::clipboard() else { return };
+        let room = ui::MAX_ENTRY.saturating_sub(text.chars().count());
+        text.extend(copied.trim().chars().filter(|c| !c.is_control()).take(room));
+        self.refresh();
     }
 
     fn go(&mut self, page: Page) {
@@ -225,8 +278,13 @@ impl Window {
             (self.focus, self.hover, self.pick) = (None, None, None);
             self.glass = false;
         }
+
+        self.embedded.selected=None;
+        self.viewport.offset=0;
         self.page = page;
         self.popup = Popup::None;
+        self.focus=None;self.hover=None;
+        if self.viewport.menu || self.pixels.0*96 < 900*unsafe{GetDpiForWindow(self.hwnd)} as i32 { self.sidebar=None; }
     }
 
     fn refresh(&mut self) {
@@ -244,15 +302,10 @@ impl Window {
                     view.settings.volume = value;
                 }
                 Cmd::Thickness => view.settings.pen_thickness = value.max(1),
-                Cmd::Canvas(action) => {
+                Cmd::Canvas(CanvasAction::Background) => {
                     let selected = view.canvas.selected;
                     if let Some(item) = selected.and_then(|i| view.canvas.layout.items_mut().get_mut(i)) {
-                        match action {
-                            CanvasAction::Size => item.size = (f32::from(value) + 50.0) / 100.0,
-                            CanvasAction::Background => item.background = value,
-                            CanvasAction::Corner => item.corner = value,
-                            _ => {}
-                        }
+                        item.background = value;
                     }
                 }
                 Cmd::Transparency(surface) => {
@@ -284,9 +337,43 @@ impl Window {
         }
         view.pick = self.pick.clone();
         self.items = if self.tray { ui::tray_items(&view).0 } else { ui::page_items(&view, self.page) };
+        if !self.tray {
+            let layout=ui::responsive::LayoutBox::new(self.page,self.pixels,unsafe{GetDpiForWindow(self.hwnd)},self.sidebar);
+            self.logical_width=layout.width;
+            self.height=layout.height;
+            self.scale=layout.scale;
+            if let Some(cmd)=self.embedded.selected {
+                let lang=view.settings.language;
+                let mut body=false;
+                self.items.retain_mut(|i|{
+                    if i.kind==Kind::Popup {body=false;}
+                    if i.kind==Kind::Title {
+                        body=true;
+                        i.text=if cmd==Cmd::Tools {lang.pick("Cửa sổ và biểu tượng","Windows and icons")}else{lang.pick("Quản lý ứng dụng","Manage apps")}.into();
+                        return true;
+                    }
+                    if let Kind::Side{on,..}=&mut i.kind {*on=false;}
+                    !body
+                });
+            }
+            self.viewport.layout(layout,&mut self.items,self.page,view.settings.language,unsafe{IsZoomed(self.hwnd)!=0},self.focus);
+            if let Some(cmd)=self.embedded.selected {
+                if let Some(Item{kind:Kind::Side{on,..},..})=self.items.iter_mut().find(|i|i.cmd==Some(cmd)){*on=true;}
+                let visible=self.popup==Popup::None && !self.viewport.menu;
+                let top=if cmd==Cmd::Tools {128}else{72};
+                let x=layout.side+8;
+                let area=Rect{x,y:top,w:layout.width-x-8,h:layout.height-top-8};
+                self.embedded.place(self.hwnd,area,self.scale,!visible,self.state.colors);
+                if visible && self.embedded.failed {
+                    self.items.push(Item{rect:Rect{x:x+16,y:152,w:area.w-32,h:64},kind:Kind::Warning,text:view.settings.language.pick("Không mở được. Chọn lại mục này để thử lại.","Could not open. Select this page to retry.").into(),sub:String::new(),cmd:None});
+                }
+            } else if !self.embedded.tools.is_null() || self.embedded.worker.is_some(){
+                self.embedded.place(self.hwnd,Rect{x:0,y:0,w:1,h:1},self.scale,true,self.state.colors);
+            }
+        }
         // a display with no picture of its own shows the one Windows has
         for item in &mut self.items {
-            if matches!(item.kind, Kind::Screen { .. }) && item.sub.is_empty() {
+            if matches!(item.kind, Kind::Screen { .. } | Kind::Board) && item.sub.is_empty() {
                 item.sub.clone_from(&self.state.wallpaper);
             }
         }
@@ -307,9 +394,15 @@ impl Window {
             colors.alpha = 100 - value.min(100);
         }
         let drawn = format!("{:?}{:?}{:?}{:?}{:?}", self.items, colors, self.hover, self.focus, preview);
-        if drawn != self.drawn {
+        if !self.tray {
+            super::canvas::watch(self.page == Page::Canvas);
+        }
+        let board = self.board_rect().and_then(|r| super::canvas::preview(r.w, r.h));
+        if drawn != self.drawn || board != self.board {
             self.drawn = drawn;
+            self.board = board;
             let scene = paint::Scene {
+                viewport: Some(&self.viewport),
                 items: &self.items,
                 colors,
                 size: (self.width(), self.height),
@@ -321,6 +414,7 @@ impl Window {
                     _ => None,
                 },
                 preview,
+                board: self.board.as_ref(),
             };
             self.present(&scene);
         }
@@ -328,7 +422,7 @@ impl Window {
     }
 
     fn present(&self, scene: &paint::Scene) {
-        let (w, h) = ((self.width() as f32 * self.scale) as i32, (self.height as f32 * self.scale) as i32);
+        let (w, h) = self.pixels;
         unsafe {
             let screen = GetDC(null_mut());
             let dc = CreateCompatibleDC(screen);
@@ -449,6 +543,19 @@ impl Window {
 
     /// A character typed into a search box.
     fn typed(&mut self, c: char) {
+        if let Popup::Entry { text, .. } = &mut self.popup {
+            match c {
+                '\u{8}' => {
+                    text.pop();
+                }
+                // Ctrl+V
+                '\u{16}' => return self.paste(),
+                c if !c.is_control() && text.chars().count() < ui::MAX_ENTRY => text.push(c),
+                _ => return,
+            }
+            self.focus = None;
+            return self.refresh();
+        }
         if self.page==Page::Library && self.popup==Popup::None && self.state.view.library.grid.editing {
             if !c.is_control() || c=='\u{8}' {
                 super::library::change(Action::Type(c));
@@ -469,7 +576,7 @@ impl Window {
     }
 
     fn at(&self, x: i32, y: i32) -> Option<usize> {
-        ui::hit(&self.items, x, y)
+        ui::hit(&self.items, x, y).filter(|i| y>=ui::HEADER || !(self.viewport.start..self.viewport.end).contains(i))
     }
 
     /// Which background a file dropped on a display becomes.
@@ -500,7 +607,8 @@ impl Window {
         }
         let Some(first) = self.items.iter().position(|i| matches!(i.kind, Kind::Card { .. })) else { return false };
         let lib = &self.state.view.library;
-        let (cols, rows) = (lib.grid.columns() as isize, lib.grid.rows() as isize);
+        let cols=self.items[first..].iter().take_while(|i|matches!(i.kind,Kind::Card{..}) && i.rect.y==self.items[first].rect.y).count().max(1) as isize;
+        let rows=lib.grid.rows() as isize;
         let from = (lib.grid.row * lib.grid.columns() + focus - first) as isize;
         let delta = match vk {
             VK_LEFT => -1,
@@ -522,6 +630,25 @@ impl Window {
 
     /// Keys that only move within the window. Returns a command to run.
     fn key(&mut self, vk: u16) -> Option<(Cmd, Option<u8>)> {
+        if self.viewport.menu && vk==VK_ESCAPE {
+            return Some((Cmd::Navigation,None));
+        }
+        if self.popup==Popup::None && self.layer_start()==0 && self.viewport.limit>0
+            && matches!(vk,VK_PRIOR|VK_NEXT) && self.page!=Page::Library {
+            let step=(self.height-112).max(32);
+            self.viewport.offset=(self.viewport.offset+if vk==VK_NEXT{step}else{-step}).clamp(0,self.viewport.limit);
+            self.focus=None;
+            self.refresh();
+            return None
+        }
+        // the box with a line to type: its other keys arrive as characters
+        if matches!(self.popup, Popup::Entry { .. }) {
+            return match vk {
+                VK_RETURN => Some((Cmd::EntryDone, None)),
+                VK_ESCAPE => Some((Cmd::EntryCancel, None)),
+                _ => None,
+            };
+        }
         if self.page == Page::Canvas && self.popup == Popup::None {
             let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k as i32) } < 0;
             let control = down(VK_CONTROL);
@@ -541,7 +668,7 @@ impl Window {
             }
         }
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
-        let targets: Vec<usize> = (self.layer_start()..self.items.len()).filter(|&i| self.items[i].cmd.is_some()).collect();
+        let targets: Vec<usize> = (self.layer_start()..self.items.len()).filter(|&i| self.items[i].cmd.is_some() && self.items[i].rect.w>0).collect();
         let now = self.focus.and_then(|f| targets.iter().position(|&i| i == f));
         if let Popup::Search(_) = self.popup {
             match vk {
@@ -670,6 +797,44 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
     if !matches!(cmd, Cmd::EditKey(_)) {
         stop_recording(hwnd);
     }
+    // the box with a line to type reads its line before it closes
+    match cmd {
+        Cmd::Canvas(CanvasAction::Create(make @ (Make::Site | Make::Text))) => {
+            on(hwnd, |w| w.ask(if make == Make::Site { ui::Entry::Site } else { ui::Entry::Text }, String::new()));
+            return;
+        }
+        Cmd::Canvas(CanvasAction::Rename) => {
+            if let Some((id, name)) = super::canvas::selected_custom() {
+                on(hwnd, |w| w.ask(ui::Entry::Rename(id), name));
+            }
+            return;
+        }
+        Cmd::EntryPaste => {
+            on(hwnd, Window::paste);
+            return;
+        }
+        Cmd::EntryDone => {
+            let typed = on(hwnd, |w| {
+                let popup = w.popup.clone();
+                w.close_popup();
+                popup
+            });
+            if let Some(Popup::Entry { entry, text }) = typed {
+                match entry {
+                    ui::Entry::Site => super::canvas::create(Make::Site, &text),
+                    ui::Entry::Text => super::canvas::create(Make::Text, &text),
+                    ui::Entry::Rename(id) => super::canvas::rename(id, &text),
+                }
+                super::refresh();
+            }
+            return;
+        }
+        Cmd::EntryCancel => {
+            on(hwnd, Window::close_popup);
+            return;
+        }
+        _ => {}
+    }
     // the appearance box stays while a colour or mode is tried
     if !matches!(cmd, Cmd::Search | Cmd::Appearance | Cmd::Accent(_) | Cmd::Mode | Cmd::List(_)) {
         on(hwnd, |w| {
@@ -757,6 +922,12 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
                 w.refresh();
             });
         }
+        Cmd::Navigation => {on(hwnd,|w|{
+            let current=ui::responsive::LayoutBox::new(w.page,w.pixels,unsafe{GetDpiForWindow(hwnd)},w.sidebar);
+            w.sidebar=Some(current.side<=64);
+            w.focus=None;w.hover=None;w.refresh();
+        });}
+        Cmd::Maximize => unsafe {ShowWindow(hwnd,if IsZoomed(hwnd)!=0 {SW_RESTORE}else{SW_MAXIMIZE});},
         Cmd::Minimize => unsafe {
             ShowWindow(hwnd, SW_MINIMIZE);
         },
@@ -777,7 +948,8 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
 
 /// The players stop while their windows still exist.
 fn close(hwnd: HWND) {
-    on(hwnd, |w| w.video = None);
+    if on(hwnd,|w|w.embedded.busy(hwnd))==Some(true) {return;}
+    on(hwnd, |w| {w.remember(); w.video = None;});
     unsafe { DestroyWindow(hwnd) };
 }
 
@@ -816,19 +988,66 @@ fn point(lp: LPARAM, scale: f32) -> (i32, i32) {
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match message {
+            super::embedded::READY => {on(hwnd,Window::refresh);}
+            super::embedded::RETURN => {on(hwnd,|w|{w.go(Page::Components);w.refresh();});}
+            WM_NCLBUTTONDBLCLK if wp==HTCAPTION as usize => {
+                ShowWindow(hwnd,if IsZoomed(hwnd)!=0 {SW_RESTORE}else{SW_MAXIMIZE});
+            }
+            WM_NCCALCSIZE => return 0,
+            WM_GETMINMAXINFO if lp!=0 => {
+                let mm=&mut *(lp as *mut MINMAXINFO);
+                let dpi=GetDpiForWindow(hwnd).max(96) as i32;
+                mm.ptMinTrackSize=POINT{x:480*dpi/96,y:420*dpi/96};
+                let mut m=MONITORINFO{cbSize:size_of::<MONITORINFO>() as u32,..Default::default()};
+                if GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mut m)!=0{
+                    let a=m.rcWork;
+                    mm.ptMaxPosition=POINT{x:a.left-m.rcMonitor.left,y:a.top-m.rcMonitor.top};
+                    mm.ptMaxSize=POINT{x:a.right-a.left,y:a.bottom-a.top};
+                }
+            }
             WM_NCHITTEST => {
                 let caption = on(hwnd, |w| {
                     let mut at = std::mem::zeroed();
                     GetWindowRect(hwnd, &mut at);
                     let (x, y) = point(lp, 1.0);
                     let (x, y) = (((x - at.left) as f32 / w.scale) as i32, ((y - at.top) as f32 / w.scale) as i32);
-                    !w.tray && y < ui::HEADER && w.at(x, y).is_none()
+                    if w.tray{return HTCLIENT}
+                    if IsZoomed(hwnd)==0 {
+                        let edge=match (x<7,x>=w.width()-7,y<7,y>=w.height-7) {
+                            (true,_,true,_)=>HTTOPLEFT,(_,true,true,_)=>HTTOPRIGHT,
+                            (true,_,_,true)=>HTBOTTOMLEFT,(_,true,_,true)=>HTBOTTOMRIGHT,
+                            (true,..)=>HTLEFT,(_,true,..)=>HTRIGHT,(_,_,true,_)=>HTTOP,(_,_,_,true)=>HTBOTTOM,_=>HTCLIENT
+                        };
+                        if edge!=HTCLIENT{return edge}
+                    }
+                    if y<ui::HEADER && w.at(x,y).is_none(){HTCAPTION}else{HTCLIENT}
                 });
-                return if caption == Some(true) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT };
+                return caption.unwrap_or(HTCLIENT) as LRESULT;
             }
             WM_TIMER if wp==4 => {on(hwnd,Window::refresh);}
+            // over the Canvas preview the pointer says what a drag would do
+            WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => {
+                let mut at: POINT = std::mem::zeroed();
+                GetCursorPos(&mut at);
+                ScreenToClient(hwnd, &mut at);
+                let resize = on(hwnd, |w| {
+                    let (x, y) = ((at.x as f32 / w.scale) as i32, (at.y as f32 / w.scale) as i32);
+                    w.on_board(x, y).and_then(|b| super::canvas::grab(x - b.x, y - b.y))
+                })
+                .flatten();
+                let Some(resize) = resize else { return DefWindowProcW(hwnd, message, wp, lp) };
+                SetCursor(LoadCursorW(null_mut(), if resize { IDC_SIZENWSE } else { IDC_SIZEALL }));
+                return 1;
+            }
             WM_MOUSEWHEEL => {
                 on(hwnd,|w| {
+                    if w.viewport.limit>0 && w.popup==Popup::None && w.layer_start()==0 && !w.holding {
+                        let delta=(wp>>16) as i16 as i32;
+                        let next=(w.viewport.offset-delta*3/4).clamp(0,w.viewport.limit);
+                        if next!=w.viewport.offset{
+                            w.viewport.offset=next;w.focus=None;w.hover=None;w.refresh();return;
+                        }
+                    }
                     let l=&w.state.view.library;
                     if w.page==Page::Library && w.popup==Popup::None && !l.draft && l.selected.is_none() {
                         w.wheel-=(wp>>16) as i16 as i32;
@@ -845,6 +1064,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     TrackMouseEvent(&mut leave);
                     w.seek(y);
                     w.slide(x);
+                    if let Some(board) = w.board_rect()
+                        && w.holding
+                    {
+                        super::canvas::drag(x - board.x, y - board.y);
+                    }
                     w.hover = w.at(x, y);
                     w.refresh();
                 });
@@ -865,6 +1089,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             }
             // the drag was taken away (Alt+Tab, a system dialog): back to what is saved
             WM_CAPTURECHANGED => {
+                if on(hwnd, |w| std::mem::take(&mut w.holding)) == Some(true) {
+                    super::canvas::drop_tile();
+                    super::refresh();
+                }
                 let dropped = on(hwnd, |w| {
                     w.scroll_track=None;
                     let dragged = w.drag.take().is_some();
@@ -883,7 +1111,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     w.refresh();
                 });
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 on(hwnd, |w| {
                     let (x, y) = point(lp, w.scale);
                     w.swallow = w.dismiss(x, y);
@@ -891,6 +1119,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         return;
                     }
                     w.focus = None;
+                    if let Some(board) = w.on_board(x, y) {
+                        w.holding = true;
+                        SetCapture(hwnd);
+                        super::canvas::hold(x - board.x, y - board.y);
+                        w.refresh();
+                        return;
+                    }
                     if let Some(item)=w.at(x,y).map(|i|&w.items[i]) && matches!(item.kind,Kind::LibraryScroll{..}) {
                         w.scroll_track=Some(item.rect);
                         SetCapture(hwnd);
@@ -913,6 +1148,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 });
             }
             WM_LBUTTONUP => {
+                if on(hwnd, |w| std::mem::take(&mut w.holding)) == Some(true) {
+                    ReleaseCapture();
+                    super::canvas::drop_tile();
+                    // what the tile is now, and the buttons that go with it
+                    super::refresh();
+                    return 0;
+                }
                 let dropped = on(hwnd, |w| {
                     let (x, y) = point(lp, w.scale);
                     let (cmd, from_x, from_y) = w.carry.take()?;
@@ -1002,32 +1244,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             }
-            WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                let mut monitor=MONITORINFO {cbSize:size_of::<MONITORINFO>() as u32,..Default::default()};
-                if GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mut monitor)!=0 {
-                    let work=monitor.rcWork;
-                    let width=work.right-work.left;
-                    let height=work.bottom-work.top;
-                    if let Some(Some((w,h)))=on(hwnd,|window|{
-                        if window.tray || width<=0 || height<=0 {return None}
-                        window.scale=(GetDpiForWindow(hwnd).max(96) as f32/96.0)
-                            .min(width as f32/ui::WIDTH as f32).min(height as f32/ui::HEIGHT as f32);
-                        window.drawn.clear();
-                        Some(((ui::WIDTH as f32*window.scale) as i32,(ui::HEIGHT as f32*window.scale) as i32))
-                    }){
-                        SetWindowPos(hwnd,null_mut(),work.left+(width-w)/2,work.top+(height-h)/2,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
-                        on(hwnd,Window::refresh);
-                        on(hwnd,Window::place_videos);
-                    }
+            WM_DPICHANGED if lp!=0 => {
+                let r=&*(lp as *const windows_sys::Win32::Foundation::RECT);
+                if on(hwnd,|w|!w.tray)==Some(true){
+                    SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+                    on(hwnd,|w|{w.drawn.clear();w.refresh();});
                 }
             }
-            // dropped on another display: its own see-through
-            WM_EXITSIZEMOVE => {
-                on(hwnd, Window::refresh);
+            WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
+                on(hwnd,|w| {w.refresh();w.remember();});
             }
-            WM_MOVE | WM_SIZE => {
-                on(hwnd, Window::place_videos);
-                if message==WM_SIZE {on(hwnd,Window::sync_videos);}
+            WM_MOVE => {on(hwnd,Window::place_videos);}
+            WM_SIZE if wp==SIZE_MINIMIZED as usize => {
+                on(hwnd,|w|w.video=None);
+            }
+            WM_SIZE => {
+                on(hwnd,|w|{
+                    let pixels=(lp as i32&65535,(lp as i32>>16)&65535);
+                    if !w.tray && pixels.0>0 && pixels.1>0 && pixels!=w.pixels{
+                        w.pixels=pixels;w.hover=None;w.focus=None;w.drawn.clear();w.refresh();
+                    }
+                    w.sync_videos();
+                    w.place_videos();
+                });
             }
             WM_TIMER if wp == FADE => {
                 on(hwnd, |w| {
@@ -1044,6 +1283,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     if handle(slot) == hwnd {
                         let closed = slot.with(|s| s.try_borrow_mut().ok().and_then(|mut w| w.take()));
                         if closed.as_ref().is_some_and(|w| shows_library(w.page)) {super::library::leave()}
+                        if closed.as_ref().is_some_and(|w| !w.tray) {super::canvas::watch(false)}
                         if closed.is_some_and(|w| w.editing.is_some()) {
                             super::hotkeys(true);
                         }

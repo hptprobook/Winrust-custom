@@ -1,7 +1,7 @@
 ; WinApril installer (Inno Setup 6.7.4). Packs a finished dist folder; it does not build.
 ; Windows:  ISCC.exe /DPayload=C:\path\WinApril installer\WinApril.iss
 ; Linux:    installer/build-installer.sh <portable.zip>
-#define AppVersion "0.7.0"
+#define AppVersion "0.8.0"
 #ifndef Payload
   #define Payload "..\dist\WinApril"
 #endif

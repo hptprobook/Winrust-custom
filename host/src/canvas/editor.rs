@@ -1,29 +1,23 @@
-//! Changes to a layout: pointer gestures, the properties in the control panel, undo and redo.
+//! Changes to a layout: moving and resizing tiles on the grid, their properties, undo and redo.
 
-use super::{ACCENTS, Item, Layout, STAGE, Scene, Stage, Theme, Widget, arrange};
+use super::{ACCENTS, Cells, Custom, CustomKind, Item, Layout, MAX_CUSTOM, Scene, Shelf, Theme, Widget, arrange};
 use std::collections::BTreeMap;
 
-const GRID: f32 = 8.0;
-const MAX_ITEMS: usize = 40;
-const QUERY: usize = 24;
-/// How close to the middle of the design a widget is pulled onto it.
-const NEAR: f32 = 14.0;
 const HISTORY: usize = 50;
 
-#[derive(Clone, Copy)]
 struct Gesture {
     index: usize,
     resize: bool,
+    /// Where the pointer went down, in design units.
     from: (f32, f32),
-    start: Item,
+    /// The tiles as they were, so every move is worked out from there.
+    before: Vec<Item>,
 }
 
-/// A run of changes of one kind to one widget is one step to undo.
+/// A run of changes of one kind to one tile is one step to undo.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
-    Size,
     Background,
-    Corner,
     Nudge,
 }
 
@@ -31,14 +25,44 @@ enum Step {
 pub struct Editor {
     pub layout: Layout,
     pub selected: Option<usize>,
-    /// Shown while a widget is on the vertical or horizontal middle.
-    pub guides: (bool, bool),
-    /// The open gallery and what was typed in its search box.
-    pub gallery: Option<String>,
-    gesture: Option<(Gesture, Vec<Item>)>,
+    /// The part of the library shown.
+    pub shelf: Shelf,
+    gesture: Option<Gesture>,
     undo: BTreeMap<Scene, Vec<Vec<Item>>>,
     redo: BTreeMap<Scene, Vec<Vec<Item>>>,
     last: Option<(Step, usize)>,
+}
+
+/// The tiles with `index` on `target`. Tiles in the way go where it came from, else to a free spot.
+/// `None` when one of them fits nowhere.
+fn settle(items: &[Item], index: usize, target: Cells) -> Option<Vec<Item>> {
+    let origin = items.get(index)?.cells();
+    if !target.fits() {
+        return None;
+    }
+    let mut out = items.to_vec();
+    out[index].put(target);
+    let (stay, move_): (Vec<usize>, Vec<usize>) =
+        (0..items.len()).filter(|&i| i != index).partition(|&i| !items[i].cells().overlaps(target));
+    let mut taken: Vec<Cells> = stay.iter().map(|&i| items[i].cells()).collect();
+    taken.push(target);
+    for i in move_ {
+        let cells = items[i].cells();
+        let shift = |v: u8, from: u8, to: u8| u8::try_from(i16::from(v) - i16::from(from) + i16::from(to)).ok();
+        let swapped = shift(cells.col, target.col, origin.col)
+            .zip(shift(cells.row, target.row, origin.row))
+            .map(|(col, row)| Cells { col, row, ..cells })
+            .filter(|c| c.free_in(&taken));
+        let cells = swapped.or_else(|| arrange::free(cells.cols, cells.rows, &taken))?;
+        out[i].put(cells);
+        taken.push(cells);
+    }
+    Some(out)
+}
+
+/// `cells` given another size, moved back inside the grid when needed.
+fn sized(cells: Cells, (cols, rows): (u8, u8)) -> Cells {
+    Cells { col: cells.col.min(arrange::COLS - cols), row: cells.row.min(arrange::ROWS - rows), cols, rows }
 }
 
 impl Editor {
@@ -62,49 +86,20 @@ impl Editor {
         self.redo.get(&self.layout.scene).is_some_and(|h| !h.is_empty())
     }
 
-    fn deselect(&mut self) {
-        (self.selected, self.gesture, self.last, self.guides) = (None, None, None, (false, false));
-        self.gallery = None;
-    }
-
     pub fn scene(&mut self, scene: Scene) {
-        self.deselect();
-        self.layout.scene = scene;
+        (self.layout.scene, self.selected, self.gesture, self.last) = (scene, None, None, None);
     }
 
-    pub fn lock(&mut self, locked: bool) {
-        self.deselect();
-        self.layout.locked = locked;
-    }
-
-    /// The colours are not part of the undo history.
     pub fn theme(&mut self, theme: Theme) {
         self.layout.theme = theme;
     }
 
-    /// Opens the gallery, unlocking the layout first, or closes it.
-    pub fn gallery(&mut self, open: bool) {
-        if open {
-            self.lock(false);
-        }
-        self.gallery = open.then(String::new);
-    }
-
-    /// A key typed while the gallery is open. Backspace removes the last letter.
-    pub fn typed(&mut self, letter: char) {
-        let Some(query) = &mut self.gallery else { return };
-        if letter == '\u{8}' {
-            query.pop();
-        } else if !letter.is_control() && query.chars().count() < QUERY {
-            query.push(letter);
-        }
-    }
-
-    pub fn select(&mut self, index: Option<usize>) {
-        self.selected = index.filter(|&i| !self.layout.locked && i < self.layout.items().len());
+    pub fn select(&mut self, selected: Option<usize>) {
+        self.selected = selected.filter(|&i| i < self.layout.items().len());
         self.last = None;
     }
 
+    /// The tiles as they are now become a step to undo.
     fn remember(&mut self, before: Vec<Item>) {
         let history = self.undo.entry(self.layout.scene).or_default();
         history.push(before);
@@ -114,208 +109,203 @@ impl Editor {
         self.redo.remove(&self.layout.scene);
     }
 
-    /// Applies `change` to the items unless the layout is locked. Nothing is remembered if nothing changed.
-    fn change(&mut self, step: Option<Step>, change: impl FnOnce(&mut Vec<Item>)) {
-        if self.layout.locked {
-            return;
-        }
+    /// Replaces the tiles, if that changes anything.
+    fn commit(&mut self, step: Option<Step>, items: Vec<Item>) -> bool {
         let before = self.layout.items().to_vec();
-        change(self.layout.items_mut());
-        if self.layout.items() == before {
-            return;
+        if before == items {
+            return false;
         }
-        let tag = step.zip(self.selected);
-        if tag.is_none() || tag != self.last {
+        let run = step.zip(self.selected);
+        if run.is_none() || run != self.last {
             self.remember(before);
         }
-        self.last = tag;
+        *self.layout.items_mut() = items;
+        self.last = run;
+        true
     }
 
-    fn change_selected(&mut self, step: Option<Step>, change: impl FnOnce(&mut Item)) {
-        let selected = self.selected;
-        self.change(step, |items| {
-            if let Some(item) = selected.and_then(|i| items.get_mut(i)) {
-                change(item);
-            }
-        });
+    fn change_selected(&mut self, step: Option<Step>, change: impl FnOnce(&mut Item)) -> bool {
+        let Some(index) = self.selected else { return false };
+        let mut items = self.layout.items().to_vec();
+        let Some(item) = items.get_mut(index) else { return false };
+        change(item);
+        self.commit(step, items)
     }
 
-    /// The pointer went down on a widget, at `at` in design units.
-    pub fn begin(&mut self, index: usize, resize: bool, at: (f32, f32), stage: &Stage) {
+    /// The pointer went down on tile `index`, on its corner handle when `resize`.
+    pub fn begin(&mut self, index: usize, resize: bool, at: (f32, f32)) {
         self.select(Some(index));
-        if let Some(&item) = self.item() {
-            let mut start = item;
-            (start.x, start.y) = stage.place(&item);
-            self.gesture = Some((Gesture { index, resize, from: at, start }, self.layout.items().to_vec()));
+        if self.selected.is_some() {
+            let before = self.layout.items().to_vec();
+            self.gesture = Some(Gesture { index, resize, from: at, before });
         }
     }
 
-    pub fn drag(&mut self, to: (f32, f32), stage: &Stage) {
-        let Some((gesture, _)) = &self.gesture else { return };
-        let Gesture { index, resize, from, start } = *gesture;
-        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-        let (w, h) = start.widget.size();
-        let Some(item) = self.layout.items_mut().get_mut(index) else { return };
-        if resize {
-            // the width lands on the grid
-            let wide = ((start.size + (dx / w + dy / h) / 2.0) * w / GRID).round() * GRID;
-            item.size = (wide / w).clamp(0.5, 1.8);
-            return;
+    pub fn drag(&mut self, to: (f32, f32)) {
+        let Some(gesture) = &self.gesture else { return };
+        let Some(item) = gesture.before.get(gesture.index) else { return };
+        let (dx, dy) = (to.0 - gesture.from.0, to.1 - gesture.from.1);
+        let cells = item.cells();
+        let target = if gesture.resize {
+            // the size closest to where the corner now is
+            let (_, _, width, height) = cells.place();
+            let off = |&size: &(u8, u8)| {
+                let (_, _, w, h) = sized(cells, size).place();
+                (w - width - dx).abs() + (h - height - dy).abs()
+            };
+            let size = item.widget.sizes().iter().copied().min_by(|a, b| off(a).total_cmp(&off(b)));
+            sized(cells, size.unwrap_or((cells.cols, cells.rows)))
+        } else {
+            let moved = |v: u8, by: f32, step: f32, most: u8| (f32::from(v) + (by / step).round()).clamp(0.0, f32::from(most)) as u8;
+            Cells {
+                col: moved(cells.col, dx, arrange::STEP.0, arrange::COLS - cells.cols),
+                row: moved(cells.row, dy, arrange::STEP.1, arrange::ROWS - cells.rows),
+                ..cells
+            }
+        };
+        // where nothing can make room, the tiles stay as they last were
+        if let Some(items) = settle(&gesture.before, gesture.index, target) {
+            *self.layout.items_mut() = items;
         }
-        if dx.abs() < 2.0 && dy.abs() < 2.0 && (item.x, item.y) == (start.x, start.y) {
-            return;
-        }
-        let (w, h) = (w * start.size, h * start.size);
-        let mut x = ((start.x + dx) / GRID).round() * GRID;
-        let mut y = ((start.y + dy) / GRID).round() * GRID;
-        let guides = ((x + w / 2.0 - STAGE.0 / 2.0).abs() < NEAR, (y + h / 2.0 - STAGE.1 / 2.0).abs() < NEAR);
-        if guides.0 {
-            x = (STAGE.0 - w) / 2.0;
-        }
-        if guides.1 {
-            y = (STAGE.1 - h) / 2.0;
-        }
-        (item.x, item.y) = stage.clamp(x, y, w, h);
-        self.guides = guides;
     }
 
-    /// True if the gesture changed the layout.
+    /// Ends the gesture. True when it changed the layout.
     pub fn end(&mut self) -> bool {
-        self.guides = (false, false);
-        let Some((gesture, before)) = self.gesture.take() else { return false };
-        // A click alone must not move a widget that is only drawn clamped.
-        let changed = self.layout.items().get(gesture.index) != before.get(gesture.index);
+        let Some(gesture) = self.gesture.take() else { return false };
+        let changed = self.layout.items() != gesture.before.as_slice();
         if changed {
-            self.remember(before);
+            self.remember(gesture.before);
         }
+        self.last = None;
         changed
     }
 
-    pub fn nudge(&mut self, dx: f32, dy: f32, stage: &Stage) {
-        self.change_selected(Some(Step::Nudge), |item| {
-            let (w, h) = item.widget.size();
-            let (x, y) = stage.place(item);
-            (item.x, item.y) = stage.clamp(x + dx, y + dy, w * item.size, h * item.size);
-        });
+    pub fn nudge(&mut self, dx: i8, dy: i8) -> bool {
+        let Some(index) = self.selected else { return false };
+        let Some(cells) = self.item().map(Item::cells) else { return false };
+        let moved = |v: u8, by: i8, most: u8| (i16::from(v) + i16::from(by)).clamp(0, i16::from(most)) as u8;
+        let target = Cells {
+            col: moved(cells.col, dx, arrange::COLS - cells.cols),
+            row: moved(cells.row, dy, arrange::ROWS - cells.rows),
+            ..cells
+        };
+        settle(self.layout.items(), index, target).is_some_and(|items| self.commit(Some(Step::Nudge), items))
     }
 
-    /// Puts a widget in a free spot, smaller if need be, and in the middle when the board is full.
-    pub fn add(&mut self, widget: Widget) {
-        if self.layout.locked || self.layout.items().len() >= MAX_ITEMS {
-            return;
-        }
-        let (w, h) = widget.size();
-        let taken: Vec<arrange::Place> = self
-            .layout
-            .items()
-            .iter()
-            .filter(|i| !i.hidden)
-            .map(|i| (i.x, i.y, i.widget.size().0 * i.size, i.widget.size().1 * i.size))
-            .collect();
-        let middle = |full: f32, size: f32| ((full - size) / 2.0 / GRID).round() * GRID;
-        let (x, y, size) = [1.0, 0.7]
-            .into_iter()
-            .find_map(|size| arrange::free(w * size, h * size, &taken).map(|(x, y)| (x, y, size)))
-            .unwrap_or((middle(STAGE.0, w), middle(STAGE.1, h), 1.0));
-        let mut item = Item::new(self.layout.scene, widget, x, y);
-        (item.size, item.color) = (size, (self.layout.items().len() % usize::from(ACCENTS)) as u8);
-        self.change(None, |items| items.push(item));
-        self.gallery = None;
+    /// The selected tile takes the size at `choice` of its widget's sizes.
+    pub fn size(&mut self, choice: usize) -> bool {
+        let Some(index) = self.selected else { return false };
+        let Some(item) = self.item() else { return false };
+        let Some(&size) = item.widget.sizes().get(choice) else { return false };
+        let target = sized(item.cells(), size);
+        settle(self.layout.items(), index, target).is_some_and(|items| self.commit(None, items))
+    }
+
+    /// Adds a tile in the first free spot, in the largest size offered there that still fits.
+    fn place(&mut self, mut item: Item) -> bool {
+        let taken: Vec<Cells> = self.layout.items().iter().map(Item::cells).collect();
+        let spot = item.widget.sizes().iter().find_map(|&(cols, rows)| arrange::free(cols, rows, &taken));
+        let Some(cells) = spot else { return false };
+        item.put(cells);
+        let mut items = self.layout.items().to_vec();
+        items.push(item);
+        self.commit(None, items);
         self.selected = Some(self.layout.items().len() - 1);
+        true
     }
 
-    /// Every shown widget at one size, none over another. Hidden ones stay where they are.
-    pub fn tidy(&mut self) {
-        let shown: Vec<usize> = (0..self.layout.items().len()).filter(|&i| !self.layout.items()[i].hidden).collect();
-        let sizes: Vec<(f32, f32)> = shown.iter().map(|&i| self.layout.items()[i].widget.size()).collect();
-        let Some((scale, places)) = arrange::pack(&sizes) else { return };
-        self.change(None, |items| {
-            for (&i, &(x, y)) in shown.iter().zip(&places) {
-                (items[i].x, items[i].y, items[i].size) = (x, y, scale);
-            }
-        });
-        self.last = None;
+    /// False when the scene has no room left.
+    pub fn add(&mut self, widget: Widget) -> bool {
+        widget != Widget::Custom && self.place(Item::new(widget, 0, 0))
     }
 
-    pub fn delete(&mut self) {
-        let Some(index) = self.selected else { return };
-        self.change(None, |items| {
-            if index < items.len() {
-                items.remove(index);
-            }
-        });
-        if !self.layout.locked {
-            self.deselect();
+    pub fn add_custom(&mut self, id: u32) -> bool {
+        self.layout.definition(id).is_some()
+            && self.place(Item { custom: id, ..Item::new(Widget::Custom, 0, 0) })
+    }
+
+    /// A new widget of the user's, also put on the scene when there is room. `None` when there are too many.
+    pub fn create(&mut self, kind: CustomKind, name: &str, value: &str) -> Option<u32> {
+        if self.layout.custom.len() >= MAX_CUSTOM || value.is_empty() {
+            return None;
         }
+        let id = self.layout.custom.iter().map(|c| c.id).max().unwrap_or(0).checked_add(1)?;
+        self.layout.custom.push(Custom { id, name: name.into(), kind, value: value.into() });
+        self.shelf = Shelf::Own;
+        self.add_custom(id);
+        Some(id)
     }
 
-    /// Size in percent, 50 to 180.
-    pub fn size(&mut self, percent: u8) {
-        self.change_selected(Some(Step::Size), |i| i.size = f32::from(percent.clamp(50, 180)) / 100.0);
+    pub fn rename(&mut self, id: u32, name: &str) -> bool {
+        let Some(custom) = self.layout.custom.iter_mut().find(|c| c.id == id) else { return false };
+        custom.name = name.into();
+        true
     }
 
-    /// One of the sizes of the toolbar: a step of its own, unlike the slider.
-    pub fn preset(&mut self, percent: u8) {
-        self.change_selected(None, |i| i.size = f32::from(percent.clamp(50, 180)) / 100.0);
-        self.last = None;
-    }
-
-    pub fn background(&mut self, percent: u8) {
-        self.change_selected(Some(Step::Background), |i| i.background = percent.min(100));
-    }
-
-    pub fn corner(&mut self, radius: u8) {
-        self.change_selected(Some(Step::Corner), |i| i.corner = radius.min(48));
-    }
-
-    pub fn color(&mut self, color: u8) {
-        self.change_selected(None, |i| i.color = color.min(ACCENTS - 1));
-    }
-
-    pub fn show_hide(&mut self, index: usize) {
-        self.change(None, |items| {
-            if let Some(item) = items.get_mut(index) {
-                item.hidden = !item.hidden;
-            }
-        });
-    }
-
-    /// Moves the selected widget above (`front`) or below every other one.
-    pub fn order(&mut self, front: bool) {
-        let Some(index) = self.selected else { return };
-        self.change(None, |items| {
-            if index < items.len() {
-                let item = items.remove(index);
-                items.insert(if front { items.len() } else { 0 }, item);
-            }
-        });
-        if !self.layout.locked {
-            self.selected = Some(if front { self.layout.items().len().saturating_sub(1) } else { 0 });
+    /// Removes the definition and its tiles in every scene. This is not a step to undo.
+    pub fn delete_custom(&mut self, id: u32) {
+        self.layout.custom.retain(|c| c.id != id);
+        let gone = |item: &Item| item.widget == Widget::Custom && item.custom == id;
+        for items in self.layout.scenes.values_mut() {
+            items.retain(|i| !gone(i));
         }
+        for history in self.undo.values_mut().chain(self.redo.values_mut()) {
+            history.iter_mut().for_each(|items| items.retain(|i| !gone(i)));
+        }
+        self.selected = None;
     }
 
-    pub fn reset(&mut self) {
+    /// Packs the tiles from the top, larger ones first.
+    pub fn tidy(&mut self) -> bool {
+        let mut items = self.layout.items().to_vec();
+        let sizes: Vec<(u8, u8)> = items.iter().map(|i| (i.cols, i.rows)).collect();
+        let Some(places) = arrange::pack(&sizes) else { return false };
+        items.iter_mut().zip(places).for_each(|(item, cells)| item.put(cells));
+        self.selected = None;
+        self.commit(None, items)
+    }
+
+    pub fn delete(&mut self) -> bool {
+        let Some(index) = self.selected.filter(|&i| i < self.layout.items().len()) else { return false };
+        let mut items = self.layout.items().to_vec();
+        items.remove(index);
+        self.commit(None, items);
+        self.selected = None;
+        true
+    }
+
+    pub fn background(&mut self, percent: u8) -> bool {
+        self.change_selected(Some(Step::Background), |i| i.background = percent.min(100))
+    }
+
+    pub fn color(&mut self, color: u8) -> bool {
+        self.change_selected(None, |i| i.color = color.min(ACCENTS - 1))
+    }
+
+    /// The scene goes back to how it came.
+    pub fn reset(&mut self) -> bool {
+        self.selected = None;
+        let items = self.layout.scene.default_items();
+        self.commit(None, items)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.step(false)
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.step(true)
+    }
+
+    fn step(&mut self, forward: bool) -> bool {
         let scene = self.layout.scene;
-        self.change(None, |items| *items = scene.default_items());
-        self.deselect();
-    }
-
-    pub fn undo(&mut self) {
-        self.step(false);
-    }
-
-    pub fn redo(&mut self) {
-        self.step(true);
-    }
-
-    fn step(&mut self, forward: bool) {
-        if self.layout.locked {
-            return;
-        }
-        let scene = self.layout.scene;
-        let (from, to) = if forward { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
-        let Some(items) = from.get_mut(&scene).and_then(Vec::pop) else { return };
+        let (from, to) = match forward {
+            true => (&mut self.redo, &mut self.undo),
+            false => (&mut self.undo, &mut self.redo),
+        };
+        let Some(items) = from.entry(scene).or_default().pop() else { return false };
         to.entry(scene).or_default().push(std::mem::replace(self.layout.items_mut(), items));
-        self.deselect();
+        (self.selected, self.gesture, self.last) = (None, None, None);
+        true
     }
 }

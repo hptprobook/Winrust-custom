@@ -12,6 +12,7 @@ pub mod widgets;
 #[cfg(test)]
 mod tests;
 
+pub use arrange::Cells;
 pub use editor::Editor;
 pub use theme::Theme;
 pub use widgets::{Group, Widget};
@@ -30,8 +31,8 @@ pub const STAGE: (f32, f32) = (1280.0, 720.0);
 pub const ACCENTS: u8 = 6;
 /// Apps the user can add to the launcher.
 pub const MAX_APPS: usize = 6;
-/// Rows of the layer list on the Canvas page.
-pub const LAYERS: usize = 7;
+/// Widgets the user can make.
+pub const MAX_CUSTOM: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,110 +57,111 @@ impl Scene {
         lang.pick(vi, en)
     }
 
-    /// Each widget with its place and accent. The top 32 units belong to the row of buttons.
+    /// Each widget with its cell, size and accent.
     pub fn default_items(self) -> Vec<Item> {
         use Widget::*;
-        let places: &[(Widget, f32, f32, u8)] = match self {
+        let places: &[(Widget, u8, u8, u8, u8)] = match self {
             Scene::Gaming => &[
-                (Clock, 24.0, 32.0, 5),
-                (History, 360.0, 32.0, 1),
-                (System, 896.0, 32.0, 0),
-                (Mixer, 24.0, 198.0, 2),
-                (Processes, 360.0, 248.0, 3),
-                (Fps, 632.0, 248.0, 4),
-                (Network, 896.0, 248.0, 1),
-                (Battery, 24.0, 414.0, 3),
-                (PcInfo, 956.0, 424.0, 1),
-                (Music, 344.0, 508.0, 4),
-                (Switches, 936.0, 612.0, 5),
+                (Clock, 0, 0, 3, 4),
+                (Mixer, 0, 4, 3, 4),
+                (Fps, 3, 0, 6, 4),
+                (History, 3, 4, 6, 2),
+                (Music, 3, 6, 6, 2),
+                (System, 9, 0, 3, 6),
+                (Switches, 9, 6, 3, 2),
             ],
             Scene::Developer => &[
-                (Clock, 24.0, 32.0, 0),
-                (System, 360.0, 32.0, 0),
-                (History, 736.0, 32.0, 1),
-                (Calendar, 24.0, 198.0, 2),
-                (Network, 360.0, 248.0, 1),
-                (Processes, 736.0, 248.0, 4),
-                (Disks, 1016.0, 248.0, 3),
-                (Todo, 24.0, 464.0, 3),
-                (Music, 360.0, 424.0, 2),
-                (Wave, 752.0, 464.0, 0),
-                (Switches, 24.0, 628.0, 5),
-                (Launcher, 360.0, 628.0, 0),
-                (Progress, 936.0, 628.0, 1),
+                (Clock, 0, 0, 3, 3),
+                (System, 3, 0, 6, 3),
+                (Network, 9, 0, 3, 3),
+                (Todo, 0, 3, 3, 5),
+                (History, 3, 3, 6, 3),
+                (Processes, 9, 3, 3, 5),
+                (Music, 3, 6, 6, 2),
             ],
-            Scene::Music => &[
-                (Album, 40.0, 68.0, 2),
-                (Music, 440.0, 68.0, 5),
-                (Wave, 440.0, 298.0, 0),
-                (Clock, 920.0, 48.0, 0),
-                (Mixer, 940.0, 508.0, 1),
-            ],
-            Scene::Ambient => &[
-                (BigClock, 340.0, 128.0, 0),
-                (Photo, 40.0, 458.0, 1),
-                (World, 920.0, 48.0, 2),
-                (Countdown, 960.0, 528.0, 4),
-            ],
+            Scene::Music => &[(Album, 0, 0, 5, 8), (Music, 5, 0, 7, 2), (Wave, 5, 2, 7, 3), (Clock, 5, 5, 3, 3), (Mixer, 8, 5, 4, 3)],
+            Scene::Ambient => &[(BigClock, 2, 1, 8, 4), (Photo, 0, 5, 4, 3), (World, 4, 5, 4, 3), (Countdown, 8, 5, 4, 3)],
         };
         places
             .iter()
-            .map(|&(widget, x, y, color)| {
-                // the wave of the music scene is drawn a fifth larger
-                let size = if self == Scene::Music && widget == Wave { 1.2 } else { 1.0 };
-                Item { color, size, ..Item::new(self, widget, x, y) }
+            .map(|&(widget, col, row, cols, rows)| {
+                let background = if self == Scene::Ambient && widget == BigClock { 0 } else { background() };
+                Item { cols, rows, background, ..Item::new(widget, col, row) }
             })
             .collect()
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Item {
     pub widget: Widget,
-    pub x: f32,
-    pub y: f32,
-    /// Scale, 0.5 to 1.8.
-    #[serde(default = "one")]
-    pub size: f32,
-    /// Opacity of the card in percent.
+    /// Cell and size on the grid of `arrange`.
+    pub col: u8,
+    pub row: u8,
+    pub cols: u8,
+    pub rows: u8,
+    /// Opacity of the tile in percent.
     #[serde(default = "background")]
     pub background: u8,
-    #[serde(default = "corner")]
-    pub corner: u8,
     /// One of the theme's accents.
     #[serde(default)]
     pub color: u8,
+    /// The definition a `Widget::Custom` shows.
     #[serde(default)]
-    pub hidden: bool,
+    pub custom: u32,
 }
 
-fn one() -> f32 {
-    1.0
-}
 fn background() -> u8 {
-    80
-}
-fn corner() -> u8 {
-    8
+    88
 }
 
 impl Item {
-    pub fn new(scene: Scene, widget: Widget, x: f32, y: f32) -> Item {
-        let background = if scene == Scene::Ambient && widget == Widget::BigClock { 0 } else { background() };
-        Item { widget, x, y, size: 1.0, background, corner: corner(), color: 0, hidden: false }
+    pub fn new(widget: Widget, col: u8, row: u8) -> Item {
+        let (cols, rows) = widget.sizes()[0];
+        // the frame rate reads green, as game overlays show it
+        let color = if widget == Widget::Fps { 3 } else { 0 };
+        Item { widget, col, row, cols, rows, background: background(), color, custom: 0 }
+    }
+
+    pub fn cells(&self) -> Cells {
+        Cells { col: self.col, row: self.row, cols: self.cols, rows: self.rows }
+    }
+
+    pub fn put(&mut self, cells: Cells) {
+        (self.col, self.row, self.cols, self.rows) = (cells.col, cells.row, cells.cols, cells.rows);
     }
 
     /// Values a hand-edited file may hold are brought into range.
     fn checked(mut self) -> Item {
-        let finite = |v: f32, or: f32| if v.is_finite() { v } else { or };
-        self.x = finite(self.x, 0.0).clamp(-4000.0, 8000.0);
-        self.y = finite(self.y, 0.0).clamp(-4000.0, 8000.0);
-        self.size = finite(self.size, 1.0).clamp(0.5, 1.8);
+        if !self.widget.sizes().contains(&(self.cols, self.rows)) {
+            (self.cols, self.rows) = self.widget.sizes()[0];
+        }
+        self.col = self.col.min(arrange::COLS - self.cols);
+        self.row = self.row.min(arrange::ROWS - self.rows);
         self.background = self.background.min(100);
-        self.corner = self.corner.min(48);
         self.color = self.color.min(ACCENTS - 1);
         self
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomKind {
+    /// Opens an app, a file or a web page.
+    Shortcut,
+    Text,
+    Image,
+    /// The first line of a file, large.
+    Number,
+}
+
+/// A widget the user made. `value` is a path, an address or the text itself.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Custom {
+    pub id: u32,
+    pub name: String,
+    pub kind: CustomKind,
+    pub value: String,
 }
 
 /// A launcher entry the user added.
@@ -188,7 +190,6 @@ impl App {
 pub struct Layout {
     pub version: u32,
     pub scene: Scene,
-    pub locked: bool,
     pub scenes: BTreeMap<Scene, Vec<Item>>,
     pub apps: Vec<App>,
     pub theme: Theme,
@@ -196,73 +197,95 @@ pub struct Layout {
     pub auto: bool,
     /// Folder of the photo frame, empty until one is chosen.
     pub photos: String,
+    pub custom: Vec<Custom>,
 }
 
-const VERSION: u32 = 2;
+/// 3 is the grid of tiles.
+const VERSION: u32 = 3;
+/// Where the layout of the version before the grid is kept.
+const BEFORE_GRID: &str = "canvas.v2.json";
 
 impl Default for Layout {
     fn default() -> Self {
         let scenes = Scene::ALL.into_iter().map(|s| (s, s.default_items())).collect();
-        let (theme, photos) = (Theme::default(), String::new());
-        Layout { version: VERSION, scene: Scene::Gaming, locked: true, scenes, apps: Vec::new(), theme, auto: true, photos }
+        let (theme, photos, apps, custom) = (Theme::default(), String::new(), Vec::new(), Vec::new());
+        Layout { version: VERSION, scene: Scene::Gaming, scenes, apps, theme, auto: true, photos, custom }
     }
+}
+
+#[derive(Deserialize)]
+struct Raw {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    theme: serde_json::Value,
+    #[serde(default)]
+    auto: Option<bool>,
+    #[serde(default)]
+    photos: String,
+    #[serde(default)]
+    scene: serde_json::Value,
+    scenes: BTreeMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    apps: Vec<App>,
+    #[serde(default)]
+    custom: Vec<serde_json::Value>,
 }
 
 impl Layout {
     /// `None` for a damaged file. A widget or scene this version does not know is skipped.
+    /// A layout from before the grid keeps the user's settings and takes the new places.
     pub fn parse(text: &str) -> Option<Layout> {
-        #[derive(Deserialize)]
-        struct Raw {
-            #[serde(default)]
-            version: u32,
-            #[serde(default)]
-            theme: serde_json::Value,
-            #[serde(default)]
-            auto: Option<bool>,
-            #[serde(default)]
-            photos: String,
-            #[serde(default)]
-            scene: serde_json::Value,
-            #[serde(default)]
-            locked: Option<bool>,
-            scenes: BTreeMap<String, Vec<serde_json::Value>>,
-            #[serde(default)]
-            apps: Vec<App>,
-        }
         let raw: Raw = serde_json::from_str(text).ok()?;
+        let custom = raw.custom.into_iter().filter_map(|v| serde_json::from_value::<Custom>(v).ok());
         let mut layout = Layout {
             scene: serde_json::from_value(raw.scene).unwrap_or_default(),
-            locked: raw.locked.unwrap_or(true),
             apps: raw.apps.into_iter().filter(|a| !a.path.is_empty()).take(MAX_APPS).collect(),
             theme: serde_json::from_value(raw.theme).unwrap_or_default(),
             auto: raw.auto.unwrap_or(true),
             photos: raw.photos,
+            custom: custom.filter(|c| c.id > 0).take(MAX_CUSTOM).collect(),
             ..Layout::default()
         };
+        if raw.version < VERSION {
+            return Some(layout);
+        }
         for (name, items) in raw.scenes {
             let Ok(scene) = serde_json::from_value::<Scene>(name.into()) else { continue };
-            let items = items.into_iter().filter_map(|v| serde_json::from_value::<Item>(v).ok().map(Item::checked));
-            // the first version wrote its own defaults into every widget: they move to the new look
-            let restyle = |mut item: Item| {
-                if raw.version < VERSION {
-                    item.corner = if item.corner == 20 { corner() } else { item.corner };
-                    item.background = if item.background == 55 { background() } else { item.background };
+            let mut kept: Vec<Item> = Vec::new();
+            for value in items {
+                let Ok(item) = serde_json::from_value::<Item>(value) else { continue };
+                let mut item = item.checked();
+                if item.widget == Widget::Custom && layout.definition(item.custom).is_none() {
+                    continue;
                 }
-                item
-            };
-            layout.scenes.insert(scene, items.map(restyle).collect());
+                let taken: Vec<Cells> = kept.iter().map(Item::cells).collect();
+                if !item.cells().free_in(&taken) {
+                    let Some(cells) = arrange::free(item.cols, item.rows, &taken) else { continue };
+                    item.put(cells);
+                }
+                kept.push(item);
+            }
+            layout.scenes.insert(scene, kept);
         }
         Some(layout)
     }
 
-    /// A damaged file is kept next to the new one, so nothing the user arranged is lost silently.
+    /// A damaged file is kept next to the new one, and so is a layout from before the grid,
+    /// so nothing the user arranged is lost silently.
     pub fn load(folder: &Path) -> Layout {
         let path = folder.join(FILE);
         let Ok(text) = std::fs::read_to_string(&path) else { return Layout::default() };
-        Layout::parse(&text).unwrap_or_else(|| {
+        let Some(layout) = Layout::parse(&text) else {
             let _ = std::fs::rename(&path, folder.join("canvas.damaged.json"));
-            Layout::default()
-        })
+            return Layout::default();
+        };
+        let old = serde_json::from_str::<Raw>(&text).is_ok_and(|raw| raw.version < VERSION);
+        let kept = folder.join(BEFORE_GRID);
+        if old && !kept.exists() {
+            let _ = std::fs::write(kept, &text);
+        }
+        layout
     }
 
     pub fn save(&self, folder: &Path) -> std::io::Result<()> {
@@ -277,9 +300,19 @@ impl Layout {
         self.scenes.entry(self.scene).or_default()
     }
 
+    pub fn definition(&self, id: u32) -> Option<&Custom> {
+        self.custom.iter().find(|c| c.id == id)
+    }
+
+    /// The current scene still has a free spot for this widget.
+    pub fn room(&self, widget: Widget) -> bool {
+        let taken: Vec<Cells> = self.items().iter().map(Item::cells).collect();
+        widget.sizes().iter().any(|&(cols, rows)| arrange::free(cols, rows, &taken).is_some())
+    }
+
     /// The current scene shows one of these.
     pub fn shows(&self, widgets: &[Widget]) -> bool {
-        self.items().iter().any(|i| !i.hidden && widgets.contains(&i.widget))
+        self.items().iter().any(|i| widgets.contains(&i.widget))
     }
 }
 
@@ -359,23 +392,6 @@ impl Stage {
         ((x as f32 - self.left) / self.scale, (y as f32 - self.top) / self.scale)
     }
 
-    /// The whole work area in design units: wider or taller than 1280x720 on other shapes.
-    pub fn bounds(&self) -> (f32, f32, f32, f32) {
-        let (x, y) = (self.left / self.scale, self.top / self.scale);
-        (-x, -y, STAGE.0 + x, STAGE.1 + y)
-    }
-
-    /// Keeps a widget of `width` by `height` inside the work area.
-    pub fn clamp(&self, x: f32, y: f32, width: f32, height: f32) -> (f32, f32) {
-        let (left, top, right, bottom) = self.bounds();
-        (x.min(right - width).max(left), y.min(bottom - height).max(top))
-    }
-
-    /// Where an item is drawn. The saved position is not rewritten, so a smaller display loses nothing.
-    pub fn place(&self, item: &Item) -> (f32, f32) {
-        let (w, h) = item.widget.size();
-        self.clamp(item.x, item.y, w * item.size, h * item.size)
-    }
 }
 
 /// A 25 minute timer. `now` is any clock in seconds that only moves forward.
@@ -452,42 +468,66 @@ pub fn toggle_todo(text: &str, index: usize) -> String {
     out
 }
 
+/// A part of the widget library.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shelf {
+    Group(Group),
+    /// What the user made.
+    Own,
+}
+
+impl Default for Shelf {
+    fn default() -> Self {
+        Shelf::Group(Group::Time)
+    }
+}
+
+/// What the user can make.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Make {
+    App,
+    Site,
+    Text,
+    Image,
+    Number,
+}
+
 /// What the Canvas page of the control panel asks for. A slider sends its value next to it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     /// A position in the list of displays that are not primary.
     Monitor(u8),
     Scene(Scene),
-    Lock,
     Undo,
     Redo,
     Reset,
     Export,
-    /// The gallery of widgets on the board.
-    Gallery,
-    /// Lines the widgets up so none lies over another.
+    /// Moves the tiles up so the free cells are together.
     Tidy,
     Theme(Theme),
     /// The scene follows the program in front, or not.
     Auto,
-    Select(u8),
-    ShowHide(u8),
-    /// Percent above 50.
-    Size,
+    Shelf(Shelf),
+    Add(Widget),
+    /// A position in the widget's sizes.
+    Size(u8),
     Background,
-    Corner,
     Color(u8),
-    Front,
-    Back,
     Delete,
-    /// The next or previous part of the layer list.
-    Layers(i8),
+    /// A tile of the definition with this id.
+    AddCustom(u32),
+    DeleteCustom(u32),
+    Create(Make),
+    /// Asks for a new name of the selected tile's definition.
+    Rename,
     AddApp,
     RemoveApp(u8),
     OpenNotes,
     OpenTodo,
-    /// Arrow keys: one step of 8 design units.
+    /// Arrow keys: one cell.
     Nudge(i8, i8),
+    /// Asks Windows for the right to measure frame rates.
+    AllowFps,
 }
 
 /// What the Canvas page of the control panel shows.
@@ -505,6 +545,7 @@ pub struct Status {
     pub selected: Option<usize>,
     pub can_undo: bool,
     pub can_redo: bool,
-    /// The part of the layer list shown.
-    pub page: usize,
+    pub shelf: Shelf,
+    /// What the frame rate meter says.
+    pub fps: view::FpsState,
 }

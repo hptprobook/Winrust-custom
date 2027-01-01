@@ -6,8 +6,12 @@ mod app;
 mod draw;
 mod feed;
 mod fps;
+mod permission;
+pub use permission::{SWITCH, grant};
 mod photos;
 mod system;
+
+pub(super) use draw::{Pictures, paint};
 
 use windows_sys::core::BOOL;
 use super::{Cmd, command, sys::wide};
@@ -19,7 +23,7 @@ use std::{
 };
 use winapril::{
     canvas::{
-        self, Action, App, Area, Editor, Layout, MAX_APPS, Pomodoro, Stage, Widget,
+        self, Action, App, Area, CustomKind, Editor, Layout, MAX_APPS, Make, Pomodoro, Stage, Widget,
         clock::Stopwatch,
         detect,
         view::{self, Act, Data, Picture},
@@ -58,14 +62,9 @@ pub struct Config {
     pub wallpaper_paused: bool,
 }
 
-/// A bar of the window being dragged.
-#[derive(Clone, Copy)]
-enum Slide {
-    /// A mixer row and its track.
-    Volume(usize, Rect),
-    /// The opacity of the selected widget, on this track.
-    Opacity(Rect),
-}
+/// Before a new work area is taken over: Windows gives the whole screen back for a moment while it
+/// makes a taskbar again, and the board would grow and shrink with it.
+const SETTLE: u64 = 3000;
 
 struct Board {
     hwnd: HWND,
@@ -73,6 +72,10 @@ struct Board {
     monitor: Monitor,
     /// The work area of the display, which the window covers.
     work: RECT,
+    /// A work area seen lately that differs, and since when.
+    pending: Option<(RECT, u64)>,
+    /// The board as the Canvas page last showed it, and its scale: what the mouse there points at.
+    shown: Option<(Picture, Stage)>,
     lang: Lang,
     folder: PathBuf,
     surface: Option<draw::Surface>,
@@ -89,19 +92,18 @@ struct Board {
     clips: Vec<u64>,
     hidden: bool,
     ticks: u32,
-    slide: Option<Slide>,
+    /// A mixer bar being dragged: its row and track.
+    slide: Option<(usize, Rect)>,
     /// The timer of the sound wave runs.
     waving: bool,
-    /// The window that had the keyboard before the editing took it.
-    before: isize,
 }
 
 thread_local! {
     static BOARD: RefCell<Option<Board>> = const { RefCell::new(None) };
     /// The area of the display, for placing the window; reading it must not need the board.
     static DISPLAY: Cell<Area> = const { Cell::new(Area { left: 0, top: 0, right: 0, bottom: 0 }) };
-    /// Which part of the layer list the control panel shows.
-    static LAYER_PAGE: Cell<usize> = const { Cell::new(0) };
+    /// The Canvas page of the control panel is open: the board is kept up to date and left as it is.
+    static WATCHED: Cell<bool> = const { Cell::new(false) };
     /// The folder dialog of the photo frame is open.
     static PICKING: Cell<bool> = const { Cell::new(false) };
 }
@@ -140,7 +142,24 @@ pub fn sync(config: Config) {
         open(&config, &monitor, work);
     }
     let changed = with(|b| {
-        let moved = b.monitor != monitor || !same(b.work, work);
+        let other = b.monitor != monitor;
+        let now = unsafe { GetTickCount64() };
+        let work = match b.pending {
+            _ if other || same(b.work, work) => {
+                b.pending = None;
+                work
+            }
+            Some((seen, since)) if same(seen, work) && now.saturating_sub(since) >= SETTLE => {
+                b.pending = None;
+                work
+            }
+            Some((seen, _)) if same(seen, work) => b.work,
+            _ => {
+                b.pending = Some((work, now));
+                b.work
+            }
+        };
+        let moved = other || !same(b.work, work);
         (b.monitor, b.work) = (monitor, work);
         if moved {
             b.surface = None; // painting again also moves the window
@@ -206,6 +225,8 @@ fn open(config: &Config, monitor: &Monitor, work: RECT) {
         editor: Editor::new(Layout::load(&config.folder)),
         monitor: monitor.clone(),
         work,
+        pending: None,
+        shown: None,
         lang: config.lang,
         folder: config.folder.clone(),
         surface: None,
@@ -224,7 +245,6 @@ fn open(config: &Config, monitor: &Monitor, work: RECT) {
         ticks: 0,
         slide: None,
         waving: false,
-        before: 0,
     };
     board.feed.tell(feed::Tell::Read);
     BOARD.with(|b| *b.borrow_mut() = Some(board));
@@ -261,7 +281,7 @@ impl Board {
         let sound = self.feed.sound();
         (d.media, d.mic_muted) = (sound.media, sound.mic_muted);
         // a bar being dragged is ahead of the last reading
-        if !matches!(self.slide, Some(Slide::Volume(..))) {
+        if self.slide.is_none() {
             d.levels = sound.levels;
         }
         let downloads = winapril::downloads::view();
@@ -284,6 +304,8 @@ impl Board {
         let notes = read(canvas::NOTES);
         let notes = notes.trim_start_matches('\u{feff}').lines().filter(|l| !l.trim().is_empty());
         (self.data.todos, self.data.notes) = (todos, notes.take(6).map(str::to_string).collect());
+        let numbers = self.editor.layout.custom.iter().filter(|c| c.kind == CustomKind::Number);
+        self.data.numbers = numbers.map(|c| (c.id, number(Path::new(&c.value)))).collect();
         self.data.countdown = read(canvas::COUNTDOWN);
         let clips = self.editor.layout.shows(&[Widget::Clipboard]).then(|| super::clipboard::recent(5)).flatten();
         self.clips = clips.iter().flatten().map(|c| c.0).collect();
@@ -312,7 +334,7 @@ impl Board {
         };
         let game = detect::game(&look).then(|| (front.pid, front.exe.clone()));
         self.data.fps = self.fps.step(measured, game);
-        if self.editor.layout.locked
+        if !WATCHED.get()
             && self.editor.layout.auto
             && let Some(scene) = self.auto.step(detect::classify(&look), self.editor.layout.scene, unsafe { GetTickCount64() })
         {
@@ -322,7 +344,7 @@ impl Board {
 
     /// The sound wave is read more often than the rest, and only while it is on the screen.
     fn waves(&mut self) {
-        let wanted = !self.hidden && self.editor.layout.shows(&[Widget::Wave]);
+        let wanted = (!self.hidden || WATCHED.get()) && self.editor.layout.shows(&[Widget::Wave]);
         if wanted == self.waving {
             return;
         }
@@ -336,13 +358,28 @@ impl Board {
         }
     }
 
+    /// One beat of the timer: reads what is due and paints.
+    fn follow(&mut self) {
+        self.ticks += 1;
+        if self.ticks % 2 == 0 {
+            self.feed.tell(feed::Tell::Read);
+            self.second();
+        }
+        if self.ticks % 4 == 0 {
+            self.files();
+        }
+        self.read();
+        self.paint();
+        self.waves();
+    }
+
     /// Paints if anything on the window differs from what is there.
     fn paint(&mut self) {
         if self.hidden {
             return;
         }
         let stage = self.stage();
-        let picture = view::picture(&self.editor, &self.data, &stage, self.lang);
+        let picture = view::picture(&self.editor, &self.data, &stage, self.lang, false);
         let size = (stage.width, stage.height);
         let resized = self.surface.as_ref().is_none_or(|s| s.size() != size);
         if resized {
@@ -361,13 +398,23 @@ impl Board {
     }
 }
 
+/// The first line with something in it, near the top of a file.
+fn number(path: &Path) -> String {
+    use std::io::Read;
+    let mut head = [0u8; 4096];
+    let Ok(read) = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) else { return String::new() };
+    let text = String::from_utf8_lossy(&head[..read]);
+    let line = text.trim_start_matches('\u{feff}').lines().map(str::trim).find(|l| !l.is_empty());
+    line.unwrap_or_default().chars().take(16).collect()
+}
+
 fn seconds() -> u64 {
     unsafe { GetTickCount64() / 1000 }
 }
 
 fn redraw() {
     with(|b| {
-        if !b.hidden {
+        if !b.hidden || WATCHED.get() {
             b.read();
             b.paint();
         }
@@ -409,24 +456,15 @@ fn tick() {
         return;
     }
     if covered {
+        if WATCHED.get() {
+            with(Board::follow);
+        }
         return;
     }
     if misplaced(hwnd) {
         unsafe { raise(hwnd, 0) };
     }
-    with(|b| {
-        b.ticks += 1;
-        if b.ticks % 2 == 0 {
-            b.feed.tell(feed::Tell::Read);
-            b.second();
-        }
-        if b.ticks % 4 == 0 {
-            b.files();
-        }
-        b.read();
-        b.paint();
-        b.waves();
-    });
+    with(Board::follow);
 }
 
 unsafe fn class_name(hwnd: HWND) -> String {
@@ -571,12 +609,9 @@ enum After {
     Start(String),
     /// An entry of the clipboard history.
     Copy(u64),
-    Text(&'static str),
     PickPhotos,
+    AllowFps,
 }
-
-/// Gives the permission the frame counter needs, for a PowerShell run as administrator.
-const ALLOW_FPS: &str = "Add-LocalGroupMember -SID S-1-5-32-559 -Member $env:USERNAME";
 
 fn open_path(path: &str) {
     let (verb, path) = (wide("open"), wide(path));
@@ -617,34 +652,11 @@ fn run(after: After) {
                 super::clipboard::copy_entry(hwnd, id, lang);
             }
         }
-        After::Text(text) => {
-            if let Some(hwnd) = window() {
-                super::clipboard::put_text(hwnd, text);
-            }
-        }
+        After::AllowFps => permission::ask(),
         After::PickPhotos => {
             if let Some(lang) = with(|b| b.lang) {
                 pick_photos(lang);
             }
-        }
-    }
-}
-
-/// While editing, Canvas takes the keyboard for the search box and the arrow keys; locking gives it back.
-fn focus() {
-    let Some((hwnd, hidden, locked, before)) = with(|b| (b.hwnd, b.hidden, b.editor.layout.locked, b.before)) else { return };
-    // a window that is not shown must not take the keyboard
-    if hidden {
-        return;
-    }
-    unsafe {
-        let front = GetForegroundWindow();
-        if !locked && front != hwnd {
-            with(|b| b.before = front as isize);
-            SetForegroundWindow(hwnd);
-            SetFocus(hwnd);
-        } else if locked && front == hwnd && IsWindow(before as HWND) != 0 {
-            SetForegroundWindow(before as HWND);
         }
     }
 }
@@ -656,45 +668,33 @@ impl Board {
     }
 
     fn slide(&mut self, x: i32) {
-        let Some(slide) = self.slide else { return };
-        let (Slide::Volume(_, track) | Slide::Opacity(track)) = slide;
+        let Some((row, track)) = self.slide else { return };
         let percent = ((x - track.x) * 100 / track.w.max(1)).clamp(0, 100) as u8;
-        match slide {
-            Slide::Opacity(_) => self.editor.background(percent),
-            Slide::Volume(row, _) => {
-                let Some(name) = self.level(row) else { return };
-                let Some(level) = self.data.levels.get_mut(row) else { return };
-                if level.volume == percent && !level.muted {
-                    return;
-                }
-                (level.volume, level.muted) = (percent, false);
-                self.feed.tell(feed::Tell::Volume(name, percent));
-            }
+        let Some(name) = self.level(row) else { return };
+        let Some(level) = self.data.levels.get_mut(row) else { return };
+        if level.volume == percent && !level.muted {
+            return;
         }
+        (level.volume, level.muted) = (percent, false);
+        self.feed.tell(feed::Tell::Volume(name, percent));
         self.paint();
     }
 
     fn press(&mut self, x: i32, y: i32) -> After {
-        if self.editor.layout.locked {
-            return match self.drawn.act(x, y) {
-                Some((rect, act)) => self.obey(rect, act, x),
-                None => After::Nothing,
-            };
+        match self.drawn.act(x, y) {
+            Some((rect, act)) => self.obey(rect, act, x),
+            None => After::Nothing,
         }
-        // while editing only what lies over the widgets acts, everything else is moved
-        if let Some((rect, act)) = self.drawn.button(x, y) {
-            return self.obey(rect, act, x);
-        }
-        let stage = self.stage();
-        match self.drawn.grab(x, y, self.editor.selected) {
-            Some((index, resize)) => {
-                self.editor.begin(index, resize, stage.design(x, y), &stage);
-                unsafe { SetCapture(self.hwnd) };
-            }
-            None => self.editor.select(None),
-        }
-        self.paint();
-        After::Nothing
+    }
+
+    /// A widget of the user's that opens something.
+    fn custom(&self, id: u32) -> After {
+        let Some(custom) = self.editor.layout.definition(id).filter(|c| c.kind == CustomKind::Shortcut) else { return After::Nothing };
+        let value = custom.value.as_str();
+        // a web address or a program chosen in the file dialog; nothing else is started
+        let lower = value.to_ascii_lowercase();
+        let allowed = lower.starts_with("http://") || lower.starts_with("https://") || [".exe", ".lnk", ".url"].iter().any(|end| lower.ends_with(end));
+        if allowed { After::Start(value.to_string()) } else { After::Nothing }
     }
 
     fn obey(&mut self, rect: Rect, act: Act, x: i32) -> After {
@@ -709,7 +709,7 @@ impl Board {
                 }
             }
             Act::Volume(row) => {
-                self.slide = Some(Slide::Volume(row, rect));
+                self.slide = Some((row, rect));
                 unsafe { SetCapture(self.hwnd) };
                 self.slide(x);
             }
@@ -745,46 +745,8 @@ impl Board {
             Act::OpenRecycle => return After::Start("shell:RecycleBinFolder".into()),
             Act::EmptyRecycle => system::empty_recycle(),
             Act::FpsReset => self.fps.reset(),
-            Act::FpsCopy => return After::Text(ALLOW_FPS),
-            Act::Scene(scene) => {
-                self.editor.scene(scene);
-                self.auto.manual(scene);
-            }
-            Act::Theme(theme) => self.editor.theme(theme),
-            Act::Auto => self.editor.layout.auto = !self.editor.layout.auto,
-            Act::Lock => self.editor.lock(!self.editor.layout.locked),
-            Act::Undo => self.editor.undo(),
-            Act::Redo => self.editor.redo(),
-            Act::Tidy => self.editor.tidy(),
-            Act::Gallery => self.editor.gallery(true),
-            Act::GalleryClose => self.editor.gallery(false),
-            Act::GalleryAdd(widget) => self.editor.add(widget),
-            Act::Preset(percent) => self.editor.preset(percent),
-            Act::Color(color) => self.editor.color(color),
-            Act::Opacity => {
-                self.slide = Some(Slide::Opacity(rect));
-                unsafe { SetCapture(self.hwnd) };
-                self.slide(x);
-                return After::Nothing;
-            }
-            Act::Delete => self.editor.delete(),
-            Act::Ignore => return After::Nothing,
-        }
-        if matches!(
-            act,
-            Act::Scene(_)
-                | Act::Theme(_)
-                | Act::Auto
-                | Act::Lock
-                | Act::Undo
-                | Act::Redo
-                | Act::Tidy
-                | Act::GalleryAdd(_)
-                | Act::Preset(_)
-                | Act::Color(_)
-                | Act::Delete
-        ) {
-            self.save();
+            Act::FpsAllow => return After::AllowFps,
+            Act::Custom(id) => return self.custom(id),
         }
         // music and volume are shown once the media thread has done it: this still paints the old state
         self.files();
@@ -793,41 +755,8 @@ impl Board {
         After::Nothing
     }
 
-    /// A key while editing. Letters for the search box come through `WM_CHAR`.
-    fn key(&mut self, key: u16, control: bool) {
-        if self.editor.layout.locked {
-            return;
-        }
-        let stage = self.stage();
-        let searching = self.editor.gallery.is_some();
-        match key {
-            VK_ESCAPE if searching => self.editor.gallery(false),
-            VK_ESCAPE => self.editor.select(None),
-            _ if searching => return,
-            VK_DELETE => self.editor.delete(),
-            VK_LEFT => self.editor.nudge(-8.0, 0.0, &stage),
-            VK_RIGHT => self.editor.nudge(8.0, 0.0, &stage),
-            VK_UP => self.editor.nudge(0.0, -8.0, &stage),
-            VK_DOWN => self.editor.nudge(0.0, 8.0, &stage),
-            VK_Z if control => self.editor.undo(),
-            VK_Y if control => self.editor.redo(),
-            _ => return,
-        }
-        self.save();
-        self.paint();
-    }
-
     fn release(&mut self) {
-        // the slider is on the picture already; the file is written once, at the end
-        if matches!(self.slide.take(), Some(Slide::Opacity(_))) {
-            self.save();
-        }
-        if self.editor.dragging() {
-            if self.editor.end() {
-                self.save();
-            }
-            self.paint();
-        }
+        self.slide = None;
     }
 }
 
@@ -859,21 +788,12 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             WM_LBUTTONDOWN => {
                 let (x, y) = point();
                 if let Some(after) = with(|b| b.press(x, y)) {
-                    focus();
                     run(after);
                 }
             }
             WM_MOUSEMOVE => {
-                let (x, y) = point();
-                with(|b| {
-                    if b.slide.is_some() {
-                        b.slide(x);
-                    } else if b.editor.dragging() {
-                        let stage = b.stage();
-                        b.editor.drag(stage.design(x, y), &stage);
-                        b.paint();
-                    }
-                });
+                let (x, _) = point();
+                with(|b| b.slide(x));
             }
             WM_LBUTTONUP => {
                 with(Board::release);
@@ -882,39 +802,12 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             WM_CAPTURECHANGED => {
                 with(Board::release);
             }
-            WM_KEYDOWN => {
-                let control = GetKeyState(i32::from(VK_CONTROL)) < 0;
-                with(|b| b.key(wp as u16, control));
-            }
-            WM_CHAR => {
-                with(|b| {
-                    if let Some(letter) = char::from_u32(wp as u32)
-                        && b.editor.gallery.is_some()
-                    {
-                        b.editor.typed(letter);
-                        b.paint();
-                    }
-                });
-            }
             WM_SETCURSOR => {
                 let mut at: POINT = std::mem::zeroed();
                 GetCursorPos(&mut at);
                 ScreenToClient(hwnd, &mut at);
-                let cursor = with(|b| {
-                    if b.editor.layout.locked {
-                        return if b.drawn.act(at.x, at.y).is_some() { IDC_HAND } else { IDC_ARROW };
-                    }
-                    match b.drawn.button(at.x, at.y) {
-                        Some((_, Act::Ignore)) => IDC_ARROW,
-                        Some(_) => IDC_HAND,
-                        None => match b.drawn.grab(at.x, at.y, b.editor.selected) {
-                            Some((_, true)) => IDC_SIZENWSE,
-                            Some(_) => IDC_SIZEALL,
-                            None => IDC_ARROW,
-                        },
-                    }
-                });
-                SetCursor(LoadCursorW(null_mut(), cursor.unwrap_or(IDC_ARROW)));
+                let hand = with(|b| b.drawn.act(at.x, at.y).is_some()) == Some(true);
+                SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW }));
                 return 1;
             }
             // Alt+F4 and another program asking to close it are refused.
@@ -927,7 +820,6 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
 
 /// The board as the Canvas page shows it. The displays are filled in by the caller.
 pub fn status() -> canvas::Status {
-    let page = LAYER_PAGE.get();
     with(|b| canvas::Status {
         running: true,
         hidden: b.hidden,
@@ -935,66 +827,226 @@ pub fn status() -> canvas::Status {
         selected: b.editor.selected,
         can_undo: b.editor.can_undo(),
         can_redo: b.editor.can_redo(),
-        page: page.min(b.editor.layout.items().len().saturating_sub(1) / canvas::LAYERS),
+        shelf: b.editor.shelf,
+        fps: b.data.fps.state,
         ..Default::default()
     })
     .unwrap_or_default()
 }
 
+/// The Canvas page opens or closes. Closing it drops what was being dragged there.
+pub fn watch(open: bool) {
+    if WATCHED.replace(open) == open {
+        return;
+    }
+    with(|b| {
+        if open {
+            // nothing was read while the display was covered
+            b.system.restart();
+            b.read();
+            b.files();
+            b.second();
+        } else {
+            release_in(b);
+            (b.shown, b.editor.selected) = (None, None);
+        }
+        b.waves();
+    });
+}
+
+/// The board of the Canvas page, `width` by `height`: tiles to move, nothing in it acts.
+pub fn preview(width: i32, height: i32) -> Option<Picture> {
+    with(|b| {
+        let stage = Stage::new(width, height);
+        let picture = view::picture(&b.editor, &b.data, &stage, b.lang, true);
+        b.shown = Some((picture.clone(), stage));
+        picture
+    })
+}
+
+/// What the mouse at this point of the preview would do: `Some(true)` resize, `Some(false)` move.
+pub fn grab(x: i32, y: i32) -> Option<bool> {
+    with(|b| b.shown.as_ref().and_then(|(picture, _)| picture.grab(x, y, b.editor.selected)).map(|g| g.1)).flatten()
+}
+
+/// The mouse button goes down on the preview: the tile there is selected and held.
+pub fn hold(x: i32, y: i32) {
+    with(|b| {
+        let Some((picture, stage)) = &b.shown else { return };
+        match picture.grab(x, y, b.editor.selected) {
+            Some((index, resize)) => {
+                let at = stage.design(x, y);
+                b.editor.begin(index, resize, at);
+            }
+            None => b.editor.select(None),
+        }
+        b.paint();
+    });
+}
+
+pub fn drag(x: i32, y: i32) {
+    with(|b| {
+        let Some((_, stage)) = &b.shown else { return };
+        if b.editor.dragging() {
+            let at = stage.design(x, y);
+            b.editor.drag(at);
+            b.paint();
+        }
+    });
+}
+
+fn release_in(b: &mut Board) {
+    if b.editor.dragging() {
+        if b.editor.end() {
+            b.save();
+        }
+        b.paint();
+    }
+}
+
+/// The mouse button is let go: what was dragged stays where it is.
+pub fn drop_tile() {
+    with(release_in);
+}
+
+/// A shortcut to a web address, or words to show, typed on the Canvas page.
+pub fn create(make: Make, typed: &str) {
+    let typed = typed.trim();
+    let made = match make {
+        Make::Site => {
+            let address = if typed.contains("://") { typed.to_string() } else { format!("https://{typed}") };
+            let lower = address.to_ascii_lowercase();
+            let host = address.split("://").nth(1).unwrap_or_default().split(['/', '?', '#']).next().unwrap_or_default();
+            let web = lower.starts_with("https://") || lower.starts_with("http://");
+            if !web || host.is_empty() || address.contains(char::is_whitespace) {
+                return;
+            }
+            (CustomKind::Shortcut, host.trim_start_matches("www.").to_string(), address)
+        }
+        Make::Text if !typed.is_empty() => (CustomKind::Text, typed.split_whitespace().take(4).collect::<Vec<_>>().join(" "), typed.to_string()),
+        _ => return,
+    };
+    add_custom(made.0, &made.1, &made.2);
+}
+
+fn add_custom(kind: CustomKind, name: &str, value: &str) {
+    with(|b| {
+        if b.editor.create(kind, name, value).is_some() {
+            b.save();
+            b.files();
+        }
+    });
+    redraw();
+}
+
+/// The widget of the user's that is selected, and its name.
+pub fn selected_custom() -> Option<(u32, String)> {
+    with(|b| {
+        let item = b.editor.item().filter(|i| i.widget == Widget::Custom)?;
+        b.editor.layout.definition(item.custom).map(|c| (c.id, c.name.clone()))
+    })
+    .flatten()
+}
+
+pub fn rename(id: u32, name: &str) {
+    with(|b| {
+        b.editor.rename(id, name.trim());
+        b.save();
+    });
+    redraw();
+}
+
+/// A file chosen for a widget of the user's.
+fn choose_custom(owner: HWND, make: Make, lang: Lang) {
+    let (kind, title, filter) = match make {
+        Make::App => (CustomKind::Shortcut, lang.pick("Chọn ứng dụng để mở", "Choose an app to open"), "Apps|*.exe;*.lnk;*.url"),
+        Make::Image => (CustomKind::Image, lang.pick("Chọn ảnh", "Choose a picture"), "Images|*.jpg;*.jpeg;*.png;*.bmp;*.gif"),
+        Make::Number => (CustomKind::Number, lang.pick("Chọn tệp chứa số", "Choose the file with the number"), "Text|*.txt;*.json;*.csv;*.log"),
+        // typed on the page
+        Make::Site | Make::Text => return,
+    };
+    if let Some(path) = super::sys::pick_file(owner, title, filter) {
+        let name = Path::new(&path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        add_custom(kind, &name, &path);
+    }
+}
+
 /// A press on the Canvas page. `owner` is the window dialogs belong to.
 pub fn action(owner: HWND, action: Action, value: u8, lang: Lang) {
     // dialogs run outside of the borrow: the window keeps working while one is open
-    if action == Action::AddApp {
-        let title = lang.pick("Chọn ứng dụng cho Mở nhanh", "Choose an app for the launcher");
-        if let Some(path) = super::sys::pick_file(owner, title, "Apps|*.exe;*.lnk;*.url;*.bat") {
-            let name = Path::new(&path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            with(|b| {
-                if b.editor.layout.apps.len() < MAX_APPS {
-                    b.editor.layout.apps.push(App { name, path });
-                    b.save();
-                }
-            });
-            redraw();
+    match action {
+        Action::AddApp => {
+            let title = lang.pick("Chọn ứng dụng cho Mở nhanh", "Choose an app for the launcher");
+            if let Some(path) = super::sys::pick_file(owner, title, "Apps|*.exe;*.lnk;*.url;*.bat") {
+                let name = Path::new(&path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                with(|b| {
+                    if b.editor.layout.apps.len() < MAX_APPS {
+                        b.editor.layout.apps.push(App { name, path });
+                        b.save();
+                    }
+                });
+                redraw();
+            }
+            return;
         }
-        return;
-    }
-    // another program may run the message loop while it opens a file: outside of the borrow as well
-    if let Action::OpenNotes | Action::OpenTodo = action {
-        let name = if action == Action::OpenNotes { canvas::NOTES } else { canvas::TODO };
-        if let Some(folder) = with(|b| b.folder.clone()) {
-            edit_file(&folder, name);
+        Action::Create(make) => return choose_custom(owner, make, lang),
+        Action::AllowFps => return permission::ask(),
+        // another program may run the message loop while it opens a file: outside of the borrow as well
+        Action::OpenNotes | Action::OpenTodo => {
+            let name = if action == Action::OpenNotes { canvas::NOTES } else { canvas::TODO };
+            if let Some(folder) = with(|b| b.folder.clone()) {
+                edit_file(&folder, name);
+            }
+            return;
         }
-        return;
+        _ => {}
     }
     let export = with(|b| {
-        let items = b.editor.layout.items().len();
         match action {
-            Action::Monitor(_) | Action::AddApp | Action::OpenNotes | Action::OpenTodo => {}
+            // done above, by the host or by the panel
+            Action::Monitor(_) | Action::AddApp | Action::Create(_) | Action::AllowFps | Action::Rename | Action::OpenNotes | Action::OpenTodo => {}
             Action::Scene(scene) => {
                 b.editor.scene(scene);
                 b.auto.manual(scene);
             }
-            Action::Lock => b.editor.lock(!b.editor.layout.locked),
-            Action::Undo => b.editor.undo(),
-            Action::Redo => b.editor.redo(),
-            Action::Reset => b.editor.reset(),
+            Action::Undo => {
+                b.editor.undo();
+            }
+            Action::Redo => {
+                b.editor.redo();
+            }
+            Action::Reset => {
+                b.editor.reset();
+            }
             Action::Export => return serde_json::to_string_pretty(&b.editor.layout).ok(),
-            Action::Gallery => b.editor.gallery(true),
-            Action::Tidy => b.editor.tidy(),
-            Action::Theme(theme) => b.editor.theme(theme),
+            Action::Tidy => {
+                b.editor.tidy();
+            }
+            Action::Theme(theme) => {
+                b.editor.theme(theme);
+            }
             Action::Auto => b.editor.layout.auto = !b.editor.layout.auto,
-            Action::Select(index) => b.editor.select(Some(usize::from(index))),
-            Action::ShowHide(index) => b.editor.show_hide(usize::from(index)),
-            Action::Size => b.editor.size(value.saturating_add(50)),
-            Action::Background => b.editor.background(value),
-            Action::Corner => b.editor.corner(value),
-            Action::Color(color) => b.editor.color(color),
-            Action::Front => b.editor.order(true),
-            Action::Back => b.editor.order(false),
-            Action::Delete => b.editor.delete(),
-            Action::Layers(step) => {
-                let page = LAYER_PAGE.get() as isize + isize::from(step);
-                LAYER_PAGE.set(page.clamp(0, (items.saturating_sub(1) / canvas::LAYERS) as isize) as usize);
+            Action::Shelf(shelf) => b.editor.shelf = shelf,
+            Action::Add(widget) => {
+                b.editor.add(widget);
+            }
+            Action::AddCustom(id) => {
+                b.editor.add_custom(id);
+            }
+            Action::DeleteCustom(id) => {
+                b.editor.delete_custom(id);
+            }
+            Action::Size(choice) => {
+                b.editor.size(usize::from(choice));
+            }
+            Action::Background => {
+                b.editor.background(value);
+            }
+            Action::Color(color) => {
+                b.editor.color(color);
+            }
+            Action::Delete => {
+                b.editor.delete();
             }
             Action::RemoveApp(index) => {
                 if usize::from(index) < b.editor.layout.apps.len() {
@@ -1002,8 +1054,7 @@ pub fn action(owner: HWND, action: Action, value: u8, lang: Lang) {
                 }
             }
             Action::Nudge(dx, dy) => {
-                let stage = b.stage();
-                b.editor.nudge(f32::from(dx) * 8.0, f32::from(dy) * 8.0, &stage);
+                b.editor.nudge(dx, dy);
             }
         }
         b.save();
@@ -1018,8 +1069,4 @@ pub fn action(owner: HWND, action: Action, value: u8, lang: Lang) {
         let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
     }
     redraw();
-    // the search box of the gallery is typed into
-    if action == Action::Gallery {
-        focus();
-    }
 }

@@ -12,6 +12,7 @@ fn main() {
         match args.first().map(String::as_str) {
             Some(rid_core::worker::SWITCH) => std::process::exit(rid_core::worker::serve(&args[1..])),
             Some("--apps") => win::apps::open(&args[1..]),
+            Some(win::ALLOW_FPS) => std::process::exit(win::allow_fps(&args[1..])),
             _ => win::run(),
         }
     }

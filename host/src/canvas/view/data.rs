@@ -29,6 +29,8 @@ pub enum FpsState {
     Idle,
     /// Windows does not let this user measure.
     Denied,
+    /// The right was given and counts from the next sign in.
+    SignOut,
     Failed,
     Running(Stats),
 }
@@ -103,6 +105,8 @@ pub struct Data {
     pub pomodoro_left: u32,
     pub pomodoro_running: bool,
     pub apps: Vec<App>,
+    /// The first line of each file a number widget reads, by definition id.
+    pub numbers: Vec<(u32, String)>,
 }
 
 impl Data {

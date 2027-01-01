@@ -7,8 +7,11 @@ first display that is not primary. With one display nothing is shown.
 
 ## Behaviour
 
-- Canvas is a layered window that is never topmost. While locked it never takes the keyboard. While
-  you edit on the display it does (search box, arrows), and locking gives it back.
+- Canvas is a layered window that is never topmost and never takes the keyboard.
+- The second display has no editing controls. Only the daily ones: music, volume, launcher,
+  switches, to-do, pomodoro and the like. Everything else is on the Canvas page.
+- It changes size only after the work area of the display has stayed the same for 3 seconds, so a
+  taskbar that restarts does not make the widgets jump.
 - It stays just above the desktop window (Explorer's, or rust-explorer's), so every other window is
   over it. Where there is no widget, the mouse goes to what is under it.
 - It covers the work area of one display. It never goes on the primary display.
@@ -19,7 +22,7 @@ first display that is not primary. With one display nothing is shown.
 ## Themes and scenes
 
 Five themes: Tokyo Night (default), Catppuccin, Dracula, Nord, Gruvbox. A theme colours Canvas
-only. Change it with the dots on the display or on the Canvas page.
+only. Choose it on the Canvas page.
 
 Four scenes: Gaming, Developer, Music, Ambient. "Tự đổi cảnh" (on by default) follows the window in
 front after 3 seconds: a game gives Gaming, an editor or terminal Developer, a music player Music,
@@ -46,37 +49,66 @@ sees the display.
 Media comes from Windows' media controls, volume from Windows audio. Nothing is sent over the
 network.
 
+## Tiles
+
+The board is a grid of 12 columns and 8 rows. Every widget is a tile with a few fixed sizes, and
+tiles never overlap. One thing per tile: a large number with a small label. Each scene starts with
+6 or 7 tiles.
+
+## Your own tiles
+
+Library > "Của bạn". At most 10, no code:
+
+- "+ Mở app": opens an app, a file or a `.lnk`.
+- "+ Web": opens a web address in the browser.
+- "+ Chữ": shows the words you type.
+- "+ Ảnh": shows a picture.
+- "+ Số từ tệp": shows the first line of a text file, large.
+
+Tiles cannot run commands or show web pages inside Canvas.
+
 ## Game FPS
 
 Average, highest and lowest frame rate of the game in front, since it started or since the reset
 button. It is read from Windows' event tracing; nothing is injected into the game.
 
-- Windows only lets members of "Performance Log Users" (or an administrator) start a trace. The
-  widget then says so and copies the command. Run it in PowerShell as administrator, then sign out
-  and in:
-  `Add-LocalGroupMember -SID S-1-5-32-559 -Member $env:USERNAME`
+- Windows only lets an administrator, or an account that was given the right, start a trace. Press
+  "Cấp quyền đo FPS" (on the selected tile of the Canvas page, or on the widget) and agree to
+  Windows' administrator prompt. WinApril runs itself that once (`--allow-fps <SID>`, the prompt
+  names an unknown publisher because the app is not signed) and:
+  - gives the account the right on the `WinApril-Fps` session and on the DXGI and Direct3D 9 event
+    sources (`HKLM\SYSTEM\CurrentControlSet\Control\WMI\Security`), keeping who could use them
+    before. This should count at once. **Not yet seen on Windows.**
+  - adds the account to "Performance Log Users", which counts from the next sign in.
+- If Windows still refuses, the widget asks to sign out and in.
+- Both rights stay after WinApril is removed.
+- The widget and the Canvas page say why there is no number: no full screen game, no permission,
+  sign in needed, or Windows would not start the meter.
 - DirectX 9 to 12 games are counted. OpenGL and Vulkan games are not.
 - The trace runs only while the widget is on the screen and a game is running.
 
 ## Editing
 
-"Sửa bố cục" on the display or on the Canvas page.
+On the Canvas page of the control panel. The window grows to about 1280x800 there and the preview is
+the same picture as the second display, which changes at once.
 
-- On the display: drag to move (8 px grid, centre guides), drag the corner to resize. The selected
-  widget has a toolbar: size S/M/L, six colours, card opacity, delete. The row at the top has undo,
-  redo, the widget gallery (type to search), auto-arrange and done.
-- Keys on the display: arrows, Delete, Esc, Ctrl+Z, Ctrl+Y.
-- The Canvas page also orders and hides layers, sets size and corner freely, resets a scene and
-  exports the layout to `canvas-layout.json` in the downloads folder.
+- Drag a tile to move it; the tiles in the way take its old place or the nearest free one.
+- Drag the round handle of the selected tile, or press a size, to resize.
+- The selected tile also has: six colours, opacity, remove, and rename (your own tiles).
+- The library on the right adds widgets. "hết chỗ" means the scene is full for that widget.
+- Above the preview: scenes, undo, redo, "Tự xếp", "Đặt lại" (this scene) and "Xuất JSON", which
+  writes `canvas-layout.json` to the downloads folder.
+- Keys: Ctrl+arrows, Delete, Ctrl+Z, Ctrl+Y.
 
-A layout saved by an older version keeps its widgets and places; only the colours change. Reset a
-scene to get its new default layout.
+A layout saved before the grid keeps the theme, launcher apps and photo folder and takes the new
+default places. The old file is copied to `canvas.v2.json`. Notes and to-do files do not change.
 
 ## Files in `%APPDATA%\WinApril`
 
 - `settings.ini`: `canvas`, `canvas_display`.
-- `canvas.json`: theme, scenes, widgets, launcher apps and the photo folder. A damaged file is
-  renamed to `canvas.damaged.json`.
+- `canvas.json`: theme, scenes, tiles, your own tiles, launcher apps and the photo folder. A damaged
+  file is renamed to `canvas.damaged.json`.
+- `canvas.v2.json`: the layout from before the grid, if there was one.
 - `canvas-notes.txt`: the first 6 non-empty lines are shown.
 - `canvas-todo.txt`: one item per line, `[ ] open` or `[x] done`; plain text is open.
 - `canvas-countdown.txt`: one date per line, `2027-02-06 Tết`. The first date not passed is shown;
@@ -93,4 +125,4 @@ clicks meant for the desktop.
 `host/src/canvas/` holds the rules, the editor and what is drawn (tested on Linux).
 `host/src/win/canvas/` holds the window, the drawing, the media and volume thread, the machine
 readings, the frame counter and the foreground program.
-`host/src/ui/canvas.rs` is the panel page.
+`host/src/ui/canvas.rs` is the panel page with the editor.

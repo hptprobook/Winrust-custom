@@ -175,7 +175,7 @@ pub fn items(v: &View) -> Vec<Item> {
     let mut push = |x, y, w, h, kind, text: String, sub: String, cmd: Option<Action>| {
         out.push(Item { rect: Rect { x, y, w, h }, kind, text, sub, cmd: cmd.map(Cmd::Clip) });
     };
-    push(18, 14, 220, 30, ui::Kind::Heading, t("Bộ nhớ tạm", "Clipboard"), String::new(), None);
+    push(18, 14, 226, 30, ui::Kind::Heading, t("Lịch sử bộ nhớ tạm", "Clipboard history"), String::new(), None);
     let pause = if v.paused { t("Tiếp tục lưu", "Resume") } else { t("Tạm dừng", "Pause") };
     push(250, 12, 106, 34, ui::Kind::Button { primary: v.paused }, pause, String::new(), Some(Action::Pause));
     push(362, 12, 82, 34, ui::Kind::Button { primary: false }, t("Xoá…", "Clear…"), String::new(), Some(Action::Clear));
@@ -212,6 +212,7 @@ pub fn items(v: &View) -> Vec<Item> {
         push(470, y + 9, 44, 32, ui::Kind::Button { primary: e.pinned }, pin, String::new(), Some(Action::Pin(e.id)));
         push(518, y + 9, 30, 32, ui::Kind::Button { primary: false }, "×".into(), String::new(), Some(Action::Delete(e.id)));
     }
+    push(16,575,528,1,ui::Kind::Divider,String::new(),String::new(),None);
     let count = format!("{} / {}", v.shown.len(), v.entries.len());
     let foot = if v.notice.is_empty() { t("Enter dán · Ctrl+Enter chỉ sao chép · Shift+Enter dán chữ thuần", "Enter paste · Ctrl+Enter copy only · Shift+Enter plain text") } else { v.notice.to_string() };
     push(18, 578, 524, 22, if v.notice.is_empty() { ui::Kind::Text } else { ui::Kind::Warning }, foot, String::new(), None);

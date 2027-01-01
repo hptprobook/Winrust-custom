@@ -230,11 +230,6 @@ pub fn copy_entry(owner: HWND, id: u64, lang: Lang) {
     let _ = paste::copy(owner, id, paste::Use::Copy, None, lang);
 }
 
-/// Puts a text of WinApril's own on the clipboard. It is not kept in the history.
-pub fn put_text(owner: HWND, text: &str) {
-    system::write(owner, &system::Raw::Text(text.into()));
-}
-
 /// True when there is history to show.
 pub fn available() -> bool {
     service().store.is_some()

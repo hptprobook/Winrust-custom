@@ -1,4 +1,4 @@
-//! The 28 widgets: their size on the design, their name and their group in the gallery.
+//! The widgets: the tile sizes each one offers, their name and their group in the library.
 
 use crate::text::Lang;
 use serde::{Deserialize, Serialize};
@@ -34,9 +34,11 @@ pub enum Widget {
     Launcher,
     Downloads,
     Recycle,
+    /// One the user made: a shortcut, a text, an image or a number from a file.
+    Custom,
 }
 
-/// A column of the gallery.
+/// A part of the library.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Group {
     Time,
@@ -93,34 +95,39 @@ impl Widget {
         Widget::Recycle,
     ];
 
-    pub fn size(self) -> (f32, f32) {
+    /// Columns by rows of the grid this widget can take, the first one is the one it is added with.
+    pub fn sizes(self) -> &'static [(u8, u8)] {
+        use Widget::*;
         match self {
-            Widget::Clock => (320.0, 150.0),
-            Widget::BigClock => (560.0, 240.0),
-            Widget::Calendar => (320.0, 250.0),
-            Widget::World => (320.0, 160.0),
-            Widget::Countdown | Widget::Stopwatch => (280.0, 150.0),
-            Widget::Progress | Widget::Switches => (320.0, 92.0),
-            Widget::System => (360.0, 200.0),
-            Widget::History => (520.0, 200.0),
-            Widget::Network => (360.0, 160.0),
-            Widget::Disks => (240.0, 200.0),
-            Widget::Processes => (264.0, 200.0),
-            Widget::PcInfo => (300.0, 150.0),
-            Widget::Battery => (280.0, 150.0),
-            Widget::Fps => (256.0, 200.0),
-            Widget::Todo => (320.0, 160.0),
-            Widget::Pomodoro => (240.0, 220.0),
-            Widget::Notes => (280.0, 170.0),
-            Widget::Clipboard => (300.0, 170.0),
-            Widget::Music => (376.0, 200.0),
-            Widget::Wave => (504.0, 160.0),
-            Widget::Album => (360.0, 420.0),
-            Widget::Mixer => (300.0, 200.0),
-            Widget::Photo => (320.0, 220.0),
-            Widget::Launcher => (560.0, 92.0),
-            Widget::Downloads => (320.0, 130.0),
-            Widget::Recycle => (240.0, 130.0),
+            Clock => &[(3, 3), (3, 2), (4, 3), (2, 2), (3, 4)],
+            BigClock => &[(6, 4), (8, 4), (6, 3)],
+            Calendar => &[(3, 3), (3, 4), (4, 4)],
+            World => &[(4, 3), (3, 3)],
+            Countdown => &[(3, 2), (2, 2), (4, 3)],
+            Stopwatch => &[(3, 2), (4, 3)],
+            Progress => &[(3, 3), (3, 2)],
+            System => &[(3, 4), (3, 6), (6, 3), (6, 2)],
+            History => &[(3, 2), (6, 2), (6, 3)],
+            Network => &[(3, 2), (3, 3), (4, 2)],
+            Disks => &[(3, 3), (3, 2), (4, 3)],
+            Processes => &[(3, 2), (3, 3), (3, 5), (4, 3)],
+            PcInfo => &[(3, 2), (3, 3), (4, 3)],
+            Battery => &[(3, 2), (3, 3), (2, 2)],
+            Fps => &[(6, 4), (6, 3), (4, 3), (3, 2)],
+            Todo => &[(3, 3), (3, 5), (4, 4)],
+            Pomodoro => &[(3, 3), (3, 2), (2, 2)],
+            Notes => &[(3, 3), (4, 3), (3, 2)],
+            Clipboard => &[(3, 3), (4, 3), (3, 2)],
+            Music => &[(6, 2), (4, 2), (7, 2), (6, 3)],
+            Wave => &[(6, 2), (7, 3), (3, 2)],
+            Album => &[(3, 4), (4, 5), (5, 8), (2, 3)],
+            Mixer => &[(3, 3), (3, 4), (4, 3)],
+            Photo => &[(4, 3), (3, 3), (6, 4), (4, 5)],
+            Switches => &[(3, 2), (2, 2), (4, 1), (6, 1)],
+            Launcher => &[(3, 2), (3, 3), (6, 1), (2, 3)],
+            Downloads => &[(3, 2), (3, 3), (4, 2)],
+            Recycle => &[(2, 2), (3, 2)],
+            Custom => &[(2, 2), (2, 1), (3, 2), (3, 3), (4, 3), (6, 4)],
         }
     }
 
@@ -131,14 +138,8 @@ impl Widget {
             System | History | Network | Disks | Processes | PcInfo | Battery | Fps => Group::Computer,
             Todo | Pomodoro | Notes | Clipboard => Group::Work,
             Music | Wave | Album | Mixer | Photo => Group::Media,
-            Switches | Launcher | Downloads | Recycle => Group::Tools,
+            Switches | Launcher | Downloads | Recycle | Custom => Group::Tools,
         }
-    }
-
-    /// Added after the first Canvas.
-    pub fn new_here(self) -> bool {
-        use Widget::*;
-        !matches!(self, Clock | BigClock | System | Battery | Mixer | Music | Album | Todo | Pomodoro | Notes | Downloads | Launcher)
     }
 
     fn names(self) -> (&'static str, &'static str) {
@@ -171,6 +172,7 @@ impl Widget {
             Widget::Launcher => ("Mở nhanh", "Launcher"),
             Widget::Downloads => ("Tải xuống", "Downloads"),
             Widget::Recycle => ("Thùng rác", "Recycle bin"),
+            Widget::Custom => ("Tự tạo", "Your own"),
         }
     }
 
@@ -178,30 +180,4 @@ impl Widget {
         let (vi, en) = self.names();
         lang.pick(vi, en)
     }
-
-    /// Found by either name, with or without accents.
-    pub fn matches(self, query: &str) -> bool {
-        let (vi, en) = self.names();
-        let query = fold(query.trim());
-        query.is_empty() || fold(vi).contains(&query) || fold(en).contains(&query)
-    }
-}
-
-/// Lower case without Vietnamese accents.
-pub fn fold(text: &str) -> String {
-    const GROUPS: [(char, &str); 7] = [
-        ('a', "àáảãạăằắẳẵặâầấẩẫậ"),
-        ('e', "èéẻẽẹêềếểễệ"),
-        ('i', "ìíỉĩị"),
-        ('o', "òóỏõọôồốổỗộơờớởỡợ"),
-        ('u', "ùúủũụưừứửữự"),
-        ('y', "ỳýỷỹỵ"),
-        ('d', "đ"),
-    ];
-    text.to_lowercase()
-        .chars()
-        // accents typed as separate marks
-        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
-        .map(|c| GROUPS.iter().find(|(_, all)| all.contains(c)).map_or(c, |&(plain, _)| plain))
-        .collect()
 }

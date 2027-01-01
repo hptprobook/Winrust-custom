@@ -4,6 +4,7 @@ mod canvas;
 pub(crate) mod apps;
 mod clipboard;
 mod tools;
+mod embedded;
 mod desktop;
 mod downloads;
 mod identify;
@@ -13,12 +14,15 @@ mod frames;
 mod http;
 mod paint;
 mod panel;
+mod placement;
 mod screens;
 mod suite;
 mod sys;
 mod theme;
 mod update;
 mod video;
+
+pub use canvas::{SWITCH as ALLOW_FPS, grant as allow_fps};
 
 use winapril::{
     hotkey::Press,
@@ -168,6 +172,7 @@ pub fn run() {
         SetTimer(hwnd, 1, 1000, None);
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if panel::dialog_key(&message) {continue;}
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -659,6 +664,8 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
                 change(|s| s.canvas_display = key);
             }
         }
+        // handled by the panel, which has the line being typed
+        Cmd::EntryDone | Cmd::EntryCancel | Cmd::EntryPaste => {}
         Cmd::Canvas(action) => {
             canvas::action(panel::owner(), action, value.unwrap_or(0), lang);
             refresh();
@@ -749,15 +756,7 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             (s.capture_key, s.screen_key, s.pause_key, s.panel_key, s.clipboard_key) = (d.capture_key, d.screen_key, d.pause_key, d.panel_key, d.clipboard_key);
             s.mic_key = d.mic_key;
         }),
-        Cmd::ManageApps => {
-            let s = &state.view.settings;
-            let mode = if theme::current(s).light { "light" } else { "dark" };
-            if std::env::current_exe().and_then(|exe| Command::new(exe)
-                .args(["--apps", lang.code(), s.accent.code(), mode]).spawn()).is_err() {
-                report(host(), &[lang.pick("Quản lý ứng dụng", "Manage apps").into()]);
-            }
-        }
-        Cmd::Tools => tools::show(panel::owner(),lang,state.colors.accent),
+        Cmd::ManageApps | Cmd::Tools => panel::manage(state, cmd),
         Cmd::OpenExplorer => {
             let opened = with(|s| Command::new(&s.paths.explorer).env("WINAPRIL_MANAGED", "1").spawn().is_ok());
             if opened == Some(false) {
@@ -875,7 +874,7 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             DestroyWindow(host());
         },
         // handled by the window itself
-        Cmd::Go(_) | Cmd::Minimize | Cmd::Close | Cmd::EditKey(_) | Cmd::Search | Cmd::Appearance | Cmd::GlassView(_) => {}
+        Cmd::Navigation | Cmd::Maximize | Cmd::Go(_) | Cmd::Minimize | Cmd::Close | Cmd::EditKey(_) | Cmd::Search | Cmd::Appearance | Cmd::GlassView(_) => {}
         Cmd::Wallpaper(_) | Cmd::List(_) | Cmd::Layer(_) | Cmd::Pick(_) | Cmd::ApplyPick | Cmd::CancelPick => {}
     }
 }

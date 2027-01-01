@@ -38,7 +38,13 @@ pub(super) unsafe fn paint_rows(
     let hov = hov.filter(|&(_, y)| y >= sc(TOP - 8) && y < ch); // same clip as the content
     let y_of = |i: usize| sc(TOP + tops[i] - scroll);
     for (i, r) in rs.iter().enumerate() {
-        let rc = RECT { left: cl, top: y_of(i), right: crt, bottom: y_of(i + 1) };
+        let mid = (cl + crt) / 2;
+        let (cl, crt) = if tops[i] == tops[i+1] {
+            (cl, mid - sc(4))
+        } else if i > 0 && tops[i] == tops[i-1] {
+            (mid + sc(4), crt)
+        } else { (cl, crt) };
+        let rc = RECT { left: cl, top: y_of(i), right: crt, bottom: sc(TOP + line_bottom(tops,i) - scroll) };
         if rc.bottom < 0 || rc.top > ch {
             continue;
         }

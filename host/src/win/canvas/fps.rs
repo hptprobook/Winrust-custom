@@ -1,12 +1,16 @@
 //! Frames a second of the game in front, counted from the events Windows itself writes when a program
-//! shows a frame (Event Tracing). Nothing is put into the game. It needs an administrator or a member of
-//! the "Performance Log Users" group, and it runs only while the widget and a game are there.
+//! shows a frame (Event Tracing). Nothing is put into the game. It needs an administrator, a member of
+//! the "Performance Log Users" group or the right `permission` gives, and it runs only while the widget
+//! and a game are there.
 //! DirectX is covered; OpenGL and Vulkan are not.
 
 use std::{
     collections::VecDeque,
     ptr::{null, null_mut},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
 };
 use winapril::canvas::{
@@ -22,8 +26,10 @@ use windows_sys::{
 };
 
 const SESSION: &str = "WinApril-Fps";
-const DXGI: GUID = GUID::from_u128(0xCA11C036_0102_4A2D_A6AD_F03CFED5D3C9);
-const D3D9: GUID = GUID::from_u128(0x783ACA0A_790E_4D7F_8451_AA850511C6B9);
+/// The session keeps one identity, so that the right to start it can be given ahead.
+pub const SESSION_GUID: GUID = GUID::from_u128(0x6F1C2A84_9B3D_4E57_A1C8_2D5E7F90B346);
+pub const DXGI: GUID = GUID::from_u128(0xCA11C036_0102_4A2D_A6AD_F03CFED5D3C9);
+pub const D3D9: GUID = GUID::from_u128(0x783ACA0A_790E_4D7F_8451_AA850511C6B9);
 /// `Present` starts of DXGI (plain and with overlay planes) and of Direct3D 9.
 const DXGI_PRESENT: u16 = 42;
 const DXGI_OVERLAY: u16 = 55;
@@ -42,6 +48,15 @@ struct Count {
 }
 
 static COUNT: Mutex<Count> = Mutex::new(Count { pid: 0, second: 0, frames: [0; 2], done: VecDeque::new(), partial: true });
+
+/// The right was given since WinApril started, and whether the meter has yet to try it.
+static GIVEN: AtomicBool = AtomicBool::new(false);
+static UNTRIED: AtomicBool = AtomicBool::new(false);
+
+pub fn allowed() {
+    GIVEN.store(true, Ordering::SeqCst);
+    UNTRIED.store(true, Ordering::SeqCst);
+}
 
 fn count() -> MutexGuard<'static, Count> {
     COUNT.lock().unwrap_or_else(|e| e.into_inner())
@@ -111,6 +126,7 @@ fn properties() -> Box<Properties> {
     let mut p: Box<Properties> = Box::new(unsafe { std::mem::zeroed() });
     p.head.Wnode.BufferSize = size_of::<Properties>() as u32;
     p.head.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    p.head.Wnode.Guid = SESSION_GUID;
     p.head.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
     p.head.LoggerNameOffset = std::mem::offset_of!(Properties, name) as u32;
     // kilobytes, and seconds until a part-filled buffer is delivered
@@ -134,7 +150,12 @@ unsafe fn stop(control: CONTROLTRACE_HANDLE) {
 impl Trace {
     /// The error is what the widget shows.
     fn start() -> Result<Trace, FpsState> {
-        let failed = |code: u32| if code == ERROR_ACCESS_DENIED { FpsState::Denied } else { FpsState::Failed };
+        let failed = |code: u32| match code {
+            // given and still refused: it counts from the next sign in
+            ERROR_ACCESS_DENIED if GIVEN.load(Ordering::SeqCst) => FpsState::SignOut,
+            ERROR_ACCESS_DENIED => FpsState::Denied,
+            _ => FpsState::Failed,
+        };
         let mut name = name();
         unsafe {
             let mut control = CONTROLTRACE_HANDLE { Value: 0 };
@@ -212,6 +233,10 @@ impl Counter {
         if !wanted {
             (self.trace, self.problem) = (None, None);
             return self.shown();
+        }
+        // tried at once, game or not, so the widget says whether the right works
+        if UNTRIED.swap(false, Ordering::SeqCst) && self.trace.is_none() {
+            self.problem = Trace::start().err();
         }
         let front_pid = front.as_ref().map(|f| f.0);
         if let Some((pid, name)) = front

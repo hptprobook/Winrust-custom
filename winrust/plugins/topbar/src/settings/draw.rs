@@ -10,6 +10,8 @@ pub(super) unsafe fn paint(h: HWND) {
     let mut cr: RECT = zeroed();
     GetClientRect(h, &mut cr);
     let (cw, ch) = (cr.right, cr.bottom);
+    let width = (cw as f32 / window_scale()) as i32;
+    let side_w = nav_width(width, NAV_OPEN.get());
     let mut canvas = CANVAS.take();
     if !canvas.resize(wdc, cw, ch, false) {
         EndPaint(h, &ps);
@@ -19,11 +21,11 @@ pub(super) unsafe fn paint(h: HWND) {
     winrust_common::dwrite::begin_text_frame(dc, cw, ch);
     SetBkMode(dc, TRANSPARENT as i32);
     let p = pal();
-    let (card, side, line) = (card(), mix(p.bg, p.text, 0.03), mix(p.bg, p.text, 0.1));
+    let (card, side, line) = (card(), mix(p.bg, p.accent, 0.045), mix(p.bg, p.text, 0.1));
     let hover_c = mix(card, p.text, 0.06);
     let (face, gface) = (ui_face(), winrust_common::style::icon_face());
     let mut font = |f, px, wt| canvas.font(f, sc(px), wt);
-    let (f_body, f_title, f_small, f_head, f_glyph, f_menu) = (font(face, 14, 400), font(face, 24, 600), font(face, 12, 400), font(face, 13, 600), font(gface, 15, 400), font(face, 13, 400));
+    let (f_body, f_title, f_small, f_head, f_glyph, f_menu) = (font(face, 14, 400), font(face, 26, 600), font(face, 12, 400), font(face, 13, 600), font(gface, 15, 400), font(face, 13, 400));
     let f_gs = font(gface, 11, 400); // the menu rows' own glyph size (the flyout draws its × and chevrons at 11)
     let of = SelectObject(dc, f_body);
     let hov = POINTER.get();
@@ -31,65 +33,76 @@ pub(super) unsafe fn paint(h: HWND) {
     let mut hits = Vec::new();
     ANIM.set(false);
     fill(dc, cr, p.bg, 0);
-    winrust_common::style::backdrop(dc, RECT { left: sc(SIDE_W), ..cr }, SCALE.get());
-    fill(dc, RECT { right: sc(SIDE_W), ..cr }, side, 0);
-    fill(dc, RECT { left: sc(SIDE_W), right: sc(SIDE_W) + 1, ..cr }, line, 0);
+    winrust_common::style::backdrop(dc, RECT { left: sc(side_w), ..cr }, window_scale());
+    fill(dc, RECT { right: sc(side_w), ..cr }, side, 0);
+    fill(dc, RECT { left: sc(side_w), right: sc(side_w) + 1, ..cr }, line, 0);
 
     // the section list
     let secs = sections();
-    let nav_h = NAV_H.min((content_h(h) - NAV_TOP - 50) / secs.len() as i32); // a low window: they stay clear of the search
-    for (i, (glyph, name, _)) in secs.iter().enumerate() {
-        let r = RECT { left: sc(10), top: sc(NAV_TOP + nav_h * i as i32), right: sc(SIDE_W - 10), bottom: sc(NAV_TOP + nav_h * (i as i32 + 1) - 2) };
-        let sel = i == SEC.get();
-        if sel || over(&r, hov) {
-            fill(dc, r, if sel { line } else { mix(side, p.text, 0.05) }, sc(16));
-        }
-        if sel {
-            fill(dc, RECT { left: r.left, top: r.top + sc(10), right: r.left + sc(3), bottom: r.bottom - sc(10) }, p.accent, sc(3));
-        }
-        if sel && keys && IN_SIDE.get() {
-            fill(dc, RECT { top: r.bottom - sc(2), ..r }, p.accent, 0);
-        }
-        SelectObject(dc, f_glyph);
-        text(dc, glyph, RECT { left: r.left + sc(12), right: r.left + sc(36), ..r }, if sel { p.accent } else { p.dim }, DT_CENTER);
-        SelectObject(dc, f_body);
-        // a name longer than its place slides inside it while it is the one on stage (or under the pointer):
-        // out to the end of its room and back, clipped, so it never steps out of its area
-        let tr = RECT { left: r.left + sc(46), ..r };
-        let (tw, _) = text_size(dc, f_body, name);
-        let name_c = if sel { p.text } else { mix(p.dim, p.text, 0.5) };
-        if tw > tr.right - tr.left && (sel || over(&r, hov)) {
-            let off = slide_offset(tw - (tr.right - tr.left), SLIDE.get());
-            ANIM.set(true);
-            let csaved = SaveDC(dc);
-            IntersectClipRect(dc, tr.left, tr.top, tr.right, tr.bottom);
-            text(dc, name, RECT { left: tr.left - off, right: tr.left - off + tw + sc(2), ..tr }, name_c, DT_LEFT);
-            RestoreDC(dc, csaved);
-        } else {
-            text(dc, name, tr, name_c, DT_LEFT);
-        }
-        hits.push((r, Hit::Side(i)));
-    }
-
-    // the settings search, at the foot of the section list: what is typed finds a setting in every section at once
-    let q = Q.with_borrow(|q| q.text.clone());
-    let sb = RECT { left: sc(10), top: ch - sc(46), right: sc(SIDE_W - 10), bottom: ch - sc(10) };
-    fill(dc, sb, if SEARCH_F.get() { mix(side, p.text, 0.10) } else if over(&sb, hov) { mix(side, p.text, 0.06) } else { mix(side, p.text, 0.045) }, sc(18));
+    let menu = RECT { left: sc(10), top: sc(6), right: sc(52), bottom: sc(44) };
+    if over(&menu, hov) { fill(dc, menu, hover_c, sc(12)); }
     SelectObject(dc, f_glyph);
-    text(dc, "\u{E721}", RECT { left: sb.left + sc(8), right: sb.left + sc(34), ..sb }, if SEARCH_F.get() { p.accent } else { p.dim }, DT_CENTER);
+    text(dc, "\u{E700}", menu, p.text, DT_CENTER);
     SelectObject(dc, f_body);
-    let tx = RECT { left: sb.left + sc(40), right: sb.right - sc(10), ..sb };
-    if q.is_empty() {
-        text(dc, t!("Найти настройку", "Find a setting", vi: "Tìm một cài đặt", ar: "البحث عن إعداد", ja: "設定を検索", pt: "Localizar uma configuração", zh: "查找设置", es: "Buscar una configuración", de: "Einstellung suchen", fr: "Rechercher un paramètre", tr: "Bir ayar bul", tw: "尋找設定", ko: "설정 검색", uk: "Знайти налаштування", pl: "Znajdź ustawienie"), tx, p.dim, DT_LEFT);
-    } else if SEARCH_F.get() {
-        Q.with_borrow_mut(|q| q.draw(dc, tx));
-    } else {
-        text(dc, &q, tx, p.text, DT_LEFT);
+    hits.push((menu, Hit::Navigation));
+    let q = Q.with_borrow(|q| q.text.clone());
+    if side_w > 0 {
+        let nav_h = NAV_H.min((content_h(h) - NAV_TOP - 50) / secs.len() as i32); // a low window: they stay clear of the search
+        for (i, (glyph, name, _)) in secs.iter().enumerate() {
+            let r = RECT { left: sc(10), top: sc(NAV_TOP + nav_h * i as i32), right: sc(side_w - 10), bottom: sc(NAV_TOP + nav_h * (i as i32 + 1) - 2) };
+            let sel = i == SEC.get();
+            if sel || over(&r, hov) {
+                fill(dc, r, if sel { mix(side,p.accent,0.13) } else { mix(side, p.text, 0.05) }, sc(16));
+            }
+            if sel {
+                fill(dc, RECT { left: r.left, top: r.top + sc(10), right: r.left + sc(3), bottom: r.bottom - sc(10) }, p.accent, sc(3));
+            }
+            if sel && keys && IN_SIDE.get() {
+                fill(dc, RECT { top: r.bottom - sc(2), ..r }, p.accent, 0);
+            }
+            SelectObject(dc, f_glyph);
+            text(dc, glyph, RECT { left: r.left + sc(12), right: r.left + sc(36), ..r }, if sel { p.accent } else { p.dim }, DT_CENTER);
+            SelectObject(dc, f_body);
+            // a name longer than its place slides inside it while it is the one on stage (or under the pointer):
+            // out to the end of its room and back, clipped, so it never steps out of its area
+            if side_w <= 68 { hits.push((r,Hit::Side(i))); continue; }
+            let tr = RECT { left: r.left + sc(46), ..r };
+            let (tw, _) = text_size(dc, f_body, name);
+            let name_c = if sel { p.text } else { mix(p.dim, p.text, 0.5) };
+            if tw > tr.right - tr.left && (sel || over(&r, hov)) {
+                let off = slide_offset(tw - (tr.right - tr.left), SLIDE.get());
+                ANIM.set(true);
+                let csaved = SaveDC(dc);
+                IntersectClipRect(dc, tr.left, tr.top, tr.right, tr.bottom);
+                text(dc, name, RECT { left: tr.left - off, right: tr.left - off + tw + sc(2), ..tr }, name_c, DT_LEFT);
+                RestoreDC(dc, csaved);
+            } else {
+                text(dc, name, tr, name_c, DT_LEFT);
+            }
+            hits.push((r, Hit::Side(i)));
+        }
+
+        // the settings search, at the foot of the section list: what is typed finds a setting in every section at once
+        let sb = RECT { left: sc(10), top: ch - sc(46), right: sc(side_w - 10), bottom: ch - sc(10) };
+        fill(dc, sb, if SEARCH_F.get() { mix(side, p.text, 0.10) } else if over(&sb, hov) { mix(side, p.text, 0.06) } else { mix(side, p.text, 0.045) }, sc(18));
+        SelectObject(dc, f_glyph);
+        text(dc, "\u{E721}", RECT { left: sb.left + sc(8), right: sb.left + sc(34), ..sb }, if SEARCH_F.get() { p.accent } else { p.dim }, DT_CENTER);
+        SelectObject(dc, f_body);
+        let tx = RECT { left: sb.left + sc(40), right: sb.right - sc(10), ..sb };
+        if side_w > 68 {
+            if q.is_empty() {
+                text(dc, t!("Найти настройку", "Find a setting", vi: "Tìm một cài đặt", ar: "البحث عن إعداد", ja: "設定を検索", pt: "Localizar uma configuração", zh: "查找设置", es: "Buscar una configuración", de: "Einstellung suchen", fr: "Rechercher un paramètre", tr: "Bir ayar bul", tw: "尋找設定", ko: "설정 검색", uk: "Знайти налаштування", pl: "Znajdź ustawienie"), tx, p.dim, DT_LEFT);
+            } else if SEARCH_F.get() {
+                Q.with_borrow_mut(|q| q.draw(dc, tx));
+            } else {
+                text(dc, &q, tx, p.text, DT_LEFT);
+            }
+        }
+        hits.push((sb, Hit::Search));
     }
-    hits.push((sb, Hit::Search));
 
     // the chosen section (or, while the search has text, what it found)
-    let (cl, crt) = (sc(SIDE_W + 28), cw - sc(28));
+    let (cl, crt) = (sc(side_w + 28), cw - sc(28));
     let (name, sub) = if q.is_empty() {
         let (_, n, s) = secs[SEC.get().min(secs.len() - 1)];
         (n, s)
@@ -102,7 +115,7 @@ pub(super) unsafe fn paint(h: HWND) {
     let reset_pill = if resets { sc(32) + text_size(dc, f_small, reset_label).0 + sc(12) } else { 0 };
     let reset_w = if resets { reset_pill + sc(8) } else { 0 };
     SelectObject(dc, f_title);
-    text(dc, name, RECT { left: cl, top: sc(14), right: crt - reset_w, bottom: sc(48) }, p.text, DT_LEFT);
+    text(dc, name, RECT { left: cl.max(sc(60)), top: sc(14), right: crt - reset_w, bottom: sc(48) }, p.text, DT_LEFT);
     SelectObject(dc, f_small);
     text(dc, sub, RECT { left: cl, top: sc(46), right: crt, bottom: sc(66) }, p.dim, DT_LEFT);
     // the section's reset, at the top right corner: the first click asks (the pill turns red), the second puts
@@ -129,19 +142,27 @@ pub(super) unsafe fn paint(h: HWND) {
                 opts.iter().map(|o| (text_size(dc, f_small, o).0 + sc(22)).max(sc(48))).collect()),
             _ => (0, Vec::new()),
         }).collect();
-        let heights: Vec<_> = rs.iter().enumerate().map(|(i, r)| match &r.kind {
+        let mut heights: Vec<_> = rs.iter().enumerate().map(|(i, r)| match &r.kind {
             Kind::Note => ROW.max(wrapped_h(dc, &r.label, crt - cl - sc(8)) + 20),
             Kind::Choice(_, _) if choice_wraps(crt - cl - sc(32) - if r.swatch.is_some() { sc(30) } else { 0 }, widths[i].0, &widths[i].1) => ROW + 32,
             Kind::MenuList => menu_preview_h(),
             Kind::PosPicker => 104,
             _ => ROW,
         }).collect();
+        if width >= 1200 {
+            SelectObject(dc, f_body);
+            layout::pair_switches(&mut heights, |i| {
+                let r = &rs[i];
+                matches!(r.kind,Kind::Toggle(_)) && r.hint.is_empty()
+                    && text_size(dc, f_body, &r.label).0 + sc(124) <= (crt-cl)/2
+            });
+        }
         tops = row_tops(&heights);
     }
-    let scroll = SCROLL.get().min(max_scroll(tops[rs.len()], (ch as f32 / SCALE.get()) as i32));
+    let scroll = SCROLL.get().min(max_scroll(tops[rs.len()], (ch as f32 / window_scale()) as i32));
     SCROLL.set(scroll);
     let saved = SaveDC(dc);
-    IntersectClipRect(dc, sc(SIDE_W) + 1, sc(TOP - 8), cw, ch);
+    IntersectClipRect(dc, sc(side_w) + 1, sc(TOP - 8), cw, ch);
     let y_of = |i: usize| sc(TOP + tops[i] - scroll);
     // one card behind each run of rows between captions
     let mut i = 0;
@@ -154,13 +175,15 @@ pub(super) unsafe fn paint(h: HWND) {
         while i < rs.len() && rs[i].live() {
             i += 1;
         }
-        fill(dc, RECT { left: cl, top: y_of(s), right: crt, bottom: y_of(i) }, card, sc(16));
+        let group = RECT { left: cl, top: y_of(s), right: crt, bottom: y_of(i) };
+        fill(dc, group, line, sc(16));
+        fill(dc, RECT {left: cl+1, top: group.top+1, right: crt-1, bottom: group.bottom-1}, card, sc(14));
     }
     let row_fonts = draw_rows::RowFonts { body: f_body, small: f_small, head: f_head, glyph: f_glyph, menu: f_menu, gs: f_gs };
     draw_rows::paint_rows(dc, &rs, &tops, &widths, scroll, cl, crt, ch, card, line, hover_c, hov, keys, &row_fonts, &mut hits);
     RestoreDC(dc, saved);
     let top = sc(TOP - 8); // rows scrolled under the title take no clicks
-    hits.retain(|(r, h)| matches!(h, Hit::Side(_) | Hit::Search | Hit::Reset) || r.bottom > top);
+    hits.retain(|(r, h)| matches!(h, Hit::Navigation | Hit::Side(_) | Hit::Search | Hit::Reset) || r.bottom > top);
     scroll::push_hit(&mut hits, tops[rs.len()], cw, ch);
     // The wheel can put a different row under the same pointer without a WM_MOUSEMOVE.
     HOVER.set(hov.and_then(|(x, y)| pick(&hits, x, y)));
@@ -188,7 +211,7 @@ pub(super) unsafe fn paint(h: HWND) {
         }
     }
     let seek = SEEK.replace(None).and_then(|i| match (tops.get(i), tops.get(i + 1)) {
-        (Some(&t), Some(&b)) => Some(keep_visible(SCROLL.get(), t, b, content_h(h))),
+        (Some(&t), Some(_)) => Some(keep_visible(SCROLL.get(), t, line_bottom(&tops,i), content_h(h))),
         _ => None,
     });
     HITS.set(hits);

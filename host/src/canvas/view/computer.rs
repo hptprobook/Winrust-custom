@@ -1,6 +1,9 @@
 //! How the computer is doing.
 
-use super::{Act, Align, Data, FpsState, Pen, Widget, pen::bytes};
+use super::{
+    Act, Align, Data, FpsState, Pen, Widget,
+    pen::{PAD, Place, bytes},
+};
 use crate::text::Lang;
 
 /// Values the history charts hold.
@@ -16,65 +19,120 @@ fn share(value: Option<(u64, u64)>) -> Option<u8> {
     value.filter(|v| v.1 > 0).map(|(used, all)| (used.min(all) * 100 / all) as u8)
 }
 
-fn gauge(pen: &mut Pen, x: f32, name: &str, value: Option<u8>, color: u32) {
+/// A name, a large percentage and a bar, in a block of `w` by `h`.
+fn load(pen: &mut Pen, (x, y, w, h): Place, name: &str, value: Option<u8>, detail: &str) {
     let colors = pen.palette;
-    pen.arc(x, 94.0, 42.0, 135.0, 270.0, colors.line, 9.0);
-    if let Some(value) = value.filter(|&v| v > 0) {
-        pen.arc(x, 94.0, 42.0, 135.0, 2.7 * f32::from(value.min(100)), color, 9.0);
+    let color = if value.is_some_and(|v| v >= 90) { colors.accents[4] } else { pen.accent };
+    pen.write((x, y, w * 0.4, 20.0), name, 13.0, true, Align::Left, colors.muted);
+    pen.write((x + w * 0.4, y, w * 0.6, 20.0), detail, 12.0, false, Align::Right, colors.muted);
+    let size = ((h - 34.0) * 0.86).min(w / 2.6).max(18.0);
+    pen.write((x, y + 18.0, w, h - 30.0), percent(value), size, false, Align::Left, colors.text);
+    pen.bar(x, y + h - 8.0, w, value.unwrap_or(0), color);
+}
+
+fn system(pen: &mut Pen, data: &Data, lang: Lang) {
+    let (w, h) = (pen.w, pen.h);
+    let memory = data.ram.map_or(String::new(), |(used, all)| format!("{} / {}", bytes(used), bytes(all)));
+    let parts = [("CPU", data.cpu, ""), ("RAM", share(data.ram), memory.as_str()), ("GPU", data.gpu, "")];
+    pen.label(lang.pick("Máy tính", "Computer"), "");
+    let wide = w > h;
+    for (i, (name, value, detail)) in parts.into_iter().enumerate() {
+        let place = if wide {
+            let each = (w - 2.0 * PAD - 2.0 * 24.0) / 3.0;
+            (PAD + (each + 24.0) * i as f32, 42.0, each, h - 58.0)
+        } else {
+            let each = (h - 42.0 - 16.0 - 2.0 * 14.0) / 3.0;
+            (PAD, 42.0 + (each + 14.0) * i as f32, w - 2.0 * PAD, each)
+        };
+        load(pen, place, name, value, detail);
     }
-    pen.mono((x - 42.0, 80.0, 84.0, 30.0), percent(value), 18.0, true, Align::Center, colors.text);
-    pen.mono((x - 42.0, 134.0, 84.0, 18.0), name, 11.0, false, Align::Center, colors.muted);
 }
 
 fn network(pen: &mut Pen, data: &Data, lang: Lang) {
     let colors = pen.palette;
-    pen.header(lang.pick("Mạng", "Network"), "", 360.0);
-    let (down, up) = (colors.accents[1], colors.accents[4]);
+    let (w, h) = (pen.w, pen.h);
+    pen.label(lang.pick("Mạng", "Network"), "");
+    let (down, up) = (pen.accent, colors.muted);
     let rate = |v: Option<u64>| v.map_or("–".into(), |v| format!("{}/s", bytes(v)));
-    pen.mono((14.0, 34.0, 164.0, 24.0), format!("↓ {}", rate(data.network.map(|n| n.0))), 15.0, true, Align::Left, down);
-    pen.mono((182.0, 34.0, 164.0, 24.0), format!("↑ {}", rate(data.network.map(|n| n.1))), 15.0, true, Align::Left, up);
+    let half = (w - 2.0 * PAD) / 2.0;
+    let now = data.network;
+    for (i, (arrow, value, color)) in [("↓", now.map(|n| n.0), down), ("↑", now.map(|n| n.1), up)].into_iter().enumerate() {
+        let x = PAD + half * i as f32;
+        pen.write((x, 38.0, half, 36.0), format!("{arrow} {}", rate(value)), 22.0, false, Align::Left, color);
+    }
     let top = data.network_history.iter().map(|n| n.0.max(n.1)).max().unwrap_or(0).max(QUIET) as f32;
     let scaled = |pick: fn(&(u64, u64)) -> u64| data.network_history.iter().map(|n| pick(n) as f32 / top).collect::<Vec<_>>();
-    pen.chart((14.0, 66.0, 332.0, 80.0), &scaled(|n| n.0), ROOM, down);
-    pen.chart((14.0, 66.0, 332.0, 80.0), &scaled(|n| n.1), ROOM, up);
+    let place = (PAD, 82.0, w - 2.0 * PAD, h - 96.0);
+    pen.chart(place, &scaled(|n| n.0), ROOM, down);
+    pen.chart(place, &scaled(|n| n.1), ROOM, up);
 }
 
 fn fps(pen: &mut Pen, data: &Data, lang: Lang) {
     let t = |vi: &'static str, en: &'static str| lang.pick(vi, en);
     let colors = pen.palette;
-    pen.header("FPS", data.fps.game.as_str(), 256.0);
+    let (w, h) = (pen.w, pen.h);
+    let running = matches!(data.fps.state, FpsState::Running(_));
+    // the button sits where the game's name would end
+    let game = if running && w > 500.0 { "" } else { data.fps.game.as_str() };
+    let title = if running && w > 500.0 && !data.fps.game.is_empty() { format!("FPS · {}", data.fps.game) } else { "FPS".into() };
+    pen.label(&title, game);
+    let middle = (PAD, h / 2.0 - 12.0, w - 2.0 * PAD, 24.0);
     match data.fps.state {
         FpsState::Idle => {
             let text = t("Mở game toàn màn hình để đo", "Start a full-screen game to measure");
-            pen.write((14.0, 84.0, 228.0, 24.0), text, 12.5, false, Align::Center, colors.muted);
+            pen.write(middle, text, 14.0, false, Align::Center, colors.muted);
         }
         FpsState::Failed => {
-            let text = t("Không mở được bộ đo của Windows", "Windows' meter would not start");
-            pen.write((14.0, 84.0, 228.0, 24.0), text, 12.5, false, Align::Center, colors.muted);
+            let text = t("Windows không mở được bộ đo", "Windows' meter would not start");
+            pen.write(middle, text, 14.0, false, Align::Center, colors.muted);
+        }
+        FpsState::SignOut => {
+            let text = t("Đã cấp quyền đo FPS", "Measuring is now allowed");
+            pen.write((PAD, h / 2.0 - 22.0, w - 2.0 * PAD, 22.0), text, 15.0, false, Align::Center, colors.text);
+            let after = t("Đăng xuất rồi đăng nhập lại để bắt đầu", "Sign out and in again to start");
+            pen.write((PAD, h / 2.0 + 2.0, w - 2.0 * PAD, 20.0), after, 12.0, false, Align::Center, colors.muted);
         }
         FpsState::Denied => {
-            pen.text(14.0, 38.0, 228.0, 12.5, t("Cần quyền đo FPS (một lần):", "Permission needed, once:"), colors.text);
-            pen.text(14.0, 62.0, 228.0, 11.5, t("1. Mở PowerShell (Admin), dán lệnh", "1. Paste into PowerShell (Admin)"), colors.muted);
-            pen.mono((14.0, 82.0, 228.0, 16.0), "Add-LocalGroupMember -SID S-1-5-32-559", 9.0, false, Align::Left, pen.accent);
-            pen.mono((14.0, 98.0, 228.0, 16.0), "-Member $env:USERNAME", 9.0, false, Align::Left, pen.accent);
-            pen.text(14.0, 120.0, 228.0, 11.5, t("2. Đăng xuất rồi đăng nhập lại", "2. Sign out and in again"), colors.muted);
-            pen.choice((64.0, 154.0, 128.0, 30.0), t("Chép lệnh", "Copy command"), false, Act::FpsCopy);
+            let text = t("Chưa có quyền đo FPS", "No permission to measure");
+            pen.write((PAD, h / 2.0 - 42.0, w - 2.0 * PAD, 22.0), text, 15.0, false, Align::Center, colors.text);
+            let after = t("Windows sẽ hỏi quyền quản trị một lần", "Windows asks for an administrator once");
+            pen.write((PAD, h / 2.0 - 18.0, w - 2.0 * PAD, 20.0), after, 12.0, false, Align::Center, colors.muted);
+            pen.choice((w / 2.0 - 70.0, h / 2.0 + 12.0, 140.0, 34.0), t("Cấp quyền đo", "Allow measuring"), true, Act::FpsAllow);
         }
         FpsState::Running(stats) => {
-            let now = if stats.current > 0 { stats.current.to_string() } else { "–".into() };
-            pen.mono((14.0, 32.0, 228.0, 62.0), now, 46.0, true, Align::Center, pen.accent);
-            let columns = [(t("TB", "AVG"), stats.average), (t("CAO", "MAX"), stats.highest), (t("THẤP", "MIN"), stats.lowest)];
-            for (i, (name, value)) in columns.into_iter().enumerate() {
-                let x = 14.0 + 78.0 * i as f32;
-                pen.fill(x, 98.0, 72.0, 44.0, 6.0, colors.bg, 150);
-                pen.mono((x, 101.0, 72.0, 16.0), name, 10.0, false, Align::Center, colors.muted);
-                let value = if value > 0 { value.to_string() } else { "–".into() };
-                pen.mono((x, 117.0, 72.0, 22.0), value, 15.0, true, Align::Center, colors.text);
-            }
+            let shown = |v: u32| if v > 0 { v.to_string() } else { "–".into() };
+            let columns = [(t("Trung bình", "Average"), stats.average), (t("Cao nhất", "Highest"), stats.highest), (t("Thấp nhất", "Lowest"), stats.lowest)];
             let top = data.fps.history.iter().copied().max().unwrap_or(0).max(1) as f32;
             let values: Vec<f32> = data.fps.history.iter().map(|&v| v as f32 / top).collect();
-            pen.chart((14.0, 150.0, 150.0, 38.0), &values, ROOM, pen.accent);
-            pen.choice((172.0, 156.0, 70.0, 28.0), t("Đo lại", "Restart"), false, Act::FpsReset);
+            if h < 200.0 {
+                pen.write((PAD, 30.0, w - 2.0 * PAD, h - 66.0), shown(stats.current), 68.0, false, Align::Center, pen.accent);
+                let text = format!("{} {} · {} {}", t("TB", "avg"), shown(stats.average), t("thấp", "low"), shown(stats.lowest));
+                pen.write((PAD, h - 32.0, w - 2.0 * PAD, 18.0), text, 13.0, false, Align::Center, colors.muted);
+                return;
+            }
+            let chart = (h * 0.32).floor();
+            let upper = h - chart - 54.0;
+            let wide = w > 500.0;
+            let left = if wide { w - 2.0 * PAD - 220.0 } else { w - 2.0 * PAD };
+            let size = (upper * 0.85).min(left / 1.8);
+            let align = if wide { Align::Left } else { Align::Center };
+            if wide {
+                pen.write((PAD, 36.0, left, upper), shown(stats.current), size, false, align, pen.accent);
+                for (i, (name, value)) in columns.into_iter().enumerate() {
+                    let row = upper / 3.0;
+                    let y = 38.0 + row * i as f32;
+                    let low = i == 2 && value > 0 && value < stats.average / 2;
+                    let color = if low { colors.accents[4] } else { colors.text };
+                    pen.write((w - PAD - 210.0, y, 120.0, row), name, 13.0, false, Align::Left, colors.muted);
+                    pen.write((w - PAD - 90.0, y, 90.0, row), shown(value), 24.0, false, Align::Right, color);
+                }
+                pen.choice((w - PAD - 80.0, 10.0, 80.0, 26.0), t("Đo lại", "Restart"), false, Act::FpsReset);
+            } else {
+                pen.write((PAD, 32.0, left, upper - 22.0), shown(stats.current), size, false, align, pen.accent);
+                let text = format!("{} {} · {} {}", t("TB", "avg"), shown(stats.average), t("thấp", "low"), shown(stats.lowest));
+                pen.write((PAD, 10.0 + upper, left, 18.0), text, 13.0, false, Align::Center, colors.muted);
+            }
+            pen.chart((PAD, h - chart - 12.0, w - 2.0 * PAD, chart), &values, ROOM, pen.accent);
         }
     }
 }
@@ -88,85 +146,81 @@ fn uptime(seconds: u64, lang: Lang) -> String {
     }
 }
 
+/// Rows of `height` that fit under the label of a tile `h` tall.
+fn rows(h: f32, height: f32) -> usize {
+    (((h - 46.0) / height).floor() as usize).max(1)
+}
+
 pub fn body(pen: &mut Pen, widget: Widget, data: &Data, lang: Lang) {
     let t = |vi: &'static str, en: &'static str| lang.pick(vi, en);
     let colors = pen.palette;
-    let (width, _) = widget.size();
+    let (w, h) = (pen.w, pen.h);
+    let room = w - 2.0 * PAD;
     match widget {
-        Widget::System => {
-            pen.header(t("Hệ thống", "System"), "", width);
-            gauge(pen, 66.0, "CPU", data.cpu, colors.accents[0]);
-            gauge(pen, 180.0, "RAM", share(data.ram), colors.accents[2]);
-            gauge(pen, 294.0, "GPU", data.gpu, colors.accents[3]);
-            if let Some((used, all)) = data.ram {
-                let text = format!("RAM {} / {}", bytes(used), bytes(all));
-                pen.mono((16.0, 166.0, 328.0, 20.0), text, 11.5, false, Align::Center, colors.muted);
-            }
-        }
+        Widget::System => system(pen, data, lang),
         Widget::History => {
-            pen.header("CPU · RAM", t("60 giây", "60 seconds"), width);
-            let (cpu, ram) = (colors.accents[0], colors.accents[2]);
-            pen.mono((16.0, 34.0, 120.0, 20.0), format!("CPU {}", percent(data.cpu)), 12.0, true, Align::Left, cpu);
-            pen.mono((140.0, 34.0, 120.0, 20.0), format!("RAM {}", percent(share(data.ram))), 12.0, true, Align::Left, ram);
+            let (cpu, ram) = (pen.accent, colors.muted);
+            let value = format!("CPU {} · RAM {}", percent(data.cpu), percent(share(data.ram)));
+            pen.label(t("60 giây", "60 seconds"), value);
             for (history, color) in [(&data.ram_history, ram), (&data.cpu_history, cpu)] {
                 let values: Vec<f32> = history.iter().map(|&v| f32::from(v) / 100.0).collect();
-                pen.chart((16.0, 60.0, 488.0, 124.0), &values, ROOM, color);
+                pen.chart((PAD, 40.0, room, h - 56.0), &values, ROOM, color);
             }
         }
         Widget::Network => network(pen, data, lang),
         Widget::Disks => {
-            pen.header(t("Ổ đĩa", "Disks"), "", width);
-            for (i, (name, used, all)) in data.disks.iter().take(4).enumerate() {
-                let y = 38.0 + 39.0 * i as f32;
+            pen.label(t("Ổ đĩa", "Disks"), "");
+            let shown = rows(h, 46.0).min(data.disks.len());
+            for (i, (name, used, all)) in data.disks.iter().take(shown).enumerate() {
+                let y = 40.0 + 46.0 * i as f32;
                 let full = share(Some((*used, *all))).unwrap_or(0);
-                pen.mono((14.0, y, 60.0, 18.0), name.as_str(), 12.0, true, Align::Left, colors.text);
+                pen.write((PAD, y, 60.0, 22.0), name.as_str(), 16.0, false, Align::Left, colors.text);
                 let free = format!("{} {}", t("còn", "free"), bytes(all.saturating_sub(*used)));
-                pen.mono((76.0, y, 150.0, 18.0), free, 11.0, false, Align::Right, colors.muted);
-                pen.segments(14.0, y + 22.0, 212.0, full, if full >= 90 { colors.accents[5] } else { pen.accent });
+                pen.write((PAD + 60.0, y, room - 60.0, 22.0), free, 13.0, false, Align::Right, colors.muted);
+                pen.bar(PAD, y + 28.0, room, full, if full >= 90 { colors.accents[5] } else { pen.accent });
             }
         }
         Widget::Processes => {
-            pen.header(t("Tiến trình", "Processes"), "CPU", width);
-            for (i, (name, tenths)) in data.processes.iter().take(5).enumerate() {
-                let y = 38.0 + 31.0 * i as f32;
-                pen.text(14.0, y, 164.0, 13.0, name.as_str(), colors.text);
+            pen.label(t("Tiến trình nặng", "Top processes"), "CPU");
+            for (i, (name, tenths)) in data.processes.iter().take(rows(h, 34.0)).enumerate() {
+                let y = 42.0 + 34.0 * i as f32;
+                pen.write((PAD, y, room - 70.0, 24.0), name.as_str(), 14.0, false, Align::Left, colors.text);
                 let value = format!("{}.{}%", tenths / 10, tenths % 10);
-                pen.mono((180.0, y, 70.0, 20.0), value, 12.0, true, Align::Right, pen.accent);
-                pen.fill(14.0, y + 24.0, 236.0, 2.0, 0.0, colors.line, 255);
-                let share = (*tenths).min(1000) as f32 / 1000.0;
-                pen.fill(14.0, y + 24.0, 236.0 * share, 2.0, 0.0, pen.accent, 255);
+                pen.write((w - PAD - 70.0, y, 70.0, 24.0), value, 15.0, false, Align::Right, pen.accent);
             }
         }
         Widget::PcInfo => {
-            pen.header(t("Máy này", "This computer"), "", width);
-            let (w, h, hz) = data.screen;
-            let screen = if w > 0 { format!("{w}×{h} · {hz} Hz") } else { "–".into() };
+            pen.label(t("Máy này", "This computer"), "");
+            let (sw, sh, hz) = data.screen;
+            let screen = if sw > 0 { format!("{sw}×{sh} · {hz} Hz") } else { "–".into() };
             let dash = |s: &str| if s.is_empty() { "–".to_string() } else { s.to_string() };
-            let rows = [
+            let list = [
                 (t("Đã bật", "Up for"), uptime(data.uptime, lang)),
                 ("Windows", dash(&data.windows)),
                 (t("IP nội bộ", "Local IP"), dash(&data.ip)),
                 (t("Màn phụ", "This display"), screen),
             ];
-            for (i, (name, value)) in rows.into_iter().enumerate() {
-                let y = 38.0 + 26.0 * i as f32;
-                pen.text(16.0, y, 90.0, 12.5, name, colors.muted);
-                pen.mono((108.0, y, 178.0, 20.0), value, 12.0, false, Align::Right, colors.text);
+            let row = ((h - 52.0) / 4.0).min(44.0);
+            for (i, (name, value)) in list.into_iter().enumerate() {
+                let y = 40.0 + row * i as f32;
+                pen.write((PAD, y, 90.0, row), name, 13.0, false, Align::Left, colors.muted);
+                pen.write((PAD + 90.0, y, room - 90.0, row), value, 14.0, false, Align::Right, colors.text);
             }
         }
         Widget::Battery => {
-            pen.header(t("Pin thiết bị", "Batteries"), "", width);
+            pen.label(t("Pin thiết bị", "Batteries"), "");
             if data.batteries.is_empty() {
-                pen.text(16.0, 52.0, 250.0, 13.0, t("Không có thiết bị báo pin", "No device reports a battery"), colors.muted);
+                let text = t("Không có thiết bị báo pin", "No device reports a battery");
+                pen.write((PAD, h / 2.0 - 8.0, room, 22.0), text, 13.0, false, Align::Center, colors.muted);
             }
-            for (i, (name, value, charging)) in data.batteries.iter().take(4).enumerate() {
-                let y = 38.0 + 27.0 * i as f32;
+            for (i, (name, value, charging)) in data.batteries.iter().take(rows(h, 40.0)).enumerate() {
+                let y = 40.0 + 40.0 * i as f32;
                 let low = value.is_some_and(|p| p < 20 && !charging);
-                pen.text(16.0, y, 104.0, 13.0, name.as_str(), colors.text);
                 let color = if low { colors.accents[5] } else if *charging { colors.accents[3] } else { pen.accent };
-                pen.segments(124.0, y + 7.0, 86.0, value.unwrap_or(0), color);
+                pen.write((PAD, y, room - 56.0, 22.0), name.as_str(), 14.0, false, Align::Left, colors.text);
                 let text = if low { colors.accents[5] } else { colors.text };
-                pen.mono((212.0, y, 54.0, 20.0), percent(*value), 12.5, true, Align::Right, text);
+                pen.write((w - PAD - 56.0, y, 56.0, 22.0), percent(*value), 16.0, false, Align::Right, text);
+                pen.bar(PAD, y + 26.0, room, value.unwrap_or(0), color);
             }
         }
         Widget::Fps => fps(pen, data, lang),

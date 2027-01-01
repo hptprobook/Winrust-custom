@@ -22,6 +22,7 @@ pub(super) fn page(b: &mut Builder, v: &View) {
     }
     b.push(LEFT, 368, BODY, 1, Kind::Divider, String::new(), String::new(), None);
 
+    b.push(LEFT - 12, 604, BODY + 24, 80, Kind::Panel, String::new(), String::new(), None);
     b.push(LEFT, 626, 270, 26, Kind::Heading, b.t("Phím chụp vùng", "Capture region key"), String::new(), None);
     b.label(LEFT, 656, 270, Kind::Text, b.t("Chụp một phần màn hình", "Capture part of the screen"));
     let key = match s.capture_key.as_str() {

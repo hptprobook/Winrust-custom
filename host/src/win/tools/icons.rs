@@ -61,7 +61,7 @@ pub(super) fn preview(h: HWND, d: &mut Dialog, path: Option<PathBuf>) -> bool {
             return false;
         }
         let Some(icons) = (0..3)
-            .map(|r| artwork::convert(artwork::design(theme, r, d.accent).as_bytes(), "svg").and_then(store))
+            .map(|r| artwork::convert(artwork::design(theme, r, d.colors.accent).as_bytes(), "svg").and_then(store))
             .collect::<Option<Vec<_>>>()
         else {
             return false;

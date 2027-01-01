@@ -109,7 +109,7 @@ fn explore(dir: &Path) -> bool {
     Command::new("explorer.exe").arg(dir).spawn().is_ok()
 }
 
-fn clipboard() -> Option<String> {
+pub(super) fn clipboard() -> Option<String> {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             return None;
