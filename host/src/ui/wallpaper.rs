@@ -111,9 +111,9 @@ pub(super) fn page(b: &mut Builder, v: &View) {
     }
 
     b.label(LEFT, 305, 350, Kind::Field, b.t("Chế độ", "Layout"));
-    b.push(LEFT, 331, 350, 42, Kind::Dropdown, layout_name(wall.layout, s.language).into(), String::new(), Some(Cmd::LayoutMenu));
+    select::field(b, v, List::Layout, Rect { x: LEFT, y: 331, w: 350, h: 42 });
     b.label(638, 305, 350, Kind::Field, b.t("Lớp hình nền", "Wallpaper layer"));
-    b.push(638, 331, 350, 42, Kind::Dropdown, layer_name(layer, s.language).into(), String::new(), Some(Cmd::LayerMenu));
+    select::field(b, v, List::Layer, Rect { x: 638, y: 331, w: 350, h: 42 });
 
     b.push(LEFT, 392, 100, 26, Kind::Heading, b.t("Thư viện", "Library"), String::new(), None);
     let hint = if lib.count == 0 { b.t("Chưa có tệp. Mở thư viện để thêm.", "Empty. Open the library to add files.") } else { b.t("Chọn hoặc kéo vào màn hình.", "Select, or drag onto a display.") };

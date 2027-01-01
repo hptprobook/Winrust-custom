@@ -265,6 +265,7 @@ pub(super) unsafe fn on_timer(hwnd: HWND, wp: WPARAM) {
             outside_click::sweep(); // expire a swallowed outside-click whose button-up was lost
             fly::sweep_ghost(); // destroy any closing flyout whose fade timer stalled
             if wp == 1 { taskbar::sweep_taskbar_if_shown(); } else { hide_taskbar_if_shown(); }
+            if wp == 1 { crate::fullscreen::note_blinks(); }
             if bar_sliding() {
                 if should_defer_for_slide(true, bar_slide_overdue()) {
                     return;

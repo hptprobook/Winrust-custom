@@ -197,6 +197,7 @@ fn cached_work((left, top, right, bottom): (i32, i32, i32, i32)) -> Option<RECT>
 /// otherwise only re-asserts SPI_SETWORKAREA without re-sending ABM_SETPOS to Explorer (which can make Explorer
 /// carve out its hidden taskbar edge again).
 pub(super) unsafe fn fix_work_area_drift(hwnd: HWND) {
+    crate::blink::count(crate::blink::Blink::WorkAreaFixed);
     if BAR_SCREEN.get() != barmon::rect() {
         place(hwnd);
         return;
@@ -226,7 +227,8 @@ unsafe fn main_work_pair() -> Option<([i32; 4], [i32; 4])> {
 
 /// Explorer and display changes can reset the work area after the bar has already claimed its edge.
 pub(super) unsafe fn work_area_drifted() -> bool {
-    if cached_work(BAR_WORK.get()).is_none() || crate::fullscreen::game_on_screen() { return false; } // nothing moves under a game
+    // nothing moves under a game or a full screen window: putting the work area back also re-places every other bar
+    if cached_work(BAR_WORK.get()).is_none() || FULLSCREEN.load(Relaxed) || crate::fullscreen::game_on_screen() { return false; }
     second::drifted(main_work_pair()) // and every other monitor: a fullscreen app can reset one without touching the bar's (#601)
 }
 

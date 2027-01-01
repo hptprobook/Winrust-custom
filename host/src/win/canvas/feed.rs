@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
 };
 use winapril::{
-    canvas::view::{Level, Media},
+    canvas::view::{BARS, Level, Media},
     text::Lang,
 };
 use windows::{
@@ -17,7 +17,10 @@ use windows::{
     Storage::Streams::DataReader,
     Win32::{
         Foundation::{CloseHandle, S_OK},
-        Media::Audio::{Endpoints::IAudioEndpointVolume, *},
+        Media::Audio::{
+            Endpoints::{IAudioEndpointVolume, IAudioMeterInformation},
+            *,
+        },
         System::{Com::*, Threading::*},
     },
     core::{Interface, PWSTR, Result},
@@ -36,6 +39,8 @@ pub enum Tell {
     Volume(Option<String>, u8),
     Mute(Option<String>),
     Mic,
+    /// How loud the speakers are this moment, for the sound wave.
+    Peak,
 }
 
 #[derive(Clone, Default)]
@@ -49,6 +54,7 @@ pub struct Sound {
 pub struct Feed {
     tell: mpsc::Sender<Tell>,
     sound: Arc<Mutex<Sound>>,
+    wave: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Feed {
@@ -57,21 +63,34 @@ impl Feed {
         let (tell, heard) = mpsc::channel::<Tell>();
         let sound = Arc::new(Mutex::new(Sound::default()));
         let (out, folder) = (sound.clone(), folder.to_path_buf());
+        let wave = Arc::new(Mutex::new(Vec::new()));
+        let heights = wave.clone();
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let mut worker = Worker { lang, folder, manager: None, art: None };
+            let mut worker = Worker { lang, folder, manager: None, art: None, meter: None };
             while let Ok(first) = heard.recv() {
                 // Timer requests that piled up behind a slow player are one request.
-                let mut reads = matches!(first, Tell::Read);
-                if !reads {
-                    worker.obey(first);
-                }
-                for next in heard.try_iter() {
-                    if matches!(next, Tell::Read) {
-                        reads = true;
-                    } else {
-                        worker.obey(next);
+                let (mut reads, mut peaks, mut obeyed) = (false, false, false);
+                for next in std::iter::once(first).chain(heard.try_iter()) {
+                    match next {
+                        Tell::Read => reads = true,
+                        Tell::Peak => peaks = true,
+                        other => {
+                            worker.obey(other);
+                            obeyed = true;
+                        }
                     }
+                }
+                if peaks {
+                    let peak = worker.peak();
+                    let mut held = heights.lock().unwrap();
+                    held.push(peak);
+                    if held.len() > BARS {
+                        held.remove(0);
+                    }
+                }
+                if !reads && !obeyed {
+                    continue;
                 }
                 let now = worker.read();
                 let mut held = out.lock().unwrap();
@@ -86,7 +105,7 @@ impl Feed {
             worker.forget_art();
             CoUninitialize();
         });
-        Feed { tell, sound }
+        Feed { tell, sound, wave }
     }
 
     pub fn tell(&self, what: Tell) {
@@ -96,6 +115,11 @@ impl Feed {
     pub fn sound(&self) -> Sound {
         self.sound.lock().unwrap().clone()
     }
+
+    /// Percent, newest last.
+    pub fn wave(&self) -> Vec<u8> {
+        self.wave.lock().unwrap().clone()
+    }
 }
 
 struct Worker {
@@ -104,6 +128,8 @@ struct Worker {
     manager: Option<Manager>,
     /// Song and the file its picture was written to.
     art: Option<(String, Option<PathBuf>)>,
+    /// The speakers' level meter and how often it was read.
+    meter: Option<(IAudioMeterInformation, u32)>,
 }
 
 impl Worker {
@@ -117,7 +143,7 @@ impl Worker {
     fn obey(&mut self, what: Tell) {
         let done: Result<()> = (|| {
             match what {
-                Tell::Read => {}
+                Tell::Read | Tell::Peak => {}
                 Tell::PlayPause => {
                     if let Some(s) = self.session() {
                         s.TryTogglePlayPauseAsync()?.join()?;
@@ -164,6 +190,16 @@ impl Worker {
         })();
         // A device unplugged in between: the next reading shows what is there.
         let _ = done;
+    }
+
+    fn peak(&mut self) -> u8 {
+        // asked for again now and then: the default speakers can change
+        if self.meter.as_ref().is_none_or(|m| m.1 >= 20) {
+            self.meter = unsafe { device(eRender).and_then(|d| d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)) }.ok().map(|m| (m, 0));
+        }
+        let Some((meter, used)) = &mut self.meter else { return 0 };
+        *used += 1;
+        unsafe { meter.GetPeakValue() }.map_or(0, percent)
     }
 
     fn read(&mut self) -> Sound {

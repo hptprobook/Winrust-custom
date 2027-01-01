@@ -56,6 +56,7 @@ mod shotup; // litterbox upload (pure: host-tested)
 mod shot;
 mod lang;
 mod live_frames;
+mod blink;
 mod settings;
 mod shared; // the look files other programs may write
 mod second; // a bar on every other monitor

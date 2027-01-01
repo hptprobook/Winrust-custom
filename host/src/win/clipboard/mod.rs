@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 use winapril::{
-    clipboard::{Clip, Error, Limits, Store, dib, handoff::{self, Downloader}},
+    clipboard::{Clip, Error, Kind, Limits, Store, dib, handoff::{self, Downloader}, rules},
     settings::Settings,
     text::Lang,
 };
@@ -212,6 +212,27 @@ pub(super) fn confirm_download(owner: HWND, lang: Lang, url: &str) -> bool {
     let text = super::sys::wide(&format!("{} {site}?", lang.pick("Tải tệp từ", "Download the file from")));
     let title = super::sys::wide("WinApril");
     unsafe { MessageBoxW(owner, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST) == IDYES }
+}
+
+/// The newest copied texts for the Canvas widget: number and first part. `None` while the history is
+/// off. Anything that looks like a password or a key is left out.
+pub fn recent(most: usize) -> Option<Vec<(u64, String)>> {
+    let service = service();
+    service.listener.as_ref()?;
+    let store = service.store.as_ref()?;
+    let texts = store.entries().iter().filter(|m| m.kind == Kind::Text && !rules::likely_secret(&m.preview));
+    Some(texts.take(most).map(|m| (m.id, m.preview.clone())).collect())
+}
+
+/// Puts entry `id` on the clipboard again.
+pub fn copy_entry(owner: HWND, id: u64, lang: Lang) {
+    // gone in between: nothing to do
+    let _ = paste::copy(owner, id, paste::Use::Copy, None, lang);
+}
+
+/// Puts a text of WinApril's own on the clipboard. It is not kept in the history.
+pub fn put_text(owner: HWND, text: &str) {
+    system::write(owner, &system::Raw::Text(text.into()));
 }
 
 /// True when there is history to show.

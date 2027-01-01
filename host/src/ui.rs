@@ -8,12 +8,14 @@ pub mod clipboard;
 mod library;
 mod overview;
 mod pages;
+mod select;
 mod shell;
 pub mod wallpaper;
 #[cfg(test)]
 mod tests;
 pub use library::{DENSITIES, density_name, filter_name};
-pub use shell::name as page_name;
+pub use select::List;
+pub use shell::{hit, layer_start, leaves, name as page_name};
 pub use crate::displays::Target;
 pub use wallpaper::{Tile, Wall};
 
@@ -164,8 +166,10 @@ pub enum Cmd {
     Close,
     /// Open the wallpaper page on this display.
     Wallpaper(usize),
-    LayoutMenu,
-    LayerMenu,
+    /// Open or close a list; its options carry the command of the choice.
+    List(List),
+    /// Which background the wallpaper page edits.
+    Layer(Target),
     /// Mark a library file on the wallpaper page; `ApplyPick` puts it on the display.
     Pick(usize),
     ApplyPick,
@@ -222,7 +226,9 @@ pub enum Kind {
     Thumbnail {selected:bool,ready:bool},
     Preview,
     /// A closed list: its value and an arrow.
-    Dropdown,
+    Dropdown { open: bool },
+    /// A row of an open list; `on` = the value in use.
+    Option { on: bool },
     /// Accent text that can be clicked.
     Link,
     /// A switch with its state beside it, without a row around it.
@@ -339,6 +345,7 @@ pub enum Popup {
     Appearance,
     /// With what has been typed.
     Search(String),
+    Select(List),
 }
 
 struct Builder {

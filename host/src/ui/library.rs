@@ -44,7 +44,6 @@ fn grid(b: &mut Builder, v: &View) {
     let lib = &v.library;
     let g = &lib.grid;
     let s = &v.settings;
-    let lang = s.language;
 
     let add = format!("+ {}", b.t("Thêm…", "Add…"));
     b.button(LEFT, 145, 102, add, true, Cmd::Library(Add));
@@ -79,21 +78,8 @@ fn grid(b: &mut Builder, v: &View) {
     if clear {
         b.button(LEFT + 421, 145, 41, "×".into(), false, Cmd::Library(Clear));
     }
-    for (x, w, text, action) in [
-        (470, 112, filter_name(g.filter, lang), Filters),
-        (590, 130, density_name(g.density, lang), Densities),
-    ] {
-        b.push(
-            LEFT + x,
-            145,
-            w,
-            41,
-            Kind::Dropdown,
-            text.into(),
-            String::new(),
-            Some(Cmd::Library(action)),
-        );
-    }
+    select::field(b, v, List::Filter, Rect { x: LEFT + 470, y: 145, w: 112, h: 41 });
+    select::field(b, v, List::Density, Rect { x: LEFT + 590, y: 145, w: 130, h: 41 });
 
     let cols = g.columns() as i32;
     let w = (BODY + 10) / cols - 10;

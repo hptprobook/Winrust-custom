@@ -336,7 +336,7 @@ fn the_canvas_page_fits_while_off_locked_and_editing() {
         view.canvas = Status { displays: vec!["x".into(); 3], running: true, layout, ..Default::default() };
         check(&page_items(&view, Page::Canvas), WIDTH, HEIGHT, "locked");
         assert!(has(&view, Action::Lock) && has(&view, Action::AddApp) && has(&view, Action::Scene(Scene::Music)));
-        assert!(!has(&view, Action::Add(Widget::Clock)));
+        assert!(has(&view, Action::Gallery) && has(&view, Action::Auto) && !has(&view, Action::Tidy));
 
         view.canvas.layout.locked = false;
         view.canvas.can_undo = true;
@@ -348,6 +348,77 @@ fn the_canvas_page_fits_while_off_locked_and_editing() {
         }
         view.canvas.selected = view.canvas.layout.items().iter().position(|i| i.widget == Widget::Notes);
         check(&page_items(&view, Page::Canvas), WIDTH, HEIGHT, "editing");
-        assert!(has(&view, Action::Size) && has(&view, Action::OpenNotes) && has(&view, Action::Layers(1)));
+        assert!(has(&view, Action::Size) && has(&view, Action::OpenNotes) && has(&view, Action::Layers(1)) && has(&view, Action::Tidy));
     }
+}
+
+/// The page and view each list is on.
+fn with_list(list: List, language: Lang) -> (View, Page) {
+    let mut view = View { popup: Popup::Select(list), ..Default::default() };
+    view.settings.language = language;
+    view.library.count = 12;
+    view.library.total = 12;
+    view.library.cards = (0..6).map(|i| (i, format!("D:/{i}.png"), false, true)).collect();
+    let page = match list {
+        List::Layout | List::Layer => Page::Wallpaper,
+        List::Filter | List::Density => Page::Library,
+    };
+    (view, page)
+}
+
+const LISTS: [List; 4] = [List::Layout, List::Layer, List::Filter, List::Density];
+
+#[test]
+fn an_open_list_sits_under_its_field_and_marks_the_value_in_use() {
+    for language in [Lang::Vi, Lang::En] {
+        for list in LISTS {
+            let (view, page) = with_list(list, language);
+            let items = page_items(&view, page);
+            let field = items.iter().find(|i| i.cmd == Some(Cmd::List(list))).unwrap();
+            assert_eq!(field.kind, Kind::Dropdown { open: true });
+            let rows = &items[layer_start(&items)..];
+            check(rows, WIDTH, HEIGHT, &format!("{list:?}"));
+            assert!(rows[0].rect.y > field.rect.y + field.rect.h, "{list:?}");
+            let chosen: Vec<&str> = rows.iter().filter(|i| i.kind == Kind::Option { on: true }).map(|i| i.text.as_str()).collect();
+            assert_eq!(chosen, [field.text.as_str()], "{list:?}");
+            assert!(rows.len() >= 3 && rows[1..].iter().all(|i| matches!(i.kind, Kind::Option { .. }) && i.cmd.is_some()));
+        }
+    }
+}
+
+#[test]
+fn the_options_of_a_list_lie_over_the_page() {
+    for list in LISTS {
+        let (view, page) = with_list(list, Lang::Vi);
+        let items = page_items(&view, page);
+        let start = layer_start(&items);
+        for (i, row) in items.iter().enumerate().skip(start + 1) {
+            let (x, y) = (row.rect.x + row.rect.w / 2, row.rect.y + row.rect.h / 2);
+            assert_eq!(hit(&items, x, y), Some(i));
+            assert!(!leaves(&items, &view.popup, x, y));
+        }
+        // a press elsewhere only closes it; on its field it closes it through the field's own command
+        assert!(leaves(&items, &view.popup, 500, 700));
+        let field = items.iter().position(|i| i.cmd == Some(Cmd::List(list))).unwrap();
+        let r = items[field].rect;
+        assert_eq!(hit(&items, r.x + 4, r.y + 4), Some(field));
+        assert!(!leaves(&items, &view.popup, r.x + 4, r.y + 4));
+    }
+}
+
+#[test]
+fn a_field_under_another_popup_cannot_be_pressed() {
+    let (mut view, page) = with_list(List::Filter, Lang::Vi);
+    // the appearance box covers the library's lists
+    view.popup = Popup::Appearance;
+    let items = page_items(&view, page);
+    let field = items.iter().find(|i| i.cmd == Some(Cmd::List(List::Filter))).unwrap().rect;
+    let found = hit(&items, field.x + 60, field.y + 4);
+    assert_ne!(found.and_then(|i| items[i].cmd), Some(Cmd::List(List::Filter)));
+}
+
+#[test]
+fn a_list_whose_field_is_not_shown_draws_nothing() {
+    let view = View { popup: Popup::Select(List::Density), ..Default::default() };
+    assert!(!page_items(&view, Page::Overview).iter().any(|i| matches!(i.kind, Kind::Popup | Kind::Option { .. })));
 }

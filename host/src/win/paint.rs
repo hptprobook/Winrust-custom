@@ -486,11 +486,21 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                 Kind::Heading => canvas.text(r, &item.text, if r.h >= 26 { 18.0 } else { 15.0 }, true, false, text),
                 Kind::Text => canvas.text(r, &item.text, 13.5, false, false, dim),
                 Kind::Warning => canvas.text(r, &item.text, 13.5, true, false, argb(c.accent, 255)),
-                Kind::Dropdown => {
+                Kind::Dropdown { open } => {
                     canvas.fill(r, 7, card);
-                    canvas.stroke(r, 7, argb(c.line, 255), 1.0);
+                    canvas.stroke(r, 7, argb(if open || hovered { c.accent } else { c.line }, 255), 1.0);
                     canvas.text(inner(12, 0, r.w - 40, r.h), &item.text, 14.0, false, false, if item.cmd.is_some() { text } else { dim });
                     canvas.chevron(r.x + r.w - 18, r.y + r.h / 2, dim);
+                }
+                Kind::Option { on } => {
+                    if on || hovered {
+                        canvas.fill(r, 8, argb(if hovered { c.hover } else { c.active }, surface));
+                    }
+                    canvas.text(inner(14, 0, r.w - 46, r.h), &item.text, 14.0, on, false, text);
+                    if on {
+                        let (x, y) = ((r.x + r.w - 25) as f32, (r.y + r.h / 2) as f32);
+                        canvas.line(&[(x, y), (x + 4.0, y + 4.0), (x + 11.0, y - 4.0)], argb(c.accent, 255), 2.0);
+                    }
                 }
                 Kind::Link => {
                     if hovered {

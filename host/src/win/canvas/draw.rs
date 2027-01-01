@@ -2,7 +2,10 @@
 //! window's per-pixel-alpha content.
 
 use super::super::sys::wide;
-use std::{path::PathBuf, ptr::null_mut};
+use std::{
+    path::{Path, PathBuf},
+    ptr::null_mut,
+};
 use winapril::{
     canvas::view::{Align, Picture, Shape},
     ui::Rect,
@@ -14,6 +17,8 @@ use windows_sys::Win32::{
 };
 
 const PARGB: i32 = 0x000E_200B;
+/// Pictures kept: the album, the photo frame and one spare.
+const PICTURES: usize = 3;
 
 pub struct Surface {
     dc: HDC,
@@ -21,8 +26,8 @@ pub struct Surface {
     old: HGDIOBJ,
     bits: *mut core::ffi::c_void,
     size: (i32, i32),
-    /// The one album picture on screen. Null = it cannot be read.
-    art: Option<(PathBuf, *mut GpImage)>,
+    /// The pictures on screen, each already cut down to its place. Null = the file cannot be read.
+    pictures: Vec<(PathBuf, (i32, i32), *mut GpImage)>,
 }
 
 impl Surface {
@@ -40,7 +45,7 @@ impl Surface {
                 return None;
             }
             let old = SelectObject(dc, bitmap);
-            Some(Surface { dc, bitmap, old, bits, size: (width, height), art: None })
+            Some(Surface { dc, bitmap, old, bits, size: (width, height), pictures: Vec::new() })
         }
     }
 
@@ -83,9 +88,16 @@ impl Surface {
                     GdipDeletePen(pen);
                     GdipDeletePath(path);
                 }
-                Shape::Text { rect, text, size, bold, struck, align, color } => {
+                Shape::Text { rect, text, size, bold, struck, mono, align, color } => {
                     let (mut family, mut font, mut format, mut brush) = (null_mut(), null_mut(), null_mut(), null_mut());
-                    GdipCreateFontFamilyFromName(wide("Segoe UI").as_ptr(), null_mut(), &mut family);
+                    // Cascadia comes with Windows 11, Consolas with every Windows
+                    let names: &[&str] = if *mono { &["Cascadia Mono", "Consolas"] } else { &["Segoe UI"] };
+                    for name in names {
+                        GdipCreateFontFamilyFromName(wide(name).as_ptr(), null_mut(), &mut family);
+                        if !family.is_null() {
+                            break;
+                        }
+                    }
                     if family.is_null() {
                         GdipGetGenericFontFamilySansSerif(&mut family);
                     }
@@ -108,15 +120,29 @@ impl Surface {
                     GdipDeleteFont(font);
                     GdipDeleteFontFamily(family);
                 }
-                Shape::Polygon { points, color } => {
-                    let points: Vec<Point> = points.iter().map(|&(x, y)| Point { X: x, Y: y }).collect();
+                Shape::Polygon { points, color, alpha } => {
+                    let points = corners(points);
                     let mut brush = null_mut();
-                    GdipCreateSolidFill(argb(*color, 255), &mut brush);
+                    GdipCreateSolidFill(argb(*color, *alpha), &mut brush);
                     GdipFillPolygonI(g, brush.cast(), points.as_ptr(), points.len() as i32, FillModeAlternate);
                     GdipDeleteBrush(brush.cast());
                 }
+                Shape::Line { points, color, width } => {
+                    let points = corners(points);
+                    let mut pen = null_mut();
+                    GdipCreatePen1(argb(*color, 255), *width, UnitPixel, &mut pen);
+                    GdipSetPenLineJoin(pen, LineJoinRound);
+                    GdipDrawLinesI(g, pen, points.as_ptr(), points.len() as i32);
+                    GdipDeletePen(pen);
+                }
+                Shape::Arc { rect, start, sweep, color, width } => {
+                    let mut pen = null_mut();
+                    GdipCreatePen1(argb(*color, 255), *width, UnitPixel, &mut pen);
+                    GdipDrawArc(g, pen, rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32, *start, *sweep);
+                    GdipDeletePen(pen);
+                }
                 Shape::Picture { rect, path, radius } => {
-                    let picture = self.art(path);
+                    let picture = self.picture(path, (rect.w, rect.h));
                     if picture.is_null() {
                         return;
                     }
@@ -125,10 +151,9 @@ impl Surface {
                     GdipGetImageHeight(picture, &mut h);
                     let clip = rounded(*rect, *radius);
                     GdipSetClipPath(g, clip, CombineModeReplace);
-                    // the middle square of the picture
-                    let side = w.min(h) as i32;
-                    let (x, y) = ((w as i32 - side) / 2, (h as i32 - side) / 2);
-                    GdipDrawImageRectRectI(g, picture, rect.x, rect.y, rect.w, rect.h, x, y, side, side, UnitPixel, null_mut(), 0, null_mut());
+                    // the middle of the picture, in the shape of its place
+                    let (x, y) = ((w as i32 - rect.w) / 2, (h as i32 - rect.h) / 2);
+                    GdipDrawImageRectRectI(g, picture, rect.x, rect.y, rect.w, rect.h, x, y, rect.w, rect.h, UnitPixel, null_mut(), 0, null_mut());
                     GdipResetClip(g);
                     GdipDeletePath(clip);
                 }
@@ -136,33 +161,83 @@ impl Surface {
         }
     }
 
-    unsafe fn art(&mut self, path: &PathBuf) -> *mut GpImage {
-        if let Some((held, picture)) = &self.art
-            && held == path
-        {
-            return *picture;
+    unsafe fn picture(&mut self, path: &Path, size: (i32, i32)) -> *mut GpImage {
+        if let Some(held) = self.pictures.iter().find(|p| p.0 == path && p.1 == size) {
+            return held.2;
         }
-        self.forget();
-        let mut picture = null_mut();
-        if unsafe { GdipLoadImageFromFile(wide(path).as_ptr(), &mut picture) } != 0 {
-            picture = null_mut();
+        while self.pictures.len() >= PICTURES {
+            release(self.pictures.remove(0).2);
         }
-        self.art = Some((path.clone(), picture));
+        let picture = unsafe { load(path, size) };
+        self.pictures.push((path.to_path_buf(), size, picture));
         picture
     }
 
-    fn forget(&mut self) {
-        if let Some((_, picture)) = self.art.take()
-            && !picture.is_null()
-        {
-            unsafe { GdipDisposeImage(picture) };
+}
+
+fn corners(points: &[(i32, i32)]) -> Vec<Point> {
+    points.iter().map(|&(x, y)| Point { X: x, Y: y }).collect()
+}
+
+fn release(picture: *mut GpImage) {
+    if !picture.is_null() {
+        unsafe { GdipDisposeImage(picture) };
+    }
+}
+
+/// The file scaled so that it just covers `size`. A copy, so the file is not held open and a large photo
+/// is not scaled again on every frame.
+unsafe fn load(path: &Path, size: (i32, i32)) -> *mut GpImage {
+    unsafe {
+        let mut whole = null_mut();
+        if GdipLoadImageFromFile(wide(path).as_ptr(), &mut whole) != 0 {
+            return null_mut();
         }
+        turn(whole);
+        let (mut w, mut h) = (0, 0);
+        GdipGetImageWidth(whole, &mut w);
+        GdipGetImageHeight(whole, &mut h);
+        let mut small = null_mut();
+        if w > 0 && h > 0 {
+            let scale = (size.0 as f32 / w as f32).max(size.1 as f32 / h as f32);
+            let (sw, sh) = ((w as f32 * scale).ceil() as u32, (h as f32 * scale).ceil() as u32);
+            if GdipGetImageThumbnail(whole, sw.max(1), sh.max(1), &mut small, 0, null_mut()) != 0 {
+                small = null_mut();
+            }
+        }
+        GdipDisposeImage(whole);
+        small
+    }
+}
+
+/// Phones store a photo lying down and note which way is up.
+unsafe fn turn(picture: *mut GpImage) {
+    const ORIENTATION: u32 = 0x0112;
+    unsafe {
+        let mut size = 0;
+        if GdipGetPropertyItemSize(picture, ORIENTATION, &mut size) != 0 || (size as usize) < size_of::<PropertyItem>() {
+            return;
+        }
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let item = buffer.as_mut_ptr().cast::<PropertyItem>();
+        if GdipGetPropertyItem(picture, ORIENTATION, size, item) != 0 || (*item).value.is_null() {
+            return;
+        }
+        let way = match (*item).value.cast::<u16>().read_unaligned() {
+            3 => Rotate180FlipNone,
+            6 => Rotate90FlipNone,
+            8 => Rotate270FlipNone,
+            _ => return,
+        };
+        GdipImageRotateFlip(picture, way);
     }
 }
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        self.forget();
+        for (_, _, picture) in self.pictures.drain(..) {
+            release(picture);
+        }
         unsafe {
             SelectObject(self.dc, self.old);
             DeleteObject(self.bitmap);

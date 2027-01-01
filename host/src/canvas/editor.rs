@@ -1,9 +1,11 @@
 //! Changes to a layout: pointer gestures, the properties in the control panel, undo and redo.
 
-use super::{Item, Layout, Scene, Stage, Widget};
+use super::{ACCENTS, Item, Layout, STAGE, Scene, Stage, Theme, Widget, arrange};
 use std::collections::BTreeMap;
 
-const GRID: f32 = 16.0;
+const GRID: f32 = 8.0;
+const MAX_ITEMS: usize = 40;
+const QUERY: usize = 24;
 /// How close to the middle of the design a widget is pulled onto it.
 const NEAR: f32 = 14.0;
 const HISTORY: usize = 50;
@@ -31,6 +33,8 @@ pub struct Editor {
     pub selected: Option<usize>,
     /// Shown while a widget is on the vertical or horizontal middle.
     pub guides: (bool, bool),
+    /// The open gallery and what was typed in its search box.
+    pub gallery: Option<String>,
     gesture: Option<(Gesture, Vec<Item>)>,
     undo: BTreeMap<Scene, Vec<Vec<Item>>>,
     redo: BTreeMap<Scene, Vec<Vec<Item>>>,
@@ -60,6 +64,7 @@ impl Editor {
 
     fn deselect(&mut self) {
         (self.selected, self.gesture, self.last, self.guides) = (None, None, None, (false, false));
+        self.gallery = None;
     }
 
     pub fn scene(&mut self, scene: Scene) {
@@ -70,6 +75,29 @@ impl Editor {
     pub fn lock(&mut self, locked: bool) {
         self.deselect();
         self.layout.locked = locked;
+    }
+
+    /// The colours are not part of the undo history.
+    pub fn theme(&mut self, theme: Theme) {
+        self.layout.theme = theme;
+    }
+
+    /// Opens the gallery, unlocking the layout first, or closes it.
+    pub fn gallery(&mut self, open: bool) {
+        if open {
+            self.lock(false);
+        }
+        self.gallery = open.then(String::new);
+    }
+
+    /// A key typed while the gallery is open. Backspace removes the last letter.
+    pub fn typed(&mut self, letter: char) {
+        let Some(query) = &mut self.gallery else { return };
+        if letter == '\u{8}' {
+            query.pop();
+        } else if !letter.is_control() && query.chars().count() < QUERY {
+            query.push(letter);
+        }
     }
 
     pub fn select(&mut self, index: Option<usize>) {
@@ -129,7 +157,9 @@ impl Editor {
         let (w, h) = start.widget.size();
         let Some(item) = self.layout.items_mut().get_mut(index) else { return };
         if resize {
-            item.size = ((start.size + (dx / w + dy / h) / 2.0) * 100.0).round().clamp(50.0, 180.0) / 100.0;
+            // the width lands on the grid
+            let wide = ((start.size + (dx / w + dy / h) / 2.0) * w / GRID).round() * GRID;
+            item.size = (wide / w).clamp(0.5, 1.8);
             return;
         }
         if dx.abs() < 2.0 && dy.abs() < 2.0 && (item.x, item.y) == (start.x, start.y) {
@@ -138,12 +168,12 @@ impl Editor {
         let (w, h) = (w * start.size, h * start.size);
         let mut x = ((start.x + dx) / GRID).round() * GRID;
         let mut y = ((start.y + dy) / GRID).round() * GRID;
-        let guides = ((x + w / 2.0 - super::STAGE.0 / 2.0).abs() < NEAR, (y + h / 2.0 - super::STAGE.1 / 2.0).abs() < NEAR);
+        let guides = ((x + w / 2.0 - STAGE.0 / 2.0).abs() < NEAR, (y + h / 2.0 - STAGE.1 / 2.0).abs() < NEAR);
         if guides.0 {
-            x = (super::STAGE.0 - w) / 2.0;
+            x = (STAGE.0 - w) / 2.0;
         }
         if guides.1 {
-            y = (super::STAGE.1 - h) / 2.0;
+            y = (STAGE.1 - h) / 2.0;
         }
         (item.x, item.y) = stage.clamp(x, y, w, h);
         self.guides = guides;
@@ -169,16 +199,42 @@ impl Editor {
         });
     }
 
+    /// Puts a widget in a free spot, smaller if need be, and in the middle when the board is full.
     pub fn add(&mut self, widget: Widget) {
-        if self.layout.locked || self.layout.items().len() >= 40 {
+        if self.layout.locked || self.layout.items().len() >= MAX_ITEMS {
             return;
         }
         let (w, h) = widget.size();
-        let centred = |full: f32, size: f32| ((full - size) / 2.0 / GRID).round() * GRID;
-        let mut item = Item::new(self.layout.scene, widget, centred(super::STAGE.0, w), centred(super::STAGE.1, h));
-        item.background = 70;
+        let taken: Vec<arrange::Place> = self
+            .layout
+            .items()
+            .iter()
+            .filter(|i| !i.hidden)
+            .map(|i| (i.x, i.y, i.widget.size().0 * i.size, i.widget.size().1 * i.size))
+            .collect();
+        let middle = |full: f32, size: f32| ((full - size) / 2.0 / GRID).round() * GRID;
+        let (x, y, size) = [1.0, 0.7]
+            .into_iter()
+            .find_map(|size| arrange::free(w * size, h * size, &taken).map(|(x, y)| (x, y, size)))
+            .unwrap_or((middle(STAGE.0, w), middle(STAGE.1, h), 1.0));
+        let mut item = Item::new(self.layout.scene, widget, x, y);
+        (item.size, item.color) = (size, (self.layout.items().len() % usize::from(ACCENTS)) as u8);
         self.change(None, |items| items.push(item));
+        self.gallery = None;
         self.selected = Some(self.layout.items().len() - 1);
+    }
+
+    /// Every shown widget at one size, none over another. Hidden ones stay where they are.
+    pub fn tidy(&mut self) {
+        let shown: Vec<usize> = (0..self.layout.items().len()).filter(|&i| !self.layout.items()[i].hidden).collect();
+        let sizes: Vec<(f32, f32)> = shown.iter().map(|&i| self.layout.items()[i].widget.size()).collect();
+        let Some((scale, places)) = arrange::pack(&sizes) else { return };
+        self.change(None, |items| {
+            for (&i, &(x, y)) in shown.iter().zip(&places) {
+                (items[i].x, items[i].y, items[i].size) = (x, y, scale);
+            }
+        });
+        self.last = None;
     }
 
     pub fn delete(&mut self) {
@@ -198,6 +254,12 @@ impl Editor {
         self.change_selected(Some(Step::Size), |i| i.size = f32::from(percent.clamp(50, 180)) / 100.0);
     }
 
+    /// One of the sizes of the toolbar: a step of its own, unlike the slider.
+    pub fn preset(&mut self, percent: u8) {
+        self.change_selected(None, |i| i.size = f32::from(percent.clamp(50, 180)) / 100.0);
+        self.last = None;
+    }
+
     pub fn background(&mut self, percent: u8) {
         self.change_selected(Some(Step::Background), |i| i.background = percent.min(100));
     }
@@ -207,7 +269,7 @@ impl Editor {
     }
 
     pub fn color(&mut self, color: u8) {
-        self.change_selected(None, |i| i.color = color.min(super::COLORS.len() as u8 - 1));
+        self.change_selected(None, |i| i.color = color.min(ACCENTS - 1));
     }
 
     pub fn show_hide(&mut self, index: usize) {

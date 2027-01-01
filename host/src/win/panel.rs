@@ -9,7 +9,7 @@ use winapril::{
     settings::Background,
     displays::Layout,
     theme::{Colors, Surface},
-    ui::{self, wallpaper::{layer_name, layout_name}, Cmd, Item, Kind, Page, Popup, Rect, Target, View},
+    ui::{self, Cmd, Item, Kind, Page, Popup, Rect, Target, View},
 };
 use std::{cell::RefCell, path::PathBuf, ptr::null_mut};
 use windows_sys::Win32::{
@@ -384,17 +384,46 @@ impl Window {
         }
     }
 
-    /// Where the topmost popup's items start; 0 without one.
     fn layer_start(&self) -> usize {
-        self.items.iter().rposition(|i| i.kind == Kind::Popup).unwrap_or(0)
+        ui::layer_start(&self.items)
+    }
+
+    fn focus_on(&mut self, cmd: Cmd) {
+        self.focus = self.items.iter().position(|i| i.cmd == Some(cmd));
+        self.refresh();
+    }
+
+    /// Closes the popup; an open list gives the keys back to its field.
+    fn close_popup(&mut self) {
+        let list = match self.popup {
+            Popup::Select(list) if self.focus.is_some() => Some(list),
+            _ => None,
+        };
+        (self.popup, self.focus) = (Popup::None, None);
+        self.refresh();
+        if let Some(list) = list {
+            self.focus_on(Cmd::List(list));
+        }
+    }
+
+    /// Opens a list, or closes it when it is open.
+    fn toggle_list(&mut self, list: ui::List) {
+        let keys = self.focus.is_some();
+        if self.popup == Popup::Select(list) {
+            return self.close_popup();
+        }
+        (self.popup, self.focus) = (Popup::Select(list), None);
+        self.refresh();
+        // opened with the keys: they start on the value in use
+        if keys {
+            self.focus = self.items.iter().position(|i| matches!(i.kind, Kind::Option { on: true }));
+            self.refresh();
+        }
     }
 
     /// A press that leaves the popup: closes it and does nothing else.
     fn dismiss(&mut self, x: i32, y: i32) -> bool {
-        let start = self.layer_start();
-        let inside = |i: &Item| i.rect.contains(x, y);
-        let opener = |i: &Item| matches!(i.kind, Kind::Search { .. } | Kind::Appearance) && inside(i);
-        if self.popup == Popup::None || self.items.get(start).is_some_and(inside) || self.items.iter().any(opener) {
+        if !ui::leaves(&self.items, &self.popup, x, y) {
             return false;
         }
         self.popup = Popup::None;
@@ -440,10 +469,7 @@ impl Window {
     }
 
     fn at(&self, x: i32, y: i32) -> Option<usize> {
-        let start = self.layer_start();
-        let found = self.items.iter().skip(start).position(|i| i.cmd.is_some() && i.rect.contains(x, y));
-        // the box that opened a popup stays usable beside it
-        found.map(|i| i + start).or_else(|| self.items.iter().position(|i| matches!(i.kind, Kind::Search { .. } | Kind::Appearance) && i.rect.contains(x, y)))
+        ui::hit(&self.items, x, y)
     }
 
     /// Which background a file dropped on a display becomes.
@@ -558,16 +584,25 @@ impl Window {
     fn standard_key(&mut self,vk:u16,shift:bool,targets:Vec<usize>,now:Option<usize>)->Option<(Cmd,Option<u8>)>{
         match vk {
             VK_ESCAPE if self.popup != Popup::None => {
-                (self.popup, self.focus) = (Popup::None, None);
-                self.refresh();
+                // Escape is a key: the list's field takes the focus even when a press opened the list
+                let list = match self.popup {
+                    Popup::Select(list) => Some(list),
+                    _ => None,
+                };
+                self.close_popup();
+                if let Some(list) = list {
+                    self.focus_on(Cmd::List(list));
+                }
             }
             VK_ESCAPE => return Some((Cmd::Close, None)),
             VK_TAB | VK_UP | VK_DOWN if !targets.is_empty() => {
                 if self.page==Page::Library && self.state.view.library.grid.editing {super::library::change(Action::Scroll(0));}
                 let back = vk == VK_UP || (vk == VK_TAB && shift);
+                // in an open list the keys start from the value in use
+                let chosen = targets.iter().position(|&i| matches!(self.items[i].kind, Kind::Option { on: true }));
                 let next = match (now, back) {
-                    (None, false) => 0,
-                    (None, true) => targets.len() - 1,
+                    (None, false) => chosen.unwrap_or(0),
+                    (None, true) => chosen.unwrap_or(targets.len() - 1),
                     (Some(i), false) => (i + 1) % targets.len(),
                     (Some(i), true) => (i + targets.len() - 1) % targets.len(),
                 };
@@ -636,12 +671,10 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
         stop_recording(hwnd);
     }
     // the appearance box stays while a colour or mode is tried
-    if !matches!(cmd, Cmd::Search | Cmd::Appearance | Cmd::Accent(_) | Cmd::Mode) {
+    if !matches!(cmd, Cmd::Search | Cmd::Appearance | Cmd::Accent(_) | Cmd::Mode | Cmd::List(_)) {
         on(hwnd, |w| {
             if w.popup != Popup::None {
-                w.popup = Popup::None;
-                w.focus = None;
-                w.refresh();
+                w.close_popup();
             }
         });
     }
@@ -654,16 +687,6 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
             // the new file has no card to go back to
             on(hwnd,|w| {w.library_origin=None;w.focus=None;});
             super::command(cmd,None);
-        }
-        Cmd::Library(list @ (Action::Filters|Action::Densities)) => {
-            if let Some(lang) = on(hwnd, |w| w.state.view.settings.language) {
-                let filters = list == Action::Filters;
-                let labels = if filters { [0, 1, 2].map(|f| ui::filter_name(f, lang)) } else { ui::DENSITIES.map(|d| ui::density_name(d, lang)) };
-                if let Some(choice) = sys::menu(hwnd, &labels) {
-                    let action = if filters { Action::Filter(choice) } else { Action::Density(ui::DENSITIES[choice]) };
-                    super::command(Cmd::Library(action), None);
-                }
-            }
         }
         Cmd::Library(Action::Back|Action::Remove|Action::Cancel) => {
             super::command(cmd,None);
@@ -725,25 +748,14 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
             }
             super::refresh();
         }
-        // menus run with the window released: their message loop redraws it
-        Cmd::LayerMenu => {
-            if let Some(lang) = on(hwnd, |w| w.state.view.settings.language) {
-                let labels = [Target::Windows, Target::WinApril].map(|t| layer_name(t, lang));
-                if let Some(choice) = sys::menu(hwnd, &labels) {
-                    on(hwnd, |w| {
-                        w.layer = [Target::Windows, Target::WinApril][choice];
-                        w.refresh();
-                    });
-                }
-            }
+        Cmd::List(list) => {
+            on(hwnd, |w| w.toggle_list(list));
         }
-        Cmd::LayoutMenu => {
-            if let Some(lang) = on(hwnd, |w| w.state.view.settings.language) {
-                let layouts = [Layout::Each, Layout::Sync, Layout::Span];
-                if let Some(choice) = sys::menu(hwnd, &layouts.map(|l| layout_name(l, lang))) {
-                    super::command(Cmd::Layout(layouts[choice]), None);
-                }
-            }
+        Cmd::Layer(layer) => {
+            on(hwnd, |w| {
+                w.layer = layer;
+                w.refresh();
+            });
         }
         Cmd::Minimize => unsafe {
             ShowWindow(hwnd, SW_MINIMIZE);
@@ -979,6 +991,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_CLOSE => close(hwnd),
             WM_ACTIVATE if wp & 0xFFFF == 0 => {
                 stop_recording(hwnd);
+                // an open list closes with the window, as a menu does
+                on(hwnd, |w| {
+                    if matches!(w.popup, Popup::Select(_)) {
+                        (w.popup, w.focus) = (Popup::None, None);
+                        w.refresh();
+                    }
+                });
                 if on(hwnd, |w| w.tray) == Some(true) {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }

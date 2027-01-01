@@ -528,6 +528,7 @@ fn sync_canvas() {
             lang: s.settings.language,
             folder: s.paths.data.clone(),
             batteries,
+            wallpaper_paused: s.settings.paused,
         }
     }) else {
         return;
@@ -875,7 +876,7 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
         },
         // handled by the window itself
         Cmd::Go(_) | Cmd::Minimize | Cmd::Close | Cmd::EditKey(_) | Cmd::Search | Cmd::Appearance | Cmd::GlassView(_) => {}
-        Cmd::Wallpaper(_) | Cmd::LayerMenu | Cmd::LayoutMenu | Cmd::Pick(_) | Cmd::ApplyPick | Cmd::CancelPick => {}
+        Cmd::Wallpaper(_) | Cmd::List(_) | Cmd::Layer(_) | Cmd::Pick(_) | Cmd::ApplyPick | Cmd::CancelPick => {}
     }
 }
 

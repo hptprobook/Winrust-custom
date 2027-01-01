@@ -150,7 +150,9 @@ pub(super) unsafe fn on_taskbar_shown(w: HWND, bar: HWND) -> bool {
     let n = GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
     if !is_replaced_taskbar_class(&String::from_utf16_lossy(&cls[..n])) || !ours_to_hide().contains(&w) { return false; }
     sync_cache_identity();
-    if IsWindowVisible(w) == 0 { true } else { submit_async_rehide(w, bar, now_ms()).unwrap_or(true) }
+    if IsWindowVisible(w) == 0 { return true; }
+    crate::blink::count(crate::blink::Blink::ExplorerShown);
+    submit_async_rehide(w, bar, now_ms()).unwrap_or(true)
 }
 
 pub(super) unsafe fn set_state(hwnd: HWND, state: usize) {
@@ -258,6 +260,7 @@ pub(super) unsafe fn restore_taskbar() {
 unsafe fn run_hide_if_shown(allow_exhausted: bool) {
     let closing = CLOSING.load(Relaxed) || RESTORING.get();
     if closing { return; }
+    if ours_to_hide().into_iter().any(|t| IsWindowVisible(t) != 0) { crate::blink::count(crate::blink::Blink::ExplorerShown); }
     let has_mode = has_mode_recheck();
     if hide_if_shown_mode(closing, in_win_event(), has_mode, false) == HideIfShownMode::DeferAsync {
         let (bar, now) = (BAR.load(Relaxed) as HWND, now_ms());

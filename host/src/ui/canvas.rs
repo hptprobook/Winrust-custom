@@ -1,7 +1,7 @@
 //! The Canvas page: turning it on, choosing its display and arranging its widgets.
 
 use super::*;
-use crate::canvas::{Action, COLORS, LAYERS, MAX_APPS, Scene, Status, Widget};
+use crate::canvas::{Action, LAYERS, MAX_APPS, Scene, Status, Theme, Widget};
 
 /// A button lower than the usual one. Without a command it shows faded.
 fn small(b: &mut Builder, x: i32, y: i32, w: i32, text: String, primary: bool, action: Option<Action>) {
@@ -30,6 +30,7 @@ pub(super) fn page(b: &mut Builder, v: &View) {
     b.label(LEFT, 207, BODY, Kind::Text, status);
     if c.running {
         bar(b, c);
+        look(b, c);
         if c.layout.locked { content(b, c) } else { editor(b, c) }
     }
 }
@@ -50,37 +51,47 @@ fn bar(b: &mut Builder, c: &Status) {
     small(b, LEFT + 660, 232, 60, "JSON".into(), false, Some(Action::Export));
 }
 
+/// The five colour sets, and whether the scene follows the app in front.
+fn look(b: &mut Builder, c: &Status) {
+    for (i, theme) in Theme::ALL.into_iter().enumerate() {
+        small(b, LEFT + i as i32 * 108, 272, 102, theme.name().into(), theme == c.layout.theme, Some(Action::Theme(theme)));
+    }
+    let text = b.t("Tự đổi cảnh", "Auto scenes");
+    b.push(LEFT + 548, 272, 172, 34, Kind::Switch { on: c.layout.auto }, text, String::new(), Some(Cmd::Canvas(Action::Auto)));
+}
+
 /// While locked: what the widgets show that is the user's own.
 fn content(b: &mut Builder, c: &Status) {
     let text = b.t("Nội dung", "Content");
-    b.label(LEFT, 282, 300, Kind::Field, text);
+    b.label(LEFT, 322, 300, Kind::Field, text);
     let text = b.t("Mở tệp ghi chú", "Open the notes file");
-    small(b, LEFT, 308, 200, text, false, Some(Action::OpenNotes));
+    small(b, LEFT, 348, 200, text, false, Some(Action::OpenNotes));
     let text = b.t("Mở tệp việc hôm nay", "Open the to-do file");
-    small(b, LEFT + 208, 308, 200, text, false, Some(Action::OpenTodo));
+    small(b, LEFT + 208, 348, 200, text, false, Some(Action::OpenTodo));
+    let text = b.t("Thư viện tiện ích", "Widget gallery");
+    small(b, LEFT + 416, 348, 200, text, false, Some(Action::Gallery));
     let text = b.t("Ứng dụng của bạn trong “Mở nhanh”", "Your apps in the launcher");
-    b.label(LEFT, 362, 400, Kind::Field, text);
+    b.label(LEFT, 400, 400, Kind::Field, text);
     for (i, app) in c.layout.apps.iter().take(MAX_APPS).enumerate() {
-        let y = 388 + i as i32 * 38;
+        let y = 426 + i as i32 * 38;
         b.push(LEFT, y + 6, 300, 22, Kind::Text, app.name.clone(), String::new(), None);
         let text = b.t("Bỏ", "Remove");
         small(b, LEFT + 308, y, 100, text, false, Some(Action::RemoveApp(i as u8)));
     }
     if c.layout.apps.len() < MAX_APPS {
         let text = b.t("Thêm ứng dụng…", "Add an app…");
-        small(b, LEFT, 388 + c.layout.apps.len() as i32 * 38, 200, text, false, Some(Action::AddApp));
+        small(b, LEFT, 426 + c.layout.apps.len() as i32 * 38, 200, text, false, Some(Action::AddApp));
     }
 }
 
-/// While unlocked: add widgets, the layer list and the properties of the selected one.
+/// While unlocked: the gallery, auto-arrange, the layer list and the properties of the selected one.
 fn editor(b: &mut Builder, c: &Status) {
-    let text = b.t("Thêm widget", "Add a widget");
-    b.label(LEFT, 276, 300, Kind::Field, text);
-    for (i, widget) in Widget::ALL.into_iter().enumerate() {
-        let (x, y) = (LEFT + (i % 6) as i32 * 121, 302 + (i / 6) as i32 * 38);
-        let text = widget.name(b.lang).to_string();
-        small(b, x, y, 115, text, false, Some(Action::Add(widget)));
-    }
+    let text = b.t("Thư viện tiện ích", "Widget gallery");
+    small(b, LEFT, 322, 200, text, true, Some(Action::Gallery));
+    let text = b.t("Tự sắp xếp", "Auto-arrange");
+    small(b, LEFT + 208, 322, 160, text, false, (!c.layout.items().is_empty()).then_some(Action::Tidy));
+    let text = b.t("Thư viện mở trên màn hình phụ: gõ để tìm.", "The gallery opens on the second display: type to search.");
+    b.push(LEFT + 380, 328, 340, 22, Kind::Text, text, String::new(), None);
     layers(b, c);
     let x = LEFT + 324;
     let Some(item) = c.selected.and_then(|i| c.layout.items().get(i)) else {
@@ -89,7 +100,7 @@ fn editor(b: &mut Builder, c: &Status) {
         return;
     };
     b.push(x, 384, 166, 24, Kind::Heading, item.widget.name(b.lang).into(), String::new(), None);
-    for (i, color) in COLORS.into_iter().enumerate() {
+    for (i, color) in c.layout.theme.palette().accents.into_iter().enumerate() {
         let on = usize::from(item.color) == i;
         let text = format!("#{color:06X}");
         b.push(x + 178 + i as i32 * 36, 380, 32, 32, Kind::Dot { color, on }, text, String::new(), Some(Cmd::Canvas(Action::Color(i as u8))));

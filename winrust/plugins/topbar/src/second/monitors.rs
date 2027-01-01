@@ -2,6 +2,7 @@
 
 use super::*;
 use super::wnd::proc;
+use crate::blink::Blink;
 
 /// The bar's rectangle on the monitor `m` in real pixels: the window is per-monitor aware.
 pub(super) unsafe fn real_bar(m: [i32; 4]) -> [i32; 4] {
@@ -185,7 +186,9 @@ pub(crate) unsafe fn sync() {
         let cur_second: Vec<[i32; 4]> = bars().into_iter().filter(|(w, _)| !is_extra(*w)).map(|b| b.1).collect();
         let cur_extra: Vec<([i32; 4], workarea::Edge)> = bars().into_iter().filter_map(|(w, m)| extra_of(w).map(|p| (m, p.edge))).collect();
         let want_extra_keys: Vec<([i32; 4], workarea::Edge)> = want_extra.iter().map(|p| (main_mon, p.edge)).collect();
+        crate::blink::count(Blink::BarsPlaced);
         if cur_second != want || cur_extra != want_extra_keys {
+            crate::blink::count(Blink::BarsRemade);
             release();
             let hi = GetModuleHandleW(null());
             let class = wide("topbar_second");
@@ -332,6 +335,7 @@ pub(crate) unsafe fn update(main: HWND) {
             let revealed = crate::fullscreen::bar_revealed();
             let fs = covered.contains(&m) && !revealed;
             let show = !fs && KEPT.with_borrow_mut(|k| k.entry(w as isize).or_default().should_show_secondary(!hides || keep.any() || revealed, shown, now, delay));
+            if show != shown { crate::blink::count(if show { Blink::OtherShown } else { Blink::OtherHidden }); }
             if floats {
                 dock_anim::set_target(w, m, show, fs);
             } else if show != shown {

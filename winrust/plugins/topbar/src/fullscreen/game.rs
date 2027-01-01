@@ -137,24 +137,35 @@ pub(crate) unsafe fn grows_back(w: HWND) -> bool {
 }
 
 unsafe fn log(w: HWND, what: &str) {
-    let path = crate::options::appdata_file(LOG);
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
-        let _ = std::fs::rename(&path, path.with_extension("log.old"));
-    }
-    let mut t = zeroed();
-    windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
     let exe = exe_of(w);
     let exe = exe.rsplit('\\').next().filter(|e| !e.is_empty()).unwrap_or("?");
     let mut r: RECT = zeroed();
     GetWindowRect(w, &mut r);
     let mut quns = 0;
     SHQueryUserNotificationState(&mut quns);
-    let line = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} {exe} [{},{},{},{}] style={:08x} zoomed={} quns={quns} exclusive={} | {what}\r\n",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+    append(&format!(
+        "{exe} [{},{},{},{}] style={:08x} zoomed={} quns={quns} exclusive={} | {what}",
         r.left, r.top, r.right, r.bottom,
         GetWindowLongW(w, GWL_STYLE) as u32, (IsZoomed(w) != 0) as u8, cached_exclusive_ownership() as u8,
-    );
+    ));
+}
+
+/// What made a bar blink since the last line, if anything did.
+pub(crate) unsafe fn note_blinks() {
+    if let Some(counts) = crate::blink::take(now_ms()) {
+        let front = GetForegroundWindow();
+        log(front, &counts);
+    }
+}
+
+unsafe fn append(entry: &str) {
+    let path = crate::options::appdata_file(LOG);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
+        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+    }
+    let mut t = zeroed();
+    windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+    let line = format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} {entry}\r\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(line.as_bytes());

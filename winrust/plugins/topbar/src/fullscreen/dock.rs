@@ -191,6 +191,7 @@ pub(crate) unsafe fn fs_update(hwnd: HWND) {
         bar_anim(hwnd);
     }
     if FULLSCREEN.swap(fs, Relaxed) != fs {
+        crate::blink::count(if fs { crate::blink::Blink::MainHidden } else { crate::blink::Blink::MainShown });
         island::wake(); // hides over a fullscreen app, comes back after it
         notify_ui::on_fullscreen(fs);
         if fs {

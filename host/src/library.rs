@@ -163,9 +163,6 @@ pub enum Action {
     Search,
     Clear,
     Type(char),
-    /// Open the type list or the tile size list; `Filter` and `Density` are the choice.
-    Filters,
-    Densities,
     Filter(usize),
     Density(usize),
     Scroll(i32),

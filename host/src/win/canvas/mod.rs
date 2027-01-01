@@ -2,35 +2,46 @@
 //! topmost and never takes the focus, and it stays just above the desktop, under every other window.
 //! While a window is maximized or full screen on that display it is hidden and does nothing but look.
 
+mod app;
 mod draw;
 mod feed;
+mod fps;
+mod photos;
+mod system;
 
 use windows_sys::core::BOOL;
-use super::{Cmd, command, open_panel, sys::wide};
+use super::{Cmd, command, sys::wide};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     ptr::null_mut,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use winapril::{
     canvas::{
-        self, Action, App, Area, Editor, Layout, MAX_APPS, Pomodoro, Stage,
+        self, Action, App, Area, Editor, Layout, MAX_APPS, Pomodoro, Stage, Widget,
+        clock::Stopwatch,
+        detect,
         view::{self, Act, Data, Picture},
     },
-    displays::Monitor,
+    displays::{Monitor, Target},
     text::Lang,
-    ui::{Page, Rect},
+    ui::Rect,
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
-    Storage::FileSystem::GetDiskFreeSpaceExW,
     System::{LibraryLoader::GetModuleHandleW, SystemInformation::*, Threading::*},
     UI::{Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
 
 const CLASS: &str = "WinAprilCanvas";
 const TICK: u32 = 500;
+/// Between two readings of the sound wave, while it is on the screen.
+const WAVE: u32 = 200;
+/// The timers of the window.
+const BEAT: usize = 1;
+const WAVES: usize = 2;
 const FED: u32 = WM_APP + 1;
 /// The classes a desktop window has: Explorer's, and the one of rust-explorer.
 const SHELL: [&str; 2] = ["Progman", "WorkerW"];
@@ -44,6 +55,16 @@ pub struct Config {
     pub folder: PathBuf,
     /// Name, percent, charging.
     pub batteries: Vec<(String, Option<u8>, bool)>,
+    pub wallpaper_paused: bool,
+}
+
+/// A bar of the window being dragged.
+#[derive(Clone, Copy)]
+enum Slide {
+    /// A mixer row and its track.
+    Volume(usize, Rect),
+    /// The opacity of the selected widget, on this track.
+    Opacity(Rect),
 }
 
 struct Board {
@@ -59,12 +80,20 @@ struct Board {
     data: Data,
     feed: feed::Feed,
     pomodoro: Pomodoro,
+    stopwatch: Stopwatch,
+    system: system::System,
+    fps: fps::Counter,
+    auto: detect::Auto,
+    photos: photos::Photos,
+    /// The numbers of the clipboard entries shown.
+    clips: Vec<u64>,
     hidden: bool,
     ticks: u32,
-    /// Idle, kernel and user time at the last reading.
-    cpu: (u64, u64, u64),
-    /// A mixer row being dragged, and its track.
-    volume: Option<(usize, Rect)>,
+    slide: Option<Slide>,
+    /// The timer of the sound wave runs.
+    waving: bool,
+    /// The window that had the keyboard before the editing took it.
+    before: isize,
 }
 
 thread_local! {
@@ -73,6 +102,8 @@ thread_local! {
     static DISPLAY: Cell<Area> = const { Cell::new(Area { left: 0, top: 0, right: 0, bottom: 0 }) };
     /// Which part of the layer list the control panel shows.
     static LAYER_PAGE: Cell<usize> = const { Cell::new(0) };
+    /// The folder dialog of the photo frame is open.
+    static PICKING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// `None` while the window is busy with an outer call, or does not exist.
@@ -114,8 +145,8 @@ pub fn sync(config: Config) {
         if moved {
             b.surface = None; // painting again also moves the window
         }
-        let news = b.data.batteries != config.batteries;
-        b.data.batteries = config.batteries;
+        let news = b.data.batteries != config.batteries || b.data.wallpaper_paused != config.wallpaper_paused;
+        (b.data.batteries, b.data.wallpaper_paused) = (config.batteries, config.wallpaper_paused);
         moved || news
     });
     if changed == Some(true) {
@@ -179,18 +210,25 @@ fn open(config: &Config, monitor: &Monitor, work: RECT) {
         folder: config.folder.clone(),
         surface: None,
         drawn: Picture::default(),
-        data: Data { batteries: config.batteries.clone(), ..Data::default() },
+        data: Data { batteries: config.batteries.clone(), wallpaper_paused: config.wallpaper_paused, ..Data::default() },
         feed,
         pomodoro: Pomodoro::default(),
+        stopwatch: Stopwatch::default(),
+        system: system::System::default(),
+        fps: fps::Counter::default(),
+        auto: detect::Auto::default(),
+        photos: photos::Photos::default(),
+        clips: Vec::new(),
         // shown by the first look at the other windows
         hidden: true,
         ticks: 0,
-        cpu: (0, 0, 0),
-        volume: None,
+        slide: None,
+        waving: false,
+        before: 0,
     };
     board.feed.tell(feed::Tell::Read);
     BOARD.with(|b| *b.borrow_mut() = Some(board));
-    unsafe { SetTimer(hwnd, 1, TICK, None) };
+    unsafe { SetTimer(hwnd, BEAT, TICK, None) };
     tick();
 }
 
@@ -199,62 +237,43 @@ impl Board {
         Stage::new(self.work.right - self.work.left, self.work.bottom - self.work.top)
     }
 
-    /// Fresh data. `slow` also reads what changes seldom.
-    fn read(&mut self, slow: bool) {
+    /// Fresh data of what costs nothing to read.
+    fn read(&mut self) {
         unsafe {
             let mut now: SYSTEMTIME = std::mem::zeroed();
             GetLocalTime(&mut now);
             let d = &mut self.data;
-            (d.hour, d.minute, d.weekday) = (now.wHour as u8, now.wMinute as u8, now.wDayOfWeek as u8);
-            (d.day, d.month, d.year) = (now.wDay as u8, now.wMonth as u8, now.wYear);
-            d.apps = App::launcher(&self.editor.layout.apps, self.lang);
-            d.timer(&self.pomodoro, seconds());
+            (d.hour, d.minute, d.second) = (now.wHour as u8, now.wMinute as u8, now.wSecond as u8);
+            (d.weekday, d.day, d.month, d.year) = (now.wDayOfWeek as u8, now.wDay as u8, now.wMonth as u8, now.wYear);
         }
+        let d = &mut self.data;
+        d.utc = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs() as i64);
+        d.screen = (self.monitor.width, self.monitor.height, self.monitor.hz);
+        d.apps = App::launcher(&self.editor.layout.apps, self.lang);
+        d.timer(&self.pomodoro, &self.stopwatch, seconds());
+        d.photos = !self.editor.layout.photos.is_empty();
+        d.photo = if self.editor.layout.shows(&[Widget::Photo]) {
+            self.photos.step(&self.editor.layout.photos, seconds())
+        } else {
+            None
+        };
+        d.wave = self.feed.wave();
         let sound = self.feed.sound();
-        (self.data.media, self.data.mic_muted) = (sound.media, sound.mic_muted);
+        (d.media, d.mic_muted) = (sound.media, sound.mic_muted);
         // a bar being dragged is ahead of the last reading
-        if self.volume.is_none() {
-            self.data.levels = sound.levels;
+        if !matches!(self.slide, Some(Slide::Volume(..))) {
+            d.levels = sound.levels;
         }
         let downloads = winapril::downloads::view();
         let percent = (downloads.bytes.saturating_mul(100) / downloads.total.max(1)).min(100) as u8;
         use winapril::downloads::Status;
         let mut jobs: Vec<_> = downloads.queue.jobs.iter().filter(|j| matches!(j.status, Status::Running | Status::Queued)).collect();
         jobs.sort_by_key(|j| j.status != Status::Running);
-        self.data.downloads =
-            jobs.iter().map(|j| (j.name.clone(), if j.status == Status::Running { percent } else { 0 })).collect();
-        self.data.speed = downloads.speed;
-        if slow {
-            self.system();
-            self.files();
-        }
+        d.downloads = jobs.iter().map(|j| (j.name.clone(), if j.status == Status::Running { percent } else { 0 })).collect();
+        d.speed = downloads.speed;
     }
 
-    fn system(&mut self) {
-        unsafe {
-            let (mut idle, mut kernel, mut user): (FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
-            if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
-                let value = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
-                let now = (value(idle), value(kernel), value(user));
-                // kernel time includes idle time
-                let all = (now.1 + now.2).saturating_sub(self.cpu.1 + self.cpu.2);
-                let idle = now.0.saturating_sub(self.cpu.0);
-                if self.cpu != (0, 0, 0) && all > 0 {
-                    self.data.cpu = Some((all.saturating_sub(idle) * 100 / all) as u8);
-                }
-                self.cpu = now;
-            }
-            let mut memory: MEMORYSTATUSEX = std::mem::zeroed();
-            memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-            self.data.ram = (GlobalMemoryStatusEx(&mut memory) != 0)
-                .then(|| (memory.ullTotalPhys - memory.ullAvailPhys, memory.ullTotalPhys));
-            let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-            let (mut free, mut all) = (0u64, 0u64);
-            let read = GetDiskFreeSpaceExW(wide(format!("{drive}\\")).as_ptr(), &mut free, &mut all, null_mut());
-            self.data.disk = (read != 0).then(|| (all.saturating_sub(free), all));
-        }
-    }
-
+    /// The text files and the clipboard history.
     fn files(&mut self) {
         let read = |name: &str| {
             let path = self.folder.join(name);
@@ -265,6 +284,56 @@ impl Board {
         let notes = read(canvas::NOTES);
         let notes = notes.trim_start_matches('\u{feff}').lines().filter(|l| !l.trim().is_empty());
         (self.data.todos, self.data.notes) = (todos, notes.take(6).map(str::to_string).collect());
+        self.data.countdown = read(canvas::COUNTDOWN);
+        let clips = self.editor.layout.shows(&[Widget::Clipboard]).then(|| super::clipboard::recent(5)).flatten();
+        self.clips = clips.iter().flatten().map(|c| c.0).collect();
+        self.data.clips = clips.map(|c| c.into_iter().map(|c| c.1).collect());
+    }
+
+    /// Once a second: the machine, the game in front and the scene that fits what is done.
+    fn second(&mut self) {
+        let shows = |widgets: &[Widget]| self.editor.layout.shows(widgets);
+        let need = system::Need {
+            gpu: shows(&[Widget::System]),
+            network: shows(&[Widget::Network]),
+            processes: shows(&[Widget::Processes]),
+            disks: shows(&[Widget::Disks]),
+            recycle: shows(&[Widget::Recycle]),
+            about: shows(&[Widget::PcInfo]),
+        };
+        let measured = shows(&[Widget::Fps]);
+        self.system.read(&mut self.data, need);
+        let front = app::front();
+        let look = detect::Front {
+            exe: &front.exe,
+            fullscreen: front.fullscreen,
+            playing: self.data.media.as_ref().is_some_and(|m| m.playing),
+            idle: app::idle(),
+        };
+        let game = detect::game(&look).then(|| (front.pid, front.exe.clone()));
+        self.data.fps = self.fps.step(measured, game);
+        if self.editor.layout.locked
+            && self.editor.layout.auto
+            && let Some(scene) = self.auto.step(detect::classify(&look), self.editor.layout.scene, unsafe { GetTickCount64() })
+        {
+            self.editor.scene(scene);
+        }
+    }
+
+    /// The sound wave is read more often than the rest, and only while it is on the screen.
+    fn waves(&mut self) {
+        let wanted = !self.hidden && self.editor.layout.shows(&[Widget::Wave]);
+        if wanted == self.waving {
+            return;
+        }
+        self.waving = wanted;
+        unsafe {
+            if wanted {
+                SetTimer(self.hwnd, WAVES, WAVE, None);
+            } else {
+                KillTimer(self.hwnd, WAVES);
+            }
+        }
     }
 
     /// Paints if anything on the window differs from what is there.
@@ -299,7 +368,7 @@ fn seconds() -> u64 {
 fn redraw() {
     with(|b| {
         if !b.hidden {
-            b.read(false);
+            b.read();
             b.paint();
         }
     });
@@ -312,19 +381,23 @@ fn tick() {
     if covered != was_hidden {
         with(|b| {
             b.hidden = covered;
-            b.volume = None;
+            b.slide = None;
             if covered {
-                // nothing is kept for drawing while hidden
+                // nothing is kept for drawing or measuring while hidden
                 if b.editor.end() {
                     b.save();
                 }
                 (b.surface, b.drawn) = (None, Picture::default());
+                b.data.fps = b.fps.step(false, None);
             } else {
-                b.cpu = (0, 0, 0);
+                b.system.restart();
                 b.ticks = 0;
-                b.read(true);
+                b.read();
+                b.files();
+                b.second();
                 b.paint();
             }
+            b.waves();
         });
         unsafe {
             if covered {
@@ -345,9 +418,14 @@ fn tick() {
         b.ticks += 1;
         if b.ticks % 2 == 0 {
             b.feed.tell(feed::Tell::Read);
+            b.second();
         }
-        b.read(b.ticks % 4 == 0);
+        if b.ticks % 4 == 0 {
+            b.files();
+        }
+        b.read();
         b.paint();
+        b.waves();
     });
 }
 
@@ -490,29 +568,84 @@ fn misplaced(hwnd: HWND) -> bool {
 enum After {
     Nothing,
     Host(Cmd),
-    /// The Canvas page of the control panel.
-    Panel,
     Start(String),
+    /// An entry of the clipboard history.
+    Copy(u64),
+    Text(&'static str),
+    PickPhotos,
 }
+
+/// Gives the permission the frame counter needs, for a PowerShell run as administrator.
+const ALLOW_FPS: &str = "Add-LocalGroupMember -SID S-1-5-32-559 -Member $env:USERNAME";
 
 fn open_path(path: &str) {
     let (verb, path) = (wide("open"), wide(path));
     unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), path.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
 }
 
-/// Opens one of the two text files in Notepad, creating it empty the first time.
+/// Opens one of the text files in Notepad, creating it empty the first time.
 fn edit_file(folder: &Path, name: &str) {
     let path = folder.join(name);
     let _ = std::fs::OpenOptions::new().append(true).create(true).open(&path);
     let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
 }
 
+fn pick_photos(lang: Lang) {
+    if PICKING.replace(true) {
+        return;
+    }
+    let title = lang.pick("Chọn thư mục ảnh cho khung ảnh", "Choose a folder for the photo frame");
+    // without an owner: Canvas is under every window, and a dialog of its own would be too
+    let folder = super::sys::pick_folder(null_mut(), title);
+    PICKING.set(false);
+    if let Some(folder) = folder {
+        with(|b| {
+            b.editor.layout.photos = folder;
+            b.save();
+        });
+        redraw();
+    }
+}
+
 fn run(after: After) {
     match after {
         After::Nothing => {}
         After::Host(cmd) => command(cmd, None),
-        After::Panel => open_panel(Some(Page::Canvas)),
         After::Start(path) => open_path(&path),
+        After::Copy(id) => {
+            if let Some((hwnd, lang)) = with(|b| (b.hwnd, b.lang)) {
+                super::clipboard::copy_entry(hwnd, id, lang);
+            }
+        }
+        After::Text(text) => {
+            if let Some(hwnd) = window() {
+                super::clipboard::put_text(hwnd, text);
+            }
+        }
+        After::PickPhotos => {
+            if let Some(lang) = with(|b| b.lang) {
+                pick_photos(lang);
+            }
+        }
+    }
+}
+
+/// While editing, Canvas takes the keyboard for the search box and the arrow keys; locking gives it back.
+fn focus() {
+    let Some((hwnd, hidden, locked, before)) = with(|b| (b.hwnd, b.hidden, b.editor.layout.locked, b.before)) else { return };
+    // a window that is not shown must not take the keyboard
+    if hidden {
+        return;
+    }
+    unsafe {
+        let front = GetForegroundWindow();
+        if !locked && front != hwnd {
+            with(|b| b.before = front as isize);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+        } else if locked && front == hwnd && IsWindow(before as HWND) != 0 {
+            SetForegroundWindow(before as HWND);
+        }
     }
 }
 
@@ -523,45 +656,48 @@ impl Board {
     }
 
     fn slide(&mut self, x: i32) {
-        let Some((row, track)) = self.volume else { return };
+        let Some(slide) = self.slide else { return };
+        let (Slide::Volume(_, track) | Slide::Opacity(track)) = slide;
         let percent = ((x - track.x) * 100 / track.w.max(1)).clamp(0, 100) as u8;
-        let Some(name) = self.level(row) else { return };
-        let Some(level) = self.data.levels.get_mut(row) else { return };
-        if level.volume != percent || level.muted {
-            (level.volume, level.muted) = (percent, false);
-            self.feed.tell(feed::Tell::Volume(name, percent));
-            self.paint();
+        match slide {
+            Slide::Opacity(_) => self.editor.background(percent),
+            Slide::Volume(row, _) => {
+                let Some(name) = self.level(row) else { return };
+                let Some(level) = self.data.levels.get_mut(row) else { return };
+                if level.volume == percent && !level.muted {
+                    return;
+                }
+                (level.volume, level.muted) = (percent, false);
+                self.feed.tell(feed::Tell::Volume(name, percent));
+            }
         }
+        self.paint();
     }
 
     fn press(&mut self, x: i32, y: i32) -> After {
-        let stage = self.stage();
-        let hit = self.drawn.act(x, y);
-        if !self.editor.layout.locked {
-            // while editing only the row of buttons acts, everything else is moved
-            match hit.map(|h| h.1) {
-                Some(Act::Scene(scene)) => self.editor.scene(scene),
-                Some(Act::Lock) => self.editor.lock(true),
-                Some(Act::Undo) => self.editor.undo(),
-                Some(Act::Redo) => self.editor.redo(),
-                Some(Act::Panel) => return After::Panel,
-                _ => {
-                    match self.drawn.grab(x, y, self.editor.selected) {
-                        Some((index, resize)) => {
-                            self.editor.begin(index, resize, stage.design(x, y), &stage);
-                            unsafe { SetCapture(self.hwnd) };
-                        }
-                        None => self.editor.select(None),
-                    }
-                    self.paint();
-                    return After::Nothing;
-                }
-            }
-            self.save();
-            self.paint();
-            return After::Nothing;
+        if self.editor.layout.locked {
+            return match self.drawn.act(x, y) {
+                Some((rect, act)) => self.obey(rect, act, x),
+                None => After::Nothing,
+            };
         }
-        let Some((rect, act)) = hit else { return After::Nothing };
+        // while editing only what lies over the widgets acts, everything else is moved
+        if let Some((rect, act)) = self.drawn.button(x, y) {
+            return self.obey(rect, act, x);
+        }
+        let stage = self.stage();
+        match self.drawn.grab(x, y, self.editor.selected) {
+            Some((index, resize)) => {
+                self.editor.begin(index, resize, stage.design(x, y), &stage);
+                unsafe { SetCapture(self.hwnd) };
+            }
+            None => self.editor.select(None),
+        }
+        self.paint();
+        After::Nothing
+    }
+
+    fn obey(&mut self, rect: Rect, act: Act, x: i32) -> After {
         match act {
             Act::Previous => self.feed.tell(feed::Tell::Previous),
             Act::PlayPause => self.feed.tell(feed::Tell::PlayPause),
@@ -573,7 +709,7 @@ impl Board {
                 }
             }
             Act::Volume(row) => {
-                self.volume = Some((row, rect));
+                self.slide = Some(Slide::Volume(row, rect));
                 unsafe { SetCapture(self.hwnd) };
                 self.slide(x);
             }
@@ -582,12 +718,14 @@ impl Board {
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     let _ = std::fs::write(&path, canvas::toggle_todo(&text, index));
                 }
-                self.files();
             }
             Act::OpenTodo => edit_file(&self.folder, canvas::TODO),
             Act::OpenNotes => edit_file(&self.folder, canvas::NOTES),
+            Act::OpenCountdown => edit_file(&self.folder, canvas::COUNTDOWN),
             Act::Pomodoro => self.pomodoro.toggle(seconds()),
             Act::PomodoroReset => self.pomodoro.reset(),
+            Act::Stopwatch => self.stopwatch.toggle(seconds()),
+            Act::StopwatchReset => self.stopwatch.reset(),
             Act::Launch(index) => {
                 let Some(app) = self.data.apps.get(index) else { return After::Nothing };
                 return match app.path.strip_prefix("winapril:") {
@@ -599,26 +737,91 @@ impl Board {
                 };
             }
             Act::Downloads => return After::Host(Cmd::OpenDownloads),
+            Act::Clip(row) => return self.clips.get(row).map_or(After::Nothing, |&id| After::Copy(id)),
+            Act::PickPhotos => return After::PickPhotos,
+            Act::NextPhoto => self.photos.next(seconds()),
+            Act::WallpaperPause => return After::Host(Cmd::Pause(Target::Windows)),
+            Act::Screenshot => return After::Host(Cmd::Capture(false)),
+            Act::OpenRecycle => return After::Start("shell:RecycleBinFolder".into()),
+            Act::EmptyRecycle => system::empty_recycle(),
+            Act::FpsReset => self.fps.reset(),
+            Act::FpsCopy => return After::Text(ALLOW_FPS),
             Act::Scene(scene) => {
                 self.editor.scene(scene);
-                self.save();
+                self.auto.manual(scene);
             }
-            Act::Lock => {
-                self.editor.lock(false);
-                self.save();
+            Act::Theme(theme) => self.editor.theme(theme),
+            Act::Auto => self.editor.layout.auto = !self.editor.layout.auto,
+            Act::Lock => self.editor.lock(!self.editor.layout.locked),
+            Act::Undo => self.editor.undo(),
+            Act::Redo => self.editor.redo(),
+            Act::Tidy => self.editor.tidy(),
+            Act::Gallery => self.editor.gallery(true),
+            Act::GalleryClose => self.editor.gallery(false),
+            Act::GalleryAdd(widget) => self.editor.add(widget),
+            Act::Preset(percent) => self.editor.preset(percent),
+            Act::Color(color) => self.editor.color(color),
+            Act::Opacity => {
+                self.slide = Some(Slide::Opacity(rect));
+                unsafe { SetCapture(self.hwnd) };
+                self.slide(x);
+                return After::Nothing;
             }
-            Act::Undo | Act::Redo | Act::Panel => {}
+            Act::Delete => self.editor.delete(),
+            Act::Ignore => return After::Nothing,
         }
-        // Music and volume are shown when the media thread has done it; reading now would show the old state.
-        if matches!(act, Act::Todo(_) | Act::Pomodoro | Act::PomodoroReset | Act::Scene(_) | Act::Lock) {
-            self.read(false);
-            self.paint();
+        if matches!(
+            act,
+            Act::Scene(_)
+                | Act::Theme(_)
+                | Act::Auto
+                | Act::Lock
+                | Act::Undo
+                | Act::Redo
+                | Act::Tidy
+                | Act::GalleryAdd(_)
+                | Act::Preset(_)
+                | Act::Color(_)
+                | Act::Delete
+        ) {
+            self.save();
         }
+        // music and volume are shown once the media thread has done it: this still paints the old state
+        self.files();
+        self.read();
+        self.paint();
         After::Nothing
     }
 
+    /// A key while editing. Letters for the search box come through `WM_CHAR`.
+    fn key(&mut self, key: u16, control: bool) {
+        if self.editor.layout.locked {
+            return;
+        }
+        let stage = self.stage();
+        let searching = self.editor.gallery.is_some();
+        match key {
+            VK_ESCAPE if searching => self.editor.gallery(false),
+            VK_ESCAPE => self.editor.select(None),
+            _ if searching => return,
+            VK_DELETE => self.editor.delete(),
+            VK_LEFT => self.editor.nudge(-8.0, 0.0, &stage),
+            VK_RIGHT => self.editor.nudge(8.0, 0.0, &stage),
+            VK_UP => self.editor.nudge(0.0, -8.0, &stage),
+            VK_DOWN => self.editor.nudge(0.0, 8.0, &stage),
+            VK_Z if control => self.editor.undo(),
+            VK_Y if control => self.editor.redo(),
+            _ => return,
+        }
+        self.save();
+        self.paint();
+    }
+
     fn release(&mut self) {
-        self.volume = None;
+        // the slider is on the picture already; the file is written once, at the end
+        if matches!(self.slide.take(), Some(Slide::Opacity(_))) {
+            self.save();
+        }
         if self.editor.dragging() {
             if self.editor.end() {
                 self.save();
@@ -632,6 +835,13 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
     let point = || (i32::from(lp as i16), i32::from((lp >> 16) as i16));
     unsafe {
         match message {
+            WM_TIMER if wp == WAVES => {
+                with(|b| {
+                    b.feed.tell(feed::Tell::Peak);
+                    b.data.wave = b.feed.wave();
+                    b.paint();
+                });
+            }
             WM_TIMER => tick(),
             FED => redraw(),
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
@@ -649,13 +859,14 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             WM_LBUTTONDOWN => {
                 let (x, y) = point();
                 if let Some(after) = with(|b| b.press(x, y)) {
+                    focus();
                     run(after);
                 }
             }
             WM_MOUSEMOVE => {
                 let (x, y) = point();
                 with(|b| {
-                    if b.volume.is_some() {
+                    if b.slide.is_some() {
                         b.slide(x);
                     } else if b.editor.dragging() {
                         let stage = b.stage();
@@ -671,6 +882,20 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
             WM_CAPTURECHANGED => {
                 with(Board::release);
             }
+            WM_KEYDOWN => {
+                let control = GetKeyState(i32::from(VK_CONTROL)) < 0;
+                with(|b| b.key(wp as u16, control));
+            }
+            WM_CHAR => {
+                with(|b| {
+                    if let Some(letter) = char::from_u32(wp as u32)
+                        && b.editor.gallery.is_some()
+                    {
+                        b.editor.typed(letter);
+                        b.paint();
+                    }
+                });
+            }
             WM_SETCURSOR => {
                 let mut at: POINT = std::mem::zeroed();
                 GetCursorPos(&mut at);
@@ -679,17 +904,20 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
                     if b.editor.layout.locked {
                         return if b.drawn.act(at.x, at.y).is_some() { IDC_HAND } else { IDC_ARROW };
                     }
-                    match b.drawn.grab(at.x, at.y, b.editor.selected) {
-                        Some((_, true)) => IDC_SIZENWSE,
-                        Some(_) => IDC_SIZEALL,
-                        None if b.drawn.act(at.x, at.y).is_some() => IDC_HAND,
-                        None => IDC_ARROW,
+                    match b.drawn.button(at.x, at.y) {
+                        Some((_, Act::Ignore)) => IDC_ARROW,
+                        Some(_) => IDC_HAND,
+                        None => match b.drawn.grab(at.x, at.y, b.editor.selected) {
+                            Some((_, true)) => IDC_SIZENWSE,
+                            Some(_) => IDC_SIZEALL,
+                            None => IDC_ARROW,
+                        },
                     }
                 });
                 SetCursor(LoadCursorW(null_mut(), cursor.unwrap_or(IDC_ARROW)));
                 return 1;
             }
-            // Alt+F4 never reaches a window without focus; another program asking to close it is refused.
+            // Alt+F4 and another program asking to close it are refused.
             WM_CLOSE => {}
             _ => return DefWindowProcW(hwnd, message, wp, lp),
         }
@@ -742,13 +970,19 @@ pub fn action(owner: HWND, action: Action, value: u8, lang: Lang) {
         let items = b.editor.layout.items().len();
         match action {
             Action::Monitor(_) | Action::AddApp | Action::OpenNotes | Action::OpenTodo => {}
-            Action::Scene(scene) => b.editor.scene(scene),
+            Action::Scene(scene) => {
+                b.editor.scene(scene);
+                b.auto.manual(scene);
+            }
             Action::Lock => b.editor.lock(!b.editor.layout.locked),
             Action::Undo => b.editor.undo(),
             Action::Redo => b.editor.redo(),
             Action::Reset => b.editor.reset(),
             Action::Export => return serde_json::to_string_pretty(&b.editor.layout).ok(),
-            Action::Add(widget) => b.editor.add(widget),
+            Action::Gallery => b.editor.gallery(true),
+            Action::Tidy => b.editor.tidy(),
+            Action::Theme(theme) => b.editor.theme(theme),
+            Action::Auto => b.editor.layout.auto = !b.editor.layout.auto,
             Action::Select(index) => b.editor.select(Some(usize::from(index))),
             Action::ShowHide(index) => b.editor.show_hide(usize::from(index)),
             Action::Size => b.editor.size(value.saturating_add(50)),
@@ -773,6 +1007,7 @@ pub fn action(owner: HWND, action: Action, value: u8, lang: Lang) {
             }
         }
         b.save();
+        b.files();
         None
     });
     if let Some(Some(text)) = export
@@ -783,4 +1018,8 @@ pub fn action(owner: HWND, action: Action, value: u8, lang: Lang) {
         let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
     }
     redraw();
+    // the search box of the gallery is typed into
+    if action == Action::Gallery {
+        focus();
+    }
 }

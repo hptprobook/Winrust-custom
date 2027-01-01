@@ -313,8 +313,6 @@ pub fn action(a: Action, settings: &Settings) {
             Search | Clear | Type(_) | Filter(_) | Density(_) | Scroll(_) | Seek(_) => {
                 s.change(a)
             }
-            // the lists are menus of the window: their choice comes back as Filter or Density
-            Filters | Densities => {}
             Back => {
                 s.cancel();
                 s.selected = None;

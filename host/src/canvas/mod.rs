@@ -1,12 +1,20 @@
 //! Canvas: widgets on a display other than the primary one. The rules here are platform independent:
 //! which display, when it hides, where widgets are, and how the editor changes them.
 
+pub mod arrange;
+pub mod clock;
+pub mod detect;
 pub mod editor;
+pub mod fps;
+pub mod theme;
 pub mod view;
+pub mod widgets;
 #[cfg(test)]
 mod tests;
 
 pub use editor::Editor;
+pub use theme::Theme;
+pub use widgets::{Group, Widget};
 
 use crate::{displays::Monitor, files, text::Lang};
 use serde::{Deserialize, Serialize};
@@ -15,82 +23,15 @@ use std::{collections::BTreeMap, path::Path};
 pub const FILE: &str = "canvas.json";
 pub const NOTES: &str = "canvas-notes.txt";
 pub const TODO: &str = "canvas-todo.txt";
+pub const COUNTDOWN: &str = "canvas-countdown.txt";
 /// The design size every layout is written in.
 pub const STAGE: (f32, f32) = (1280.0, 720.0);
-pub const COLORS: [u32; 6] = [0xff5d7a, 0xffb257, 0x4ade80, 0x5ee7ff, 0x8ea2ff, 0xd58bff];
+/// Accents of a theme; a widget keeps the number of one.
+pub const ACCENTS: u8 = 6;
 /// Apps the user can add to the launcher.
 pub const MAX_APPS: usize = 6;
 /// Rows of the layer list on the Canvas page.
 pub const LAYERS: usize = 7;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Widget {
-    Clock,
-    BigClock,
-    System,
-    Battery,
-    Mixer,
-    Music,
-    Album,
-    Todo,
-    Pomodoro,
-    Notes,
-    Downloads,
-    Launcher,
-}
-
-impl Widget {
-    pub const ALL: [Widget; 12] = [
-        Widget::Clock,
-        Widget::BigClock,
-        Widget::System,
-        Widget::Battery,
-        Widget::Mixer,
-        Widget::Music,
-        Widget::Album,
-        Widget::Todo,
-        Widget::Pomodoro,
-        Widget::Notes,
-        Widget::Downloads,
-        Widget::Launcher,
-    ];
-
-    pub fn size(self) -> (f32, f32) {
-        match self {
-            Widget::Clock => (360.0, 170.0),
-            Widget::BigClock => (560.0, 240.0),
-            Widget::System => (360.0, 220.0),
-            Widget::Battery => (280.0, 170.0),
-            Widget::Mixer => (300.0, 220.0),
-            Widget::Music => (460.0, 200.0),
-            Widget::Album => (400.0, 540.0),
-            Widget::Todo => (300.0, 240.0),
-            Widget::Pomodoro => (240.0, 220.0),
-            Widget::Notes => (280.0, 200.0),
-            Widget::Downloads => (340.0, 150.0),
-            Widget::Launcher => (560.0, 110.0),
-        }
-    }
-
-    pub fn name(self, lang: Lang) -> &'static str {
-        let (vi, en) = match self {
-            Widget::Clock => ("Đồng hồ", "Clock"),
-            Widget::BigClock => ("Đồng hồ lớn", "Big clock"),
-            Widget::System => ("Máy tính", "Computer"),
-            Widget::Battery => ("Pin thiết bị", "Device batteries"),
-            Widget::Mixer => ("Âm lượng", "Volume"),
-            Widget::Music => ("Đang phát", "Now playing"),
-            Widget::Album => ("Album lớn", "Large album"),
-            Widget::Todo => ("Việc hôm nay", "Today"),
-            Widget::Pomodoro => ("Pomodoro", "Pomodoro"),
-            Widget::Notes => ("Ghi chú", "Notes"),
-            Widget::Downloads => ("Tải xuống", "Downloads"),
-            Widget::Launcher => ("Mở nhanh", "Launcher"),
-        };
-        lang.pick(vi, en)
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -115,41 +56,60 @@ impl Scene {
         lang.pick(vi, en)
     }
 
-    /// Index in `COLORS`.
-    pub fn accent(self) -> u8 {
-        match self {
-            Scene::Gaming => 0,
-            Scene::Developer => 3,
-            Scene::Music => 1,
-            Scene::Ambient => 4,
-        }
-    }
-
-    /// The layout of the design, without the widgets that have no real data here.
+    /// Each widget with its place and accent. The top 32 units belong to the row of buttons.
     pub fn default_items(self) -> Vec<Item> {
         use Widget::*;
-        let places: &[(Widget, f32, f32)] = match self {
+        let places: &[(Widget, f32, f32, u8)] = match self {
             Scene::Gaming => &[
-                (Clock, 32.0, 32.0),
-                (System, 880.0, 32.0),
-                (Mixer, 32.0, 224.0),
-                (Battery, 960.0, 256.0),
-                (Music, 32.0, 480.0),
-                (Downloads, 912.0, 432.0),
-                (Launcher, 560.0, 592.0),
+                (Clock, 24.0, 32.0, 5),
+                (History, 360.0, 32.0, 1),
+                (System, 896.0, 32.0, 0),
+                (Mixer, 24.0, 198.0, 2),
+                (Processes, 360.0, 248.0, 3),
+                (Fps, 632.0, 248.0, 4),
+                (Network, 896.0, 248.0, 1),
+                (Battery, 24.0, 414.0, 3),
+                (PcInfo, 956.0, 424.0, 1),
+                (Music, 344.0, 508.0, 4),
+                (Switches, 936.0, 612.0, 5),
             ],
             Scene::Developer => &[
-                (Clock, 520.0, 32.0),
-                (System, 888.0, 32.0),
-                (Pomodoro, 408.0, 256.0),
-                (Notes, 656.0, 256.0),
-                (Todo, 948.0, 256.0),
-                (Launcher, 680.0, 592.0),
+                (Clock, 24.0, 32.0, 0),
+                (System, 360.0, 32.0, 0),
+                (History, 736.0, 32.0, 1),
+                (Calendar, 24.0, 198.0, 2),
+                (Network, 360.0, 248.0, 1),
+                (Processes, 736.0, 248.0, 4),
+                (Disks, 1016.0, 248.0, 3),
+                (Todo, 24.0, 464.0, 3),
+                (Music, 360.0, 424.0, 2),
+                (Wave, 752.0, 464.0, 0),
+                (Switches, 24.0, 628.0, 5),
+                (Launcher, 360.0, 628.0, 0),
+                (Progress, 936.0, 628.0, 1),
             ],
-            Scene::Music => &[(Album, 56.0, 80.0), (Clock, 888.0, 40.0), (Mixer, 888.0, 232.0)],
-            Scene::Ambient => &[(BigClock, 360.0, 96.0), (Music, 788.0, 496.0)],
+            Scene::Music => &[
+                (Album, 40.0, 68.0, 2),
+                (Music, 440.0, 68.0, 5),
+                (Wave, 440.0, 298.0, 0),
+                (Clock, 920.0, 48.0, 0),
+                (Mixer, 940.0, 508.0, 1),
+            ],
+            Scene::Ambient => &[
+                (BigClock, 340.0, 128.0, 0),
+                (Photo, 40.0, 458.0, 1),
+                (World, 920.0, 48.0, 2),
+                (Countdown, 960.0, 528.0, 4),
+            ],
         };
-        places.iter().map(|&(widget, x, y)| Item::new(self, widget, x, y)).collect()
+        places
+            .iter()
+            .map(|&(widget, x, y, color)| {
+                // the wave of the music scene is drawn a fifth larger
+                let size = if self == Scene::Music && widget == Wave { 1.2 } else { 1.0 };
+                Item { color, size, ..Item::new(self, widget, x, y) }
+            })
+            .collect()
     }
 }
 
@@ -166,7 +126,7 @@ pub struct Item {
     pub background: u8,
     #[serde(default = "corner")]
     pub corner: u8,
-    /// Index in `COLORS`.
+    /// One of the theme's accents.
     #[serde(default)]
     pub color: u8,
     #[serde(default)]
@@ -177,20 +137,16 @@ fn one() -> f32 {
     1.0
 }
 fn background() -> u8 {
-    55
+    80
 }
 fn corner() -> u8 {
-    20
+    8
 }
 
 impl Item {
     pub fn new(scene: Scene, widget: Widget, x: f32, y: f32) -> Item {
-        let background = match scene {
-            Scene::Ambient if widget == Widget::BigClock => 0,
-            Scene::Ambient => 35,
-            _ => background(),
-        };
-        Item { widget, x, y, size: 1.0, background, corner: corner(), color: scene.accent(), hidden: false }
+        let background = if scene == Scene::Ambient && widget == Widget::BigClock { 0 } else { background() };
+        Item { widget, x, y, size: 1.0, background, corner: corner(), color: 0, hidden: false }
     }
 
     /// Values a hand-edited file may hold are brought into range.
@@ -201,7 +157,7 @@ impl Item {
         self.size = finite(self.size, 1.0).clamp(0.5, 1.8);
         self.background = self.background.min(100);
         self.corner = self.corner.min(48);
-        self.color = self.color.min(COLORS.len() as u8 - 1);
+        self.color = self.color.min(ACCENTS - 1);
         self
     }
 }
@@ -235,12 +191,20 @@ pub struct Layout {
     pub locked: bool,
     pub scenes: BTreeMap<Scene, Vec<Item>>,
     pub apps: Vec<App>,
+    pub theme: Theme,
+    /// The scene follows the program in front.
+    pub auto: bool,
+    /// Folder of the photo frame, empty until one is chosen.
+    pub photos: String,
 }
+
+const VERSION: u32 = 2;
 
 impl Default for Layout {
     fn default() -> Self {
         let scenes = Scene::ALL.into_iter().map(|s| (s, s.default_items())).collect();
-        Layout { version: 1, scene: Scene::Gaming, locked: true, scenes, apps: Vec::new() }
+        let (theme, photos) = (Theme::default(), String::new());
+        Layout { version: VERSION, scene: Scene::Gaming, locked: true, scenes, apps: Vec::new(), theme, auto: true, photos }
     }
 }
 
@@ -249,6 +213,14 @@ impl Layout {
     pub fn parse(text: &str) -> Option<Layout> {
         #[derive(Deserialize)]
         struct Raw {
+            #[serde(default)]
+            version: u32,
+            #[serde(default)]
+            theme: serde_json::Value,
+            #[serde(default)]
+            auto: Option<bool>,
+            #[serde(default)]
+            photos: String,
             #[serde(default)]
             scene: serde_json::Value,
             #[serde(default)]
@@ -262,12 +234,23 @@ impl Layout {
             scene: serde_json::from_value(raw.scene).unwrap_or_default(),
             locked: raw.locked.unwrap_or(true),
             apps: raw.apps.into_iter().filter(|a| !a.path.is_empty()).take(MAX_APPS).collect(),
+            theme: serde_json::from_value(raw.theme).unwrap_or_default(),
+            auto: raw.auto.unwrap_or(true),
+            photos: raw.photos,
             ..Layout::default()
         };
         for (name, items) in raw.scenes {
             let Ok(scene) = serde_json::from_value::<Scene>(name.into()) else { continue };
             let items = items.into_iter().filter_map(|v| serde_json::from_value::<Item>(v).ok().map(Item::checked));
-            layout.scenes.insert(scene, items.collect());
+            // the first version wrote its own defaults into every widget: they move to the new look
+            let restyle = |mut item: Item| {
+                if raw.version < VERSION {
+                    item.corner = if item.corner == 20 { corner() } else { item.corner };
+                    item.background = if item.background == 55 { background() } else { item.background };
+                }
+                item
+            };
+            layout.scenes.insert(scene, items.map(restyle).collect());
         }
         Some(layout)
     }
@@ -292,6 +275,11 @@ impl Layout {
 
     pub fn items_mut(&mut self) -> &mut Vec<Item> {
         self.scenes.entry(self.scene).or_default()
+    }
+
+    /// The current scene shows one of these.
+    pub fn shows(&self, widgets: &[Widget]) -> bool {
+        self.items().iter().any(|i| !i.hidden && widgets.contains(&i.widget))
     }
 }
 
@@ -475,7 +463,13 @@ pub enum Action {
     Redo,
     Reset,
     Export,
-    Add(Widget),
+    /// The gallery of widgets on the board.
+    Gallery,
+    /// Lines the widgets up so none lies over another.
+    Tidy,
+    Theme(Theme),
+    /// The scene follows the program in front, or not.
+    Auto,
     Select(u8),
     ShowHide(u8),
     /// Percent above 50.

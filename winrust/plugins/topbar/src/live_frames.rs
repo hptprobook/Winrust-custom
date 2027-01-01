@@ -1,4 +1,5 @@
 //! Repaints the bar and its open panels as frames of the WinApril theme's video wallpaper arrive.
+use crate::blink::Blink;
 use std::{thread, time::Duration};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
@@ -25,6 +26,9 @@ pub(crate) fn watch() {
         let now = winrust_common::style::live::seq();
         // also once when the video ends: the picture or tint takes its place
         if now != shown {
+            if now.is_some() != shown.is_some() {
+                crate::blink::count(if now.is_some() { Blink::VideoStarted } else { Blink::VideoStopped });
+            }
             shown = now;
             unsafe { EnumWindows(Some(repaint), GetCurrentProcessId() as LPARAM) };
         }

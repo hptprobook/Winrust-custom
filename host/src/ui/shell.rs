@@ -1,4 +1,4 @@
-//! What is on every page: the grouped sidebar, the top bar and its two popups, and the title.
+//! What is on every page: the grouped sidebar, the top bar, the title, and the popups over them.
 
 use super::*;
 
@@ -56,6 +56,7 @@ pub(super) fn frame(b: &mut Builder, v: &View, page: Page) {
 pub(super) fn popups(b: &mut Builder, v: &View) {
     match &v.popup {
         Popup::None => {}
+        Popup::Select(list) => select::open(b, v, *list),
         Popup::Appearance => {
             b.push(706, 62, 282, 138, Kind::Popup, String::new(), String::new(), None);
             b.push(724, 74, 240, 22, Kind::Field, b.t("Màu nhấn", "Accent"), String::new(), None);
@@ -82,4 +83,30 @@ pub(super) fn popups(b: &mut Builder, v: &View) {
             }
         }
     }
+}
+
+/// Where the topmost popup's items start; 0 without one.
+pub fn layer_start(items: &[Item]) -> usize {
+    items.iter().rposition(|i| i.kind == Kind::Popup).unwrap_or(0)
+}
+
+/// A box that opens a popup works beside an open one, and replaces it.
+fn opens(item: &Item) -> bool {
+    item.cmd.is_some() && matches!(item.kind, Kind::Search { .. } | Kind::Appearance | Kind::Dropdown { .. })
+}
+
+/// The item a press at this place uses: in the topmost layer, or a box that opens a popup and is not covered.
+pub fn hit(items: &[Item], x: i32, y: i32) -> Option<usize> {
+    let start = layer_start(items);
+    if let Some(i) = items.iter().skip(start).position(|i| i.cmd.is_some() && i.rect.contains(x, y)) {
+        return Some(start + i);
+    }
+    let covered = start > 0 && items[start].rect.contains(x, y);
+    items.iter().position(|i| !covered && opens(i) && i.rect.contains(x, y))
+}
+
+/// Whether a press at this place leaves the open popup, so it only closes it.
+pub fn leaves(items: &[Item], popup: &Popup, x: i32, y: i32) -> bool {
+    let inside = |i: &Item| i.rect.contains(x, y);
+    *popup != Popup::None && !items.get(layer_start(items)).is_some_and(inside) && !items.iter().any(|i| opens(i) && inside(i))
 }
