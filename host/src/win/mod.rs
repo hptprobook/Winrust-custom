@@ -65,6 +65,8 @@ thread_local! {
     static HOST: Cell<isize> = const { Cell::new(0) };
     /// The last balloon was about an update: clicking it opens that page.
     static UPDATE_BALLOON: Cell<bool> = const { Cell::new(false) };
+    /// A finished download was announced: clicking it opens the list.
+    static DONE_BALLOON: Cell<bool> = const { Cell::new(false) };
     /// The clipboard's sequence number last looked at for a link; 0 while the switch is off.
     static LINK_SEEN: Cell<u32> = const { Cell::new(0) };
     /// The link the notice on screen offers.
@@ -274,6 +276,23 @@ fn url_name(link: &str) -> String {
     winapril::downloads::names::sanitize(path.rsplit('/').next().unwrap_or_default())
 }
 
+/// Announces the downloads that have just finished.
+fn download_news(hwnd: HWND) {
+    let done = winapril::downloads::finished();
+    if done.is_empty() {
+        return;
+    }
+    let Some(lang) = with(|s| s.settings.language) else { return };
+    let text = match done.as_slice() {
+        [name] => format!("{}: {name}", lang.pick("Đã tải xong", "Download finished")),
+        many => format!("{} {}", lang.pick("Đã tải xong số tệp:", "Downloads finished:"), many.len()),
+    };
+    LINK.set(None);
+    UPDATE_BALLOON.set(false);
+    DONE_BALLOON.set(true);
+    unsafe { tray(hwnd, NIM_MODIFY, Some(&text)) };
+}
+
 fn report(hwnd: HWND, problems: &[String]) {
     if !problems.is_empty() {
         LINK.set(None);
@@ -314,6 +333,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         winapril::downloads::action(winapril::downloads::Action::Paste, Some(link));
                         open_panel(Some(Page::Downloads));
                         refresh();
+                    } else if DONE_BALLOON.take() {
+                        open_panel(Some(Page::Downloads));
                     }
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -339,6 +360,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     tray(hwnd, NIM_MODIFY, None);
                     refresh();
                 }
+                download_news(hwnd);
                 clipboard::tick();
                 watch_links(hwnd);
                 if update::owed() {
@@ -813,7 +835,7 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             battery_show(host());
         }
         Cmd::OpenDownloads => open_panel(Some(Page::Downloads)),
-        Cmd::Downloads(a) => {downloads::apply(a);refresh();},
+        Cmd::Downloads(a) => {downloads::apply(a, lang);refresh();},
         Cmd::CheckUpdate => {
             // asked for: a skipped version counts again
             change(|s| s.skipped_version.clear());

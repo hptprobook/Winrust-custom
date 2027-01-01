@@ -435,7 +435,7 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
     let mut b = Builder { wide: 0, lang: view.settings.language, items: Vec::new() };
     shell::frame(&mut b, view, page);
     match page {
-        Page::Downloads => downloads::page(&mut b, &view.downloads, &view.settings),
+        Page::Downloads => downloads::page(&mut b, view),
         Page::Overview => overview::page(&mut b, view),
         Page::Wallpaper => wallpaper::page(&mut b, view),
         Page::Library => library::page(&mut b, view),

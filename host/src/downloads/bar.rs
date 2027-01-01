@@ -20,14 +20,20 @@ pub fn status(v: &View) -> String {
         .iter()
         .filter(|j| j.status == Queued && j.id != job.id)
         .count();
+    // several may run at once: the line shows this one's own figures
+    let (bytes, total, speed) = v
+        .live
+        .iter()
+        .find(|l| l.id == job.id)
+        .map_or((v.bytes, v.total, v.speed), |l| (l.bytes, l.total, l.speed));
     let n = |x: u64| if live { x } else { 0 };
     format!(
         "id={}\nstate={state}\nname={}\nbytes={}\ntotal={}\nspeed={}\nwaiting={waiting}\n",
         job.id,
         job.name,
-        n(v.bytes),
-        n(v.total),
-        n(v.speed)
+        n(bytes),
+        n(total),
+        n(speed)
     )
 }
 

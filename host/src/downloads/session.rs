@@ -26,6 +26,15 @@ fn header_safe(s: &str, max: usize) -> bool {
 }
 
 impl Session {
+    pub(super) fn cookie(&self) -> &str {
+        &self.cookie
+    }
+    pub(super) fn referrer(&self) -> &str {
+        &self.referrer
+    }
+    pub(super) fn agent(&self) -> &str {
+        &self.agent
+    }
     /// `None` when there is nothing to send; `Err` for text that cannot be a header.
     pub fn new(
         cookie: Option<String>,

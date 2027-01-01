@@ -11,6 +11,10 @@ pub enum List {
     Layer,
     Filter,
     Density,
+    /// Which kind of download the list shows.
+    Kind,
+    /// The quality a video is downloaded in when none was picked.
+    VideoQuality,
 }
 
 const ROW: i32 = 38;
@@ -28,6 +32,15 @@ fn options(v: &View, list: List) -> Vec<(&'static str, bool, Cmd)> {
         }
         List::Filter => [0, 1, 2].map(|f| (filter_name(f, lang), f == grid.filter, Cmd::Library(Action::Filter(f)))).into(),
         List::Density => DENSITIES.map(|d| (density_name(d, lang), d == grid.density, Cmd::Library(Action::Density(d)))).into(),
+        List::Kind => (0..=crate::downloads::names::CATEGORIES.len())
+            .map(|k| (downloads::kind_name(k, lang), k == v.downloads.filter, Cmd::Downloads(crate::downloads::Action::Filter(k))))
+            .collect(),
+        List::VideoQuality => (0..crate::downloads::video::QUALITIES.len())
+            .map(|q| {
+                let on = crate::downloads::video::QUALITIES[q] == v.downloads.queue.quality();
+                (downloads::quality_name(q, lang), on, Cmd::Downloads(crate::downloads::Action::VideoQuality(q)))
+            })
+            .collect(),
     }
 }
 

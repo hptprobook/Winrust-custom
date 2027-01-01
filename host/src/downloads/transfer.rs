@@ -67,6 +67,35 @@ fn refusal(status: u16) -> &'static str {
         _ => "server",
     }
 }
+/// Whether the server gzipped the body on its own, though identity was asked for: some storage
+/// always does. Any other encoding cannot be read, so the browser keeps the file.
+pub(super) fn gzipped(r: &Response<Body>) -> std::result::Result<bool, &'static str> {
+    match header(r, "content-encoding").map(str::trim) {
+        None => Ok(false),
+        Some(e) if e.eq_ignore_ascii_case("identity") => Ok(false),
+        Some(e) if e.eq_ignore_ascii_case("gzip") || e.eq_ignore_ascii_case("x-gzip") => Ok(true),
+        _ => Err("unsupported"),
+    }
+}
+/// A file that is a gzip archive itself is saved as it comes, as browsers do.
+fn archive(name: &str, r: &Response<Body>) -> bool {
+    matches!(names::file_extension(name).as_str(), "gz" | "tgz" | "svgz")
+        || header(r, "content-type").is_some_and(|t| {
+            ["application/gzip", "application/x-gzip", "application/x-gunzip"]
+                .iter()
+                .any(|g| t.trim_start().starts_with(g))
+        })
+}
+/// The body, unpacked when the server gzipped it.
+pub(super) fn plain<'a>(r: &'a mut Response<Body>) -> Box<dyn Read + 'a> {
+    let packed = gzipped(r) == Ok(true);
+    let raw = r.body_mut().as_reader();
+    if packed {
+        Box::new(flate2::read::MultiGzDecoder::new(raw))
+    } else {
+        Box::new(raw)
+    }
+}
 pub(super) fn get(a: &Agent, u: &Url) -> std::result::Result<Answer, &'static str> {
     get_as(a, u, None)
 }
@@ -79,9 +108,7 @@ fn get_as(a: &Agent, asked: &Url, s: Option<&Session>) -> std::result::Result<An
     if r.status() != 200 {
         return Err(refusal(r.status().as_u16()));
     }
-    if header(&r, "content-encoding").is_some_and(|s| s != "identity") {
-        return Err("server");
-    }
+    gzipped(&r)?;
     Ok((u, r))
 }
 fn head(a: &Agent, asked: &Url, s: Option<&Session>) -> std::result::Result<Answer, &'static str> {
@@ -108,6 +135,7 @@ pub(super) fn probe(
         // some servers refuse HEAD only
         _ => get_as(&a, u, s)?.1,
     };
+    gzipped(&r)?;
     if html(&r) && !mime.is_some_and(|m| m.starts_with("text/html")) {
         return Err("html");
     }
@@ -123,31 +151,57 @@ pub(super) fn probe(
     }
     Ok(())
 }
+/// What arrives from the network: counted, held to the speed limit and stoppable.
+struct Wire<'a, R> {
+    from: R,
+    p: &'a Progress,
+    count: u64,
+    expected: Option<u64>,
+}
+impl<R: Read> Read for Wire<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.p.check()?;
+        let n = self.from.read(buf)?;
+        self.count += n as u64;
+        if self.expected.is_some_and(|e| self.count > e) {
+            return Err(bad());
+        }
+        self.p.limit.consume(n);
+        self.p.check()?;
+        self.p.bytes.fetch_add(n as u64, Relaxed);
+        Ok(n)
+    }
+}
+/// Writes the body to `f`. `expected` and the progress count what arrives, before unpacking.
 pub(super) fn copy(
     mut r: Response<Body>,
     f: &mut impl Write,
     p: &Progress,
     expected: Option<u64>,
+    unpack: bool,
 ) -> Result<()> {
+    let mut wire = Wire {
+        from: r.body_mut().as_reader(),
+        p,
+        count: 0,
+        expected,
+    };
+    let mut gzip;
+    let from: &mut dyn Read = if unpack {
+        gzip = flate2::read::MultiGzDecoder::new(&mut wire);
+        &mut gzip
+    } else {
+        &mut wire
+    };
     let mut buf = [0; 16384];
-    let mut n = 0;
-    let mut reader = r.body_mut().as_reader();
     loop {
-        p.check()?;
-        let count = reader.read(&mut buf)?;
+        let count = from.read(&mut buf)?;
         if count == 0 {
             break;
         }
-        n += count as u64;
-        if expected.is_some_and(|e| n > e) {
-            return Err(bad());
-        }
-        p.limit.consume(count);
-        p.check()?;
         f.write_all(&buf[..count])?;
-        p.bytes.fetch_add(count as u64, Relaxed);
     }
-    if expected.is_some_and(|e| n != e) {
+    if expected.is_some_and(|e| wire.count != e) {
         return Err(bad());
     }
     Ok(())
@@ -207,7 +261,7 @@ fn ranges(
                 {
                     return Err(bad());
                 }
-                if let Err(e) = copy(r, &mut f, p, Some(end - start + 1)) {
+                if let Err(e) = copy(r, &mut f, p, Some(end - start + 1), false) {
                     // Never promote a full piece after a framing error.
                     if f.metadata()?.len() > end - lo {
                         f.set_len(done)?
@@ -247,6 +301,15 @@ fn accept(j: &mut Job, r: &Response<Body>) -> std::result::Result<(), &'static s
     }
     Ok(())
 }
+/// A link typed or pasted into WinApril that answers with a web page: nobody wants the page itself,
+/// so yt-dlp looks for its video.
+fn web_page(j: &Job, u: &Url, r: &Response<Body>) -> bool {
+    !j.browser
+        && !j.dir.is_empty()
+        && html(r)
+        && header(r, "content-disposition").is_none()
+        && !matches!(names::file_extension(u.path()).as_str(), "html" | "htm")
+}
 fn direct(
     a: &Agent,
     u: &Url,
@@ -271,7 +334,11 @@ fn direct(
     if let (Some(total), Some(tag), Some((last, answer))) = (length, tag, probe.as_ref())
         && (4..=i64::MAX as u64).contains(&total)
         && header(answer, "accept-ranges") == Some("bytes")
+        && gzipped(answer) == Ok(false)
     {
+        if web_page(j, u, answer) {
+            return Err("page");
+        }
         accept(j, answer)?;
         p.total.store(total, Relaxed);
         // the piece key stays with the link that was asked for: signed targets change every time
@@ -293,10 +360,14 @@ fn direct(
         }
     } else {
         let (_, r) = get_as(a, u, s)?;
+        if web_page(j, u, &r) {
+            return Err("page");
+        }
         accept(j, &r)?;
         let expected = header(&r, "content-length").and_then(|s| s.parse().ok());
         p.total.store(expected.unwrap_or(0), Relaxed);
-        copy(r, &mut f, p, expected).map_err(|_| "network")?;
+        let unpack = gzipped(&r)? && !archive(&j.name, &r);
+        copy(r, &mut f, p, expected, unpack).map_err(|_| "network")?;
     }
     f.sync_all().map_err(|_| "disk")
 }
@@ -400,6 +471,7 @@ fn checked_name(j: &Job, u: &Url) -> bool {
 }
 pub(super) fn run(dir: &Path, j: &mut Job, p: &Progress) -> std::result::Result<(), Status> {
     j.error.clear();
+    j.detail.clear();
     let path = dir.join(format!("part-{}", j.id));
     let out = path.join("result.mkv");
     let u = valid(&j.url).map_err(|_| Status::Failed)?;
@@ -434,16 +506,51 @@ pub(super) fn run(dir: &Path, j: &mut Job, p: &Progress) -> std::result::Result<
         fs::remove_file(&out).map_err(|_| fail(j, "disk"))?
     }
     let a = client();
-    match extension(&u).as_str() {
-        "mpd" | "m3u8" => media::download(&a, &u, &path, &out, j, p)?,
-        _ => direct(&a, &u, &path, &out, j, p).map_err(|e| fail(j, e))?,
+    if !j.video.is_empty() {
+        video_into(dir, j, p, &out)?;
+    } else {
+        match extension(&u).as_str() {
+            "mpd" | "m3u8" => media::download(&a, &u, &path, &out, j, p)?,
+            _ => match direct(&a, &u, &path, &out, j, p) {
+                Err("page") => {
+                    j.video = if j.preset.is_empty() { "best".into() } else { j.preset.clone() };
+                    let _ = fs::remove_file(&out);
+                    video_into(dir, j, p, &out)?;
+                }
+                done => done.map_err(|e| fail(j, e))?,
+            },
+        }
     }
     p.check().map_err(|_| Status::Failed)?;
+    let size = fs::metadata(&out).map(|m| m.len()).map_err(|_| fail(j, "disk"))?;
     if j.dir.is_empty() {
         mark(&out);
-        fs::hard_link(out, target.join(&j.name)).map_err(|_| fail(j, "disk"))
+        fs::hard_link(out, target.join(&j.name)).map_err(|_| fail(j, "disk"))?;
+        j.file = target.join(&j.name).to_string_lossy().into_owned();
     } else {
-        j.name = publish(&out, &target, &j.name).map_err(|_| fail(j, "disk"))?;
-        Ok(())
+        let folder = folder(j);
+        safe_dir(&folder).map_err(|_| fail(j, "disk"))?;
+        j.name = publish(&out, &folder, &j.name).map_err(|_| fail(j, "disk"))?;
+        j.file = folder.join(&j.name).to_string_lossy().into_owned();
     }
+    (j.size, j.finished) = (size, now());
+    Ok(())
+}
+/// The folder this job's file goes into: the chosen one, or the one for its kind inside it.
+pub(super) fn folder(j: &Job) -> PathBuf {
+    let dir = PathBuf::from(&j.dir);
+    if j.sort { dir.join(names::CATEGORIES[names::category(&j.name)]) } else { dir }
+}
+/// yt-dlp's file for the job's page, moved to where every engine leaves its result.
+fn video_into(dir: &Path, j: &mut Job, p: &Progress, out: &Path) -> std::result::Result<(), Status> {
+    let made = video::run(dir, j, p).map_err(|(code, detail)| {
+        j.detail = detail;
+        fail(j, code)
+    })?;
+    let name = names::sanitize(made.file_name().and_then(|n| n.to_str()).unwrap_or_default());
+    if names::dangerous(&name) {
+        return Err(fail(j, "dangerous"));
+    }
+    j.name = name;
+    fs::rename(made, out).map_err(|_| fail(j, "disk"))
 }

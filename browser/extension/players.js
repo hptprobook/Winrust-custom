@@ -17,6 +17,44 @@
     } catch { return null }
   }
   const label = 'Tải bằng WinApril'
+  const QUALITIES = [['best', 'Tốt nhất'], ['1080', '1080p'], ['720', '720p'], ['mp3', 'Chỉ âm thanh MP3']]
+  // video sites, and what the address of one video looks like there
+  const SITES = {
+    'youtube.com': /^\/(watch\?v=|shorts\/|embed\/|clip\/)[\w-]/, 'youtu.be': /^\/[\w-]+/,
+    'tiktok.com': /\/video\/\d+|^\/t\/\w+/, 'facebook.com': /\/videos\/|^\/reel\/\d+|^\/watch\/?\?v=\d|^\/share\/[vr]\//,
+    'fb.watch': /^\/[\w-]+/, 'instagram.com': /\/(reel|reels|p|tv)\/[\w-]+/, 'x.com': /\/status\/\d+/, 'twitter.com': /\/status\/\d+/,
+    'vimeo.com': /\/\d{5,}/, 'dailymotion.com': /^\/(embed\/)?video\//, 'dai.ly': /^\/\w+/, 'twitch.tv': /\/videos\/\d+|\/clip\//,
+    'reddit.com': /\/comments\//, 'soundcloud.com': /^\/[\w-]+\/[\w-]+/, 'bilibili.com': /\/video\//, 'b23.tv': /^\/\w+/
+  }
+  const siteOf = host => Object.keys(SITES).find(s => host === s || host.endsWith('.' + s))
+  let here = ''
+  try { here = siteOf(new URL(location.href).hostname) || '' } catch {}
+
+  /** The address of one video, without tracking; null for anything else. */
+  function single(text) {
+    if (!text) return null
+    try {
+      const u = new URL(text, location.href)
+      const site = siteOf(u.hostname)
+      if (!site || !/^https?:$/.test(u.protocol) || u.username || u.password) return null
+      const v = u.searchParams.get('v')
+      u.search = v ? '?v=' + v : ''
+      u.hash = ''
+      return SITES[site].test(u.pathname + u.search) ? u.href : null
+    } catch { return null }
+  }
+  /** Which video a player on a video site shows; null when a list does not tell. */
+  function permalink(video) {
+    const own = single(video.closest?.('a[href]')?.href) || single(location.href)
+    if (own) return own
+    // the nearest box around this one player that names exactly one video
+    for (let e = video.parentElement, depth = 0; e && depth < 12; e = e.parentElement, depth++) {
+      if (e.querySelectorAll('video').length > 1) break
+      const found = new Set([...e.querySelectorAll('a[href]')].map(a => single(a.href)).filter(Boolean))
+      if (found.size) return found.size === 1 ? [...found][0] : null
+    }
+    return null
+  }
   const short = url => { const u = new URL(url); return u.hostname + ' · ' + u.pathname.split('/').pop().slice(0, 40) }
 
   /** Playlists this frame has loaded, for a player whose own address is only a blob. */
@@ -33,7 +71,7 @@
     const list = document.createElement('div')
     shadow.append(button, list)
     document.documentElement.append(host)
-    const item = {host, button, list, style}
+    const item = {host, button, list, style, video}
     items.set(video, item)
     video.addEventListener?.('encrypted', () => { item.encrypted = true })
     button.onclick = e => click(e, item)
@@ -93,15 +131,30 @@
     choose(item, qualities.map(quality => ({text: quality, run: () => save(item, url, {quality, qualities})})))
   }
 
+  /** yt-dlp reads the page itself: the person picks a quality first. */
+  function page(item) {
+    const url = here ? permalink(item.video) : location.href
+    if (!url) return finish(item, 'Mở riêng video này rồi tải', true)
+    finish(item, 'Chọn chất lượng:', true)
+    choose(item, QUALITIES.map(([quality, text]) => ({text, run: () => {
+      // another video or quality is another request
+      const key = quality + ' ' + url
+      if (item.key && item.key !== key) item.id = newId()
+      item.key = key
+      return save(item, url, {type: 'video', quality, name: document.title || ''})
+    }})))
+  }
+
   function click(e, item) {
     if (!e.isTrusted || item.busy || item.saved) return
     item.list.replaceChildren?.()
     if (item.url) return take(item, item.url)
+    if (here) return page(item)
     const found = manifests()
     // one blob player and one playlist can only belong together; anything else is asked
     const blobs = [...items.values()].filter(i => i.blob).length
     if (found.length === 1 && blobs === 1) return take(item, found[0])
-    if (!found.length) return finish(item, 'Không thấy tệp tải được', true)
+    if (!found.length) return page(item)
     finish(item, 'Chọn nguồn video:', true)
     choose(item, found.map(url => ({text: short(url), run: () => take(item, url)})))
   }
@@ -118,10 +171,13 @@
       const src = v.currentSrc || v.src || v.querySelector?.('source')?.src || ''
       const locked = !!v.mediaKeys || !!item.encrypted
       const blob = !locked && src.startsWith('blob:')
-      const url = locked ? null : parse(src, /\.(mp4|webm|m3u8|mpd)$/i)
+      const url = locked || here ? null : parse(src, /\.(mp4|webm|m3u8|mpd)$/i)
+      const usable = !locked && !!(here ? src : url || blob)
       // the script is on every page: show a button only where there is something to save
-      item.host.hidden = off || small || !(url || (blob && (listed ??= manifests()).length))
-      if (item.src === src && item.protected === locked) continue
+      item.host.hidden = off || small || !usable
+      if (item.src === src && item.protected === locked && item.at === location.href) continue
+      item.at = location.href
+      item.key = ''
       item.src = src
       item.protected = locked
       item.blob = blob
@@ -129,9 +185,9 @@
       item.id = newId()
       item.busy = item.saved = false
       item.list.replaceChildren?.()
-      item.button.disabled = !item.url && !item.blob
+      item.button.disabled = !usable
       item.button.textContent = locked ? 'Nội dung được bảo vệ'
-        : item.url || item.blob ? label : 'Không hỗ trợ'
+        : usable ? label : 'Không hỗ trợ'
     }
   }
   setInterval(update, 800)

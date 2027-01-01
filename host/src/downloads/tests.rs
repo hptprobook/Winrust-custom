@@ -187,7 +187,7 @@ fn http_errors_and_cancellation() {
 fn controls_are_durable_and_deduplicate_manual_fallback() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
-    let url = "https://example.test/1.mp4?private=redacted";
+    let url = "https://example.test/1.mp4?token=private";
     edit(dir, |q| q.add(url, "request-id")).unwrap();
     apply(dir, Action::Paste, Some(url.to_owned())).unwrap();
     let snapshot = || edit(dir, |q| Ok(q.clone())).unwrap();
@@ -362,6 +362,7 @@ fn taskbar_status_has_one_job_and_no_url() {
         speed: 7,
         error: false,
         browser: None,
+        ..Default::default()
     };
     assert_eq!(
         bar::status(&v),
@@ -384,4 +385,111 @@ fn an_explicit_link_is_queued_once_and_a_bad_one_not_at_all() {
     enqueue_in(dir.path(), "https://example.test/a.zip").unwrap();
     assert!(enqueue_in(dir.path(), "file:///c:/a.zip").is_err());
     assert_eq!(edit(dir.path(), |q| Ok(q.jobs.len())).unwrap(), 1);
+}
+
+#[test]
+fn a_pasted_video_site_link_takes_the_chosen_quality() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    apply(dir, Action::VideoQuality(3), None).unwrap();
+    assert!(apply(dir, Action::VideoQuality(9), None).is_err());
+    let paste = || apply(dir, Action::Paste, Some("https://www.tiktok.com/@u/video/1".into())).unwrap();
+    paste();
+    paste();
+    let jobs = edit(dir, |q| Ok(q.jobs.clone())).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!((jobs[0].video.as_str(), jobs[0].site.as_str(), jobs[0].reload), ("mp3", "tiktok.com", true));
+    assert_eq!(jobs[0].link, "https://www.tiktok.com/@u/video/1");
+    assert!(jobs[0].name.ends_with(".mp3") && jobs[0].added > 0);
+}
+
+#[test]
+fn new_files_go_to_the_chosen_folder_and_the_one_for_their_kind() {
+    let usual = tempfile::tempdir().unwrap();
+    let chosen = tempfile::tempdir().unwrap();
+    let mut q = Queue::default();
+    let add = |q: &mut Queue, n: &str| {
+        q.add_with(&format!("https://example.test/{n}"), "", Add { destination: Some(usual.path()), ..Add::default() }).unwrap();
+        q.jobs.last().unwrap().clone()
+    };
+    assert_eq!(transfer::folder(&add(&mut q, "a.zip")), usual.path().join(names::CATEGORIES[4]));
+    q.folder = chosen.path().to_string_lossy().into_owned();
+    assert_eq!(transfer::folder(&add(&mut q, "b.mp4")), chosen.path().join(names::CATEGORIES[0]));
+    q.flat = true;
+    assert_eq!(transfer::folder(&add(&mut q, "c.mp4")), chosen.path());
+}
+
+#[test]
+fn a_download_can_be_fetched_again_and_removed_without_its_id_coming_back() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    edit(dir, |q| {
+        q.add("https://example.test/a.zip", "")?;
+        q.add("https://example.test/b.zip?token=private", "")
+    })
+    .unwrap();
+    // waiting already, or a signed link that was not kept
+    assert!(apply(dir, Action::Reload(1), None).is_err());
+    edit(dir, |q| {
+        for j in &mut q.jobs {
+            j.status = Status::Done;
+            discard_url(j);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(apply(dir, Action::Reload(2), None).is_err());
+    apply(dir, Action::Reload(1), None).unwrap();
+    let jobs = edit(dir, |q| Ok(q.jobs.clone())).unwrap();
+    assert_eq!((jobs[0].status, jobs[0].url.as_str()), (Status::Queued, "https://example.test/a.zip"));
+    fs::create_dir_all(dir.join("part-2")).unwrap();
+    apply(dir, Action::Remove(2), None).unwrap();
+    assert!(!dir.join("part-2").exists());
+    assert_eq!(edit(dir, |q| q.add("https://example.test/c.zip", "")).unwrap(), 3);
+    assert!(!fs::read_to_string(dir.join("queue.json")).unwrap().contains("private"));
+}
+
+/// A stand-in for yt-dlp that asks for a sign-in, then leaves a file.
+#[cfg(unix)]
+#[test]
+fn a_video_is_saved_and_the_cookie_is_used_only_when_asked_for() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let out = dir.join("out");
+    let tools = dir.join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let script = r#"#!/bin/sh
+for a in "$@"; do
+  [ "$prev" = "--paths" ] && work="$a"
+  [ "$prev" = "--cookies" ] && cookies="$a"
+  prev="$a"
+done
+if [ -z "$cookies" ]; then echo "ERROR: [x] 1: You must log in to view https://example.test/?t=1" >&2; exit 1; fi
+cp "$cookies" "$work/../../seen-cookies"
+echo 'WA|3|6|NA|18|A clip'
+printf 'movie!' > "$work/A clip.mp4"
+"#;
+    fs::write(tools.join("yt-dlp"), script).unwrap();
+    fs::set_permissions(tools.join("yt-dlp"), fs::Permissions::from_mode(0o755)).unwrap();
+    let sealed = session::Session::new(Some("sid=secret".into()), None, None).unwrap().unwrap().seal().unwrap();
+    let get = |url: &str| {
+        let mut q = Queue::default();
+        let options = Add { destination: Some(&out), session: Some(&sealed), video: "best", ..Add::default() };
+        q.add_with(url, "", options).unwrap();
+        let done = transfer::run(dir, &mut q.jobs[0], &Progress::new(0));
+        (done.is_ok(), q.jobs.remove(0))
+    };
+    let (done, job) = get("https://www.facebook.com/reel/1");
+    assert!(done, "{} {}", job.error, job.detail);
+    assert_eq!((job.name.as_str(), job.size), ("A clip.mp4", 6));
+    assert_eq!(PathBuf::from(&job.file), out.join(names::CATEGORIES[0]).join("A clip.mp4"));
+    assert!(fs::read_to_string(dir.join("seen-cookies")).unwrap().contains(".facebook.com\tTRUE\t/\tFALSE\t0\tsid\tsecret"));
+    assert!(!dir.join("part-1").join("cookies.txt").exists());
+    fs::remove_file(dir.join("seen-cookies")).unwrap();
+    // never for Google, whatever is stored with the job
+    let (done, job) = get("https://www.youtube.com/watch?v=a");
+    assert!(!done);
+    assert_eq!((job.error.as_str(), job.detail.as_str()), ("auth", "[x] 1: You must log in to view …"));
+    assert!(!dir.join("seen-cookies").exists());
 }

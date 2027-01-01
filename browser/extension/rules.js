@@ -6,6 +6,9 @@ const DANGEROUS = ['appinstaller','application','appref-ms','bat','chm','cmd','c
 const INSTALLERS = ['appx','appxbundle','exe','msi','msix','msixbundle']
 const FILES = ['7z','aac','apk','avi','bin','bz2','csv','deb','dmg','doc','docx','epub','flac','gz','img','iso','m4a','m4v','mkv','mov','mp3','mp4','mpg','odp','ods','odt','ogg','pdf','pkg','ppt','pptx','rar','rpm','tar','tgz','torrent','wav','webm','wmv','xls','xlsx','xz','zip','zst']
 const MEDIA = ['mp4','webm','m3u8','mpd']
+// Video sites: a link there is a page for yt-dlp. The same list as host/src/downloads/video.rs (a test compares them).
+const PLATFORMS = ['youtube.com','youtu.be','tiktok.com','facebook.com','fb.watch','instagram.com','x.com','twitter.com','vimeo.com','dailymotion.com','dai.ly','twitch.tv','reddit.com','soundcloud.com','bilibili.com','b23.tv']
+const QUALITIES = ['best','1080','720','mp3']
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
 /** A public HTTP(S) link without a user name or password, or null. */
@@ -26,6 +29,9 @@ const urlName = u => {
   try { return decodeURIComponent(last) } catch { return last }
 }
 const onSite = (host, list) => (list || []).some(site => host === site || host.endsWith('.' + site))
+const platform = u => (onSite(u.hostname, PLATFORMS) || u.hostname === 'v.redd.it') && ['', 'html', 'php'].includes(typeOf(u.pathname))
+/** Google and YouTube: their cookies never leave the browser for a video. */
+const privateSite = u => /(^|\.)(google|youtube|youtube-nocookie|googlevideo|googleusercontent|googleapis)\.[a-z]{2,3}(\.[a-z]{2})?$/.test(u.hostname) || onSite(u.hostname, ['youtu.be'])
 /** Host names from what someone typed: one per line, comma or space. */
 const sites = text => [...new Set(String(text || '').toLowerCase().split(/[\s,]+/).map(s => {
   const u = link(s.includes('://') ? s : 'https://' + s.replace(/^\*\./, ''))

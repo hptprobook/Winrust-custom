@@ -54,7 +54,7 @@ function harness({answers = {}, takeover, storage = {}, cookies = []} = {}) {
         assert.equal(host, native.name)
         log.push(message.op)
         for (const key of Object.keys(message)) assert.ok(['v', 'op', 'id', 'url', 'name', 'mime', 'size', 'items', 'quality', 'qualities', 'browser', 'extension', 'cookie', 'referrer', 'agent'].includes(key), key)
-        if (message.cookie !== undefined) assert.equal(message.op, 'prepare')
+        if (message.cookie !== undefined) assert.ok(['prepare', 'video'].includes(message.op), message.op)
         const answer = answers[message.op] ?? ({prepare: {ok: true, state: 'held'}, commit: {ok: true, state: 'queued'}, abort: {ok: true, state: 'missing'}}[message.op] || {ok: true})
         const value = typeof answer === 'function' ? await answer(message) : answer
         return {id: message.id ?? '', ...value}
@@ -329,10 +329,75 @@ test('playlists: qualities are chosen, ambiguity is asked, protection is shown',
   assert.match(locked.boxes[0].button.textContent, /bảo vệ/)
 })
 
+test('the video sites are the same in the extension and the app', () => {
+  const rust = read('../host/src/downloads/video.rs')
+  const list = text => [...text.matchAll(/["']([a-z0-9.-]+)["']/g)].map(m => m[1]).sort()
+  const app = list(rust.match(/PLATFORMS: \[&str; \d+\] = \[([^\]]*)\]/)[1])
+  assert.deepEqual(list(read('extension/rules.js').match(/PLATFORMS = \[([^\]]*)\]/)[1]), app)
+  const player = read('extension/players.js').match(/const SITES = \{([\s\S]*?)\n  \}/)[1]
+  assert.deepEqual([...player.matchAll(/'([a-z0-9.-]+)':/g)].map(m => m[1]).sort(), app)
+})
+
+test('a video page goes to yt-dlp, with no cookie of Google', async () => {
+  const cookies = [{domain: 'www.facebook.com', name: 'c_user', value: '1', path: '/'}, {domain: 'www.youtube.com', name: 'SID', value: 'secret', path: '/'},
+    {partitioned: true, name: 'chip', value: 'two', path: '/'}]
+  const sent = []
+  const h = harness({cookies, answers: {video: m => { sent.push(m); return {ok: true} }, prepare: {ok: false, error: 'html'}}})
+  const menu = info => h.events.menu({menuItemId: 'winapril', ...info}, {id: 1})
+  await menu({linkUrl: 'https://www.youtube.com/watch?v=abc', pageUrl: 'https://www.youtube.com/'})
+  await menu({linkUrl: 'https://www.facebook.com/watch/?v=5', pageUrl: 'https://www.facebook.com/'})
+  assert.deepEqual(sent.map(m => m.url), ['https://www.youtube.com/watch?v=abc', 'https://www.facebook.com/watch/?v=5'])
+  assert.equal(sent[0].cookie, undefined)
+  assert.equal(sent[1].cookie, 'c_user=1; chip=two')
+  assert.deepEqual(steps(h.log), ['video', 'video'])
+  // any other page: first seen to be a page, then handed over; a blob player stands for its frame
+  sent.length = 0
+  await menu({mediaType: 'video', srcUrl: 'blob:https://site.test/1', frameUrl: 'https://site.test/embed', pageUrl: 'https://site.test/p'})
+  assert.deepEqual(sent.map(m => m.url), ['https://site.test/embed'])
+  const send = (msg, sender) => new Promise(resolve => { if (!h.events.message(msg, sender, resolve)) resolve(false) })
+  const frame = {id, tab: {id: 3, url: 'https://www.tiktok.com/foryou'}, frameId: 0, url: 'https://www.tiktok.com/foryou'}
+  const msg = {type: 'video', id: 'a'.repeat(32), url: 'https://www.tiktok.com/@a/video/1', quality: 'mp3', name: 'Clip'}
+  sent.length = 0
+  assert.equal((await send(msg, frame)).ok, true)
+  assert.deepEqual([sent[0].quality, sent[0].name, sent[0].referrer], ['mp3', 'Clip', frame.tab.url])
+  sent.length = 0
+  for (const bad of [{...msg, quality: 'x'}, {...msg, id: 'short'}, {...msg, url: 'https://bank.test/'}, {...msg, url: 'file:///c:/x'}]) {
+    assert.equal((await send(bad, frame)).ok, false, JSON.stringify(bad))
+  }
+  assert.deepEqual(sent, [])
+})
+
+test('on a video site the button sends the address of that one video', async () => {
+  const anchor = href => ({href})
+  const box = (...links) => ({querySelectorAll: s => s === 'video' ? [1] : links.map(anchor), parentElement: null})
+  const player = (parentElement, extra) => video('blob:https://www.tiktok.com/x', {parentElement, ...extra})
+  const feed = 'https://www.tiktok.com/foryou'
+  const p = page([player(box('https://www.tiktok.com/@a', 'https://www.tiktok.com/@a/video/11?is_from=feed')), player(box('https://www.tiktok.com/@b'))],
+    [], () => ({ok: true}), {href: feed})
+  assert.deepEqual(p.boxes.map(b => b.host.hidden), [false, false])
+  await p.press(p.boxes[0].button)
+  assert.deepEqual(p.boxes[0].list.children.map(b => b.textContent), ['Tốt nhất', '1080p', '720p', 'Chỉ âm thanh MP3'])
+  await p.press(p.boxes[0].list.children[2])
+  assert.deepEqual([p.sent[0].type, p.sent[0].url, p.sent[0].quality], ['video', 'https://www.tiktok.com/@a/video/11', '720'])
+  // a feed that names no video is not guessed at
+  await p.press(p.boxes[1].button)
+  assert.match(p.boxes[1].button.textContent, /Mở riêng video/)
+  assert.equal(p.sent.length, 1)
+  const watch = page([video('blob:https://www.youtube.com/x')], [], () => ({ok: true}), {href: 'https://www.youtube.com/watch?v=abc&list=L&t=3'})
+  await watch.press(watch.boxes[0].button)
+  await watch.press(watch.boxes[0].list.children[0])
+  assert.equal(watch.sent[0].url, 'https://www.youtube.com/watch?v=abc')
+  // any other site: a player without a file hands over its page
+  const other = page([video('blob:https://site.test/x')], [], () => ({ok: true}))
+  await other.press(other.boxes[0].button)
+  await other.press(other.boxes[0].list.children[3])
+  assert.deepEqual([other.sent[0].url, other.sent[0].quality], ['https://site.test/watch', 'mp3'])
+})
+
 test('a button shows only where there is something to save, and not on a site turned off', async () => {
   const videos = () => [video('https://site.test/1.mp4'), video('blob:https://site.test/x'), video('https://site.test/3.webm', {mediaKeys: {}}), video('https://site.test/stream')]
   const p = page(videos(), [], () => ({ok: true}))
-  assert.deepEqual(p.boxes.map(b => b.host.hidden), [false, true, true, true])
+  assert.deepEqual(p.boxes.map(b => b.host.hidden), [false, false, true, true])
   assert.deepEqual(page(videos(), ['https://site.test/a.m3u8'], () => ({ok: true})).boxes.map(b => b.host.hidden), [false, false, true, true])
   const off = page(videos(), [], () => ({ok: true}), {off: ['site.test']})
   await tick()

@@ -1,12 +1,19 @@
-# WinApril Downloads (0.9.0)
+# WinApril Downloads (0.10.0)
 
 ## Use
 
 - **Queue** (Downloads page): "Download copied links" adds every HTTP(S) link on the clipboard (up
-  to 100). New files go to `Downloads\WinApril`; jobs made by 0.6.0 stay in
-  `%LOCALAPPDATA%\WinApril\Downloads\files` ("Older files"). An existing file is never
-  overwritten: the new one gets ` (1)`. Saved files carry the Windows "from the Internet" mark and
-  are never opened by WinApril.
+  to 100). Up to three downloads run at once and share the speed limit. A notice appears when a
+  download finishes. An existing file is never overwritten: the new one gets ` (1)`. Jobs made by
+  0.6.0 stay in `%LOCALAPPDATA%\WinApril\Downloads\files` ("Older files").
+- **Save folder** (Options): `Downloads\WinApril` unless another folder is chosen. Sorting into
+  `Video`, `Nhạc`, `Ảnh`, `Tài liệu`, `Tệp nén`, `Chương trình` and `Khác` is on by default and can
+  be switched off. Both apply to new files only; old files are not moved.
+- **Details** (click a name): kind, size, source, link, location, times and the failure reason.
+  "Open file" and "Show in folder" act only on the user's click. Saved files keep the Windows "from
+  the Internet" mark, so Windows still asks before it runs a program. "Remove from list" keeps the
+  file. "Delete the file" asks first, then moves it to the Recycle Bin. "Download again" and "Copy
+  link" use the page address kept for the item until the item is removed.
 - **Copied links** (Downloads > Browsers, off by default): when a single link to a known file type
   is copied, a notice appears. Only a click on it queues the link. What was copied before the switch
   was turned on, private clipboard content and excluded programs are not read.
@@ -28,10 +35,26 @@
   pasted links. The extension text is Vietnamese only.
 - **Access**: downloads, requests, cookies and all sites are granted at install. Takeover is on by
   default; an update from before 0.9.0 turns it on once.
-- **Video buttons**: on every site unless turned off for it in the popup, and only over a player with
-  something to save: direct MP4/WebM and finished HLS/DASH the page has loaded. Several sources ask
-  which one; several qualities ask which quality. Separate audio needs `ffmpeg.exe` beside
-  WinApril.exe.
+- **Video buttons**: on every site unless turned off for it in the popup, over a player with
+  something to save. On a known video site, and for a `blob:` player, the button sends the page of
+  the video and asks the quality. Otherwise it offers the direct MP4/WebM and finished HLS/DASH the
+  page has loaded.
+
+## Video
+
+- A page on a known video site (YouTube, TikTok, Facebook, Instagram, X, Vimeo, Reddit and others,
+  the list in `host/src/downloads/video.rs` and `browser/extension/rules.js`) goes to yt-dlp. So does
+  a link the direct engine finds to be a web page. Paste it into the queue, right-click it, or use
+  the button on the video. Quality: best, 1080p, 720p or MP3 only.
+- The first video download fetches `yt-dlp.exe`, `deno.exe`, `ffmpeg.exe` and `ffprobe.exe` from
+  their GitHub releases into `%LOCALAPPDATA%\WinApril\Downloads\tools` (about 190 MB download,
+  340 MB on disk) and checks each against the SHA-256 that GitHub reports. They are not in the
+  installer. yt-dlp is checked for an update at most once a day. Uninstall removes the folder.
+- Cookies: the extension hands the page's cookies to WinApril with a video page, except for Google
+  and YouTube, whose cookies are never taken. WinApril keeps them sealed with Windows DPAPI and gives
+  them to yt-dlp, in a temporary file deleted right after, only when the site asks for a sign-in.
+- No DRM, no live streams, no playlists. A site can refuse yt-dlp, and a video in a feed may have no
+  address of its own: open it on its own page first.
 
 ## Automatic takeover
 
@@ -55,19 +78,17 @@ is downloaded again by the browser.
 ## Protocol
 
 One JSON message per native process, at most 256 KiB. v2 operations: `ping`, `add`, `prepare`,
-`commit`, `abort`, `status`, `probe`. The 0.6.0 form `{id,url}` is still accepted for media. Replies
+`commit`, `abort`, `status`, `probe`, `video`. The 0.6.0 form `{id,url}` is still accepted for media. Replies
 carry `ok`, `id`, `version` and an error code, never a link.
 
 ## Limits
 
-- POST, `blob:`, single-use links and downloads protected by other headers stay in the browser.
-  Video buttons send no cookies. A server that gives a different file of the same size without
+- POST, single-use links and downloads protected by other headers stay in the browser. A server that gives a different file of the same size without
   cookies cannot be told apart.
 - Installers leave Chrome before its malware scan. The Windows "from the Internet" mark stays, so
   SmartScreen still checks them.
 - No DRM, encrypted or live streams, MSE capture, cross-origin media segments, HLS byte ranges or
-  discontinuities, or protected music. A blob player works only when its playlist is an ordinary
-  open file seen in that frame.
+  discontinuities, or protected music.
 - Up to five redirects; none from HTTPS to HTTP or from a public address to a local one (by literal
   address; a public name resolving to a private address is not detected). No proxy support.
 - The browser's safety verdict can still change after the takeover decision. Script and shortcut
@@ -76,9 +97,17 @@ carry `ok`, `id`, `version` and an error code, never a link.
   told from the extension's own.
 - Direct downloads resume with four ranges only with a strong ETag and known length.
 - The queue keeps full links (with query strings) in clear text until a job completes or is
-  cancelled, under `%LOCALAPPDATA%\WinApril\Downloads`.
+  cancelled. After that it keeps only an address without token-like parameters, until the item is
+  removed, under `%LOCALAPPDATA%\WinApril\Downloads`.
 - Uninstall removes registrations that point at the installed folder. Remove the unpacked
   extension in each browser yourself.
+
+## Checks (0.10.0)
+
+Rust library tests, including a fake yt-dlp; Node tests with fake browser APIs; Windows x64 cross
+build; installer and upgrade under Wine. Real downloads with yt-dlp on Linux: YouTube (MP4 and
+MP3) and a plain web page worked; TikTok, Vimeo and Facebook refused the test server. Not run on
+Windows, in a real browser or with a signed-in account.
 
 ## Checks (0.9.0)
 

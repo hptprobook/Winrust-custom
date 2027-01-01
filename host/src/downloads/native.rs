@@ -29,7 +29,7 @@ struct Request {
     qualities: Option<Vec<String>>,
     browser: Option<String>,
     extension: Option<String>,
-    /// With `prepare` only, after a fetch without them was refused.
+    /// With `prepare`, after a fetch without them was refused, and with `video`.
     cookie: Option<String>,
     referrer: Option<String>,
     agent: Option<String>,
@@ -106,6 +106,7 @@ fn add(
     name: Option<&str>,
     held: bool,
     session: Option<&str>,
+    page: Option<&str>,
 ) -> std::result::Result<bool, &'static str> {
     if !hex(&link.id) {
         return Err("invalid");
@@ -128,6 +129,8 @@ fn add(
             browser: true,
             held,
             session,
+            page,
+            ..Add::default()
         },
     )
     .map_err(|_| "conflict")?;
@@ -152,7 +155,7 @@ fn run(dir: &Path, host: &Host, r: Request) -> Outcome {
                 return Err("type");
             }
             let link = Link { id, url };
-            edit(dir, |q| Ok(add(q, &link, host, None, false, None))).map_err(io)??;
+            edit(dir, |q| Ok(add(q, &link, host, None, false, None, None))).map_err(io)??;
             ensure_app(dir, host);
             Ok(Reply::new())
         }
@@ -186,7 +189,7 @@ fn run(dir: &Path, host: &Host, r: Request) -> Outcome {
             let mut why = None;
             edit(dir, |q| {
                 for link in &items {
-                    match add(q, link, host, None, false, None) {
+                    match add(q, link, host, None, false, None, None) {
                         Ok(true) => duplicate += 1,
                         Ok(false) => {
                             added += 1;
@@ -245,6 +248,7 @@ fn run(dir: &Path, host: &Host, r: Request) -> Outcome {
                 (None, true) => return Err("duplicate"),
                 _ => {}
             }
+            let page = r.referrer.clone();
             let session = Session::new(r.cookie, r.referrer, r.agent)?;
             transfer::probe(&u, r.mime.as_deref(), r.size.filter(|n| *n > 0), session.as_ref())?;
             // Only take a download over when something is there to finish it.
@@ -255,9 +259,52 @@ fn run(dir: &Path, host: &Host, r: Request) -> Outcome {
                 Some(s) => Some(s.seal().ok_or("disk")?),
                 None => None,
             };
-            edit(dir, |q| Ok(add(q, &link, host, Some(&name), true, sealed.as_deref())))
-                .map_err(io)??;
+            edit(dir, |q| {
+                Ok(add(q, &link, host, Some(&name), true, sealed.as_deref(), page.as_deref()))
+            })
+            .map_err(io)??;
             Ok(fields(json!({"state": "held"})))
+        }
+        // A video page, for yt-dlp.
+        "video" => {
+            let id = r.id.filter(|id| hex(id)).ok_or("invalid")?;
+            let u = r.url.as_deref().and_then(|u| valid(u).ok()).ok_or("invalid")?;
+            let quality = match r.quality.as_deref().unwrap_or_default() {
+                "" => None,
+                q => Some(*video::QUALITIES.iter().find(|x| **x == q).ok_or("invalid")?),
+            };
+            // A Google account's cookies are never taken, whatever the extension sends.
+            let cookie = r.cookie.filter(|_| !video::private_site(&u));
+            let session = Session::new(cookie, r.referrer, r.agent)?;
+            let sealed = match &session {
+                Some(s) => Some(s.seal().ok_or("disk")?),
+                None => None,
+            };
+            let duplicate = edit(dir, |q| {
+                if q.pending() >= 1000 {
+                    return Ok(Err("full"));
+                }
+                let before = q.jobs.len();
+                let quality = quality.unwrap_or_else(|| q.quality());
+                q.add_with(
+                    u.as_str(),
+                    &id,
+                    Add {
+                        destination: host.destination.as_deref(),
+                        name: r.name.as_deref(),
+                        browser: true,
+                        session: sealed.as_deref(),
+                        video: quality,
+                        ..Add::default()
+                    },
+                )?;
+                Ok(Ok(q.jobs.len() == before))
+            })
+            .map_err(io)??;
+            let app = ensure_app(dir, host);
+            Ok(fields(json!({
+                "added": u32::from(!duplicate), "duplicate": u32::from(duplicate), "app": app
+            })))
         }
         "commit" | "abort" | "status" => {
             let id = r.id.filter(|id| hex(id)).ok_or("invalid")?;

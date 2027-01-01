@@ -178,6 +178,55 @@ fn the_browser_tab_fits_and_offers_only_what_the_state_allows() {
 }
 
 #[test]
+fn a_download_opens_its_details_and_the_save_options_fit() {
+    use crate::downloads::Action;
+    let job = |status: &str, extra: &str| {
+        serde_json::from_str(&format!(
+            r#"{{"id":7,"request":"","url":"https://example.test/v","name":"{} đoạn phim.mp4","status":"{status}","qualities":[],"choice":0,"selected":false{extra}}}"#,
+            "rất dài ".repeat(20)
+        ))
+        .unwrap()
+    };
+    let long = format!(
+        r#","video":"1080","site":"youtube.com","link":"https://example.test/{}","reload":true,"size":123456789,"added":1,"finished":2,"file":"D:/Tải về/{}.mp4","error":"auth","detail":"{}""#,
+        "a".repeat(300),
+        "b".repeat(200),
+        "Sign in to confirm. ".repeat(10)
+    );
+    for language in [Lang::Vi, Lang::En] {
+        let mut view = View::default();
+        view.settings.language = language;
+        for (status, extra) in [("Done", long.as_str()), ("Failed", long.as_str()), ("Running", ""), ("Paused", "")] {
+            view.downloads.queue.jobs = vec![job(status, extra)];
+            view.downloads.detail = None;
+            view.downloads.error = true;
+            let list = page_items(&view, Page::Downloads);
+            check(&list, WIDTH, HEIGHT, status);
+            let has = |items: &[Item], a| items.iter().any(|i| i.cmd == Some(Cmd::Downloads(a)));
+            assert!(has(&list, Action::Detail(Some(7))) && has(&list, Action::Options(true)));
+            view.downloads.detail = Some(7);
+            let detail = page_items(&view, Page::Downloads);
+            check(&detail, WIDTH, HEIGHT, status);
+            assert!(has(&detail, Action::Detail(None)) && has(&detail, Action::Remove(7)));
+            assert_eq!(has(&detail, Action::ShowFile(7)), status == "Done");
+            assert_eq!(has(&detail, Action::Reload(7)), !extra.is_empty() && status != "Running");
+            assert_eq!(has(&detail, Action::CopyLink(7)), !extra.is_empty());
+        }
+        view.downloads.detail = None;
+        view.downloads.options = true;
+        view.downloads.folder = format!("C:/Users/{}/Downloads/WinApril", "Tên".repeat(40));
+        for folder in [String::new(), "D:/Kho".into()] {
+            view.downloads.queue.folder = folder.clone();
+            let items = page_items(&view, Page::Downloads);
+            check(&items, WIDTH, HEIGHT, "save options");
+            let has = |a| items.iter().any(|i| i.cmd == Some(Cmd::Downloads(a)));
+            assert!(has(Action::ChooseFolder) && has(Action::Sort) && has(Action::Options(false)));
+            assert_eq!(has(Action::DefaultFolder), !folder.is_empty());
+        }
+    }
+}
+
+#[test]
 fn library_virtual_grid_199() {
     use crate::library::Action::*;
     let entries:Vec<_>=(0..199).map(|i|format!("D:/Hình/Đồi {i}.{}",if i%2==0{"png"}else{"mp4"})).collect();
@@ -396,11 +445,13 @@ fn with_list(list: List, language: Lang) -> (View, Page) {
     let page = match list {
         List::Layout | List::Layer => Page::Wallpaper,
         List::Filter | List::Density => Page::Library,
+        List::Kind | List::VideoQuality => Page::Downloads,
     };
+    view.downloads.options = list == List::VideoQuality;
     (view, page)
 }
 
-const LISTS: [List; 4] = [List::Layout, List::Layer, List::Filter, List::Density];
+const LISTS: [List; 6] = [List::Layout, List::Layer, List::Filter, List::Density, List::Kind, List::VideoQuality];
 
 #[test]
 fn an_open_list_sits_under_its_field_and_marks_the_value_in_use() {

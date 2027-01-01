@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WinApril Downloads",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "minimum_chrome_version": "110",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2tVYGSRcE9vboOjPGSssIW/hMpI8F+IG1H/LOEyFPSpcZh79RVWiWwmelwYS9WAD6CQUKXoHcNjHQManHKoU83OciH/e6aD528jE1Efh1+SfeOK6CuQrjyxteT1iqQ8aVPT3uhDxNF4k3hl0+bgrQNYqMb1bt95AkQyp6BORi8C+BhGY0H77eTTCzgPY8BgWMREEH/GK6RjoyKhH7NsSsht7Ild3yLtkORC6+sjm+pSEBf3Rqsmyy5Po4fkOBiPG0rl0sm2p5D2WD7MNPKdBiS4J21M7ijEiypj4F/382TGMKkb0oQR3h6IJ9QCc8tRYxB5Utmm1DmMLqlJeaK4pXwIDAQAB",
   "incognito": "not_allowed",

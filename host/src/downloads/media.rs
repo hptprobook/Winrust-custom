@@ -1,4 +1,4 @@
-use super::transfer::{copy, get};
+use super::transfer::{copy, get, gzipped, plain};
 use super::*;
 use std::{
     io::Read,
@@ -33,7 +33,7 @@ fn same_site(a: &Agent, u: &Url) -> Media<(Url, ureq::http::Response<ureq::Body>
 fn manifest(a: &Agent, u: &Url, p: &Progress) -> Media<String> {
     let mut r = same_site(a, u)?.1;
     let mut data = Vec::new();
-    let mut reader = r.body_mut().as_reader().take(1_048_577);
+    let mut reader = plain(&mut r).take(1_048_577);
     let mut buf = [0; 8192];
     loop {
         p.check().map_err(|_| Failed)?;
@@ -305,9 +305,15 @@ pub(super) fn download(
     j: &mut Job,
     p: &Progress,
 ) -> Media<()> {
-    let exe = std::env::current_exe()
+    let mut exe = std::env::current_exe()
         .map_err(|_| Status::Muxer)?
         .with_file_name("ffmpeg.exe");
+    if !exe.is_file()
+        && let Some(downloads) = path.parent()
+    {
+        exe = super::video::muxer(downloads, p);
+        p.check().map_err(|_| Status::Failed)?;
+    }
     download_with(a, u, path, out, j, p, &exe)
 }
 fn download_with(
@@ -335,7 +341,9 @@ fn download_with(
         let mut f = File::create(&file).map_err(|_| Failed)?;
         for url in urls {
             p.check().map_err(|_| Failed)?;
-            copy(same_site(a, url)?.1, &mut f, p, None).map_err(|_| Failed)?
+            let r = same_site(a, url)?.1;
+            let unpack = gzipped(&r) == Ok(true);
+            copy(r, &mut f, p, None, unpack).map_err(|_| Failed)?
         }
         inputs.push(file)
     }

@@ -1150,9 +1150,10 @@ dependencies = [
 
 [[package]]
 name = "winapril"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "embed-resource",
+ "flate2",
  "image",
  "miniz_oxide 0.8.9",
  "resvg",

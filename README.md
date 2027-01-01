@@ -2,7 +2,7 @@
 
 One Windows desktop app: WinRust taskbar and Start menu, frame-rust live wallpapers and
 Flameshot capture, run by one host with one tray icon. Vietnamese (default) and English.
-Version 0.9.0 (pre-release). Status: **0.9.0 is not yet checked on Windows or on any battery
+Version 0.10.0 (pre-release). Status: **0.10.0 is not yet checked on Windows or on any battery
 device**.
 
 Run `WinApril.exe` from the assembled folder (see `BUILD.md`). Explorer stays the
@@ -45,9 +45,12 @@ Windows shell. Autostart is off.
   limits: `docs/canvas.md`.
 - Clipboard history (Clipboard page, off by default): text, pictures and file paths, encrypted on
   this computer, opened with Alt+Shift+V. Details and limits: `docs/clipboard.md`.
-- Downloads (Downloads page): a queue for HTTP(S) files and unencrypted HLS/DASH video, with
-  pause, resume, a speed limit and a pill on the WinApril taskbar. New downloads are saved in
-  `Downloads\WinApril`. The optional Chrome/Edge extension adds "Tải bằng WinApril" to the
+- Downloads (Downloads page): a queue for HTTP(S) files and video, three at a time, with pause,
+  resume, a speed limit, a notice when done and a pill on the WinApril taskbar. Video pages
+  (YouTube, TikTok, Facebook and others) are downloaded with yt-dlp in best, 1080p, 720p or MP3;
+  the tools (about 190 MB) are fetched from GitHub on first use. Files are sorted into folders by
+  kind under `Downloads\WinApril` or a folder you choose; click a name for details, open or delete.
+  The optional Chrome/Edge extension adds "Tải bằng WinApril" to the
   right-click menu, sends links from a page or a pasted list, puts a button on video players and
   takes over the browser's downloads, also files that need your sign-in. Connect each browser under
   Downloads > Browsers. Noticing copied file links is off by default. Details and limits:

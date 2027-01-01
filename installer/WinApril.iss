@@ -1,7 +1,7 @@
 ; WinApril installer (Inno Setup 6.7.4). Packs a finished dist folder; it does not build.
 ; Windows:  ISCC.exe /DPayload=C:\path\WinApril installer\WinApril.iss
 ; Linux:    installer/build-installer.sh <portable.zip>
-#define AppVersion "0.9.0"
+#define AppVersion "0.10.0"
 #ifndef Payload
   #define Payload "..\dist\WinApril"
 #endif
@@ -62,6 +62,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\org.winapril.d
 Name: "{group}\WinApril"; Filename: "{app}\WinApril.exe"
 Name: "{group}\{cm:UninstallProgram,WinApril}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\WinApril"; Filename: "{app}\WinApril.exe"; Tasks: desktopicon
+
+; yt-dlp, Deno and ffmpeg, which WinApril fetched itself for videos
+[UninstallDelete]
+Type: filesandordirs; Name: "{localappdata}\WinApril\Downloads\tools"
 
 [Run]
 Filename: "{app}\WinApril.exe"; Description: "{cm:LaunchProgram,WinApril}"; Flags: nowait postinstall skipifsilent; AfterInstall: ShowPanelOnFirstRun

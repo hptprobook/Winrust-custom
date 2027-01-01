@@ -90,10 +90,10 @@ async function reconcile() {
 
 // --- sign-in downloads: the cookies go along only after a fetch without them was refused
 const SIGNIN = ['auth', 'html', 'size', 'gone', 'server']
-async function session(url, referrer) {
+async function session(url, referrer, signedIn = true) {
   const jar = new Map()
   // the second list holds partitioned cookies; older browsers refuse the argument
-  for (const query of [{url}, {url, partitionKey: {topLevelSite: new URL(url).origin}}]) {
+  for (const query of signedIn ? [{url}, {url, partitionKey: {topLevelSite: new URL(url).origin}}] : []) {
     let found = []
     try { found = await chrome.cookies.getAll(query) } catch {}
     for (const c of found) jar.set(c.name + '\n' + c.path, c.name ? c.name + '=' + c.value : c.value)
@@ -107,6 +107,14 @@ async function prepare(message, referrer) {
   const reply = await native(message)
   if (reply.ok || !SIGNIN.includes(reply.error)) return reply
   return native({...message, ...await session(message.url, referrer)})
+}
+
+// --- a video page goes to yt-dlp. The app keeps the sign-in sealed and uses it only if the site asks.
+async function video(url, referrer, {id = newId(), name = '', quality = ''} = {}) {
+  const message = {v: 2, op: 'video', id, url: url.href, ...await session(url.href, referrer, !privateSite(url))}
+  if (name) message.name = name.slice(0, 200)
+  if (quality) message.quality = quality
+  return native(message)
 }
 
 async function takeover(download) {
@@ -157,11 +165,19 @@ chrome.webRequest.onBeforeRequest.addListener(seen, {urls: ['http://*/*', 'https
 chrome.downloads.onDeterminingFilename.addListener(determining)
 
 // --- video buttons: on every site, except the ones turned off in the popup
+const siteOf = u => u.hostname.split('.').slice(-2).join('.')
 async function fromPage(msg, sender) {
   const page = link(sender.tab.url || sender.url)
   const {playerOff = []} = await chrome.storage.local.get('playerOff')
   if (!page || !link(sender.url) || playerOff.includes(page.hostname)) return {ok: false, error: 'invalid'}
   const url = link(msg.url)
+  if (msg.type === 'video') {
+    // a player may only ask for its own site, or a known video site
+    if (!url || !(platform(url) || siteOf(url) === siteOf(link(sender.url)))) return {ok: false, error: 'type'}
+    if (!/^[0-9a-f]{32}$/.test(msg.id) || !QUALITIES.includes(msg.quality)) return {ok: false, error: 'invalid'}
+    const reply = await video(url, page.href, {id: msg.id, quality: msg.quality, name: String(msg.name || '')})
+    return {ok: reply.ok, error: reply.error}
+  }
   if (!url || !MEDIA.includes(typeOf(url.pathname))) return {ok: false, error: 'type'}
   if (msg.type === 'probe') {
     const reply = await native({v: 2, op: 'probe', url: url.href})
@@ -182,15 +198,19 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 
 // --- right click: the same check as a takeover, so a sign-in file works here too
 async function save(url, referrer) {
+  if (platform(url)) return video(url, referrer)
   const id = newId()
   const add = () => native({v: 2, op: 'add', id, url: url.href})
   if (['m3u8', 'mpd'].includes(typeOf(url.pathname))) return add()
   const reply = await prepare({v: 2, op: 'prepare', id, url: url.href}, referrer)
+  // a page instead of a file: there may be a video on it
+  if (reply.error === 'html') return video(url, referrer)
   return reply.ok ? native({v: 2, op: 'commit', id}) : reply
 }
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== 'winapril' || tab?.incognito) return
-  const url = link(info.linkUrl || info.srcUrl)
+  // a player that only has a blob: address stands for its page
+  const url = link(info.linkUrl || info.srcUrl) || (info.mediaType === 'video' ? link(info.frameUrl || info.pageUrl) : null)
   const reply = url ? await save(url, info.pageUrl) : {ok: false, error: 'type'}
   if (!reply.ok) await note(reply.error, url ? urlName(url) : '')
   await badge(reply.ok, tab?.id)

@@ -1,17 +1,19 @@
-use super::{BODY, Builder, Cmd, Kind, LEFT, Lang, Switch};
-use crate::downloads::{Action::*, BrowserView, Status::*, View as Data, bridge, seen};
+use super::{BODY, Builder, Cmd, Kind, LEFT, Lang, List, Rect, Switch, View, select};
+use crate::downloads::{
+    self, Action::*, BrowserView, Job, Live, Status::*, View as Data, bridge, names, seen, video,
+};
 use crate::settings::Settings;
-fn progress(v: &Data) -> String {
-    let amount = match v.bytes.saturating_mul(100).checked_div(v.total) {
+fn progress(bytes: u64, total: u64, speed: u64) -> String {
+    let amount = match bytes.saturating_mul(100).checked_div(total) {
         Some(n) => format!("{n}%"),
-        None => format!("{:.1} MiB", v.bytes as f64 / 1048576.),
+        None => format!("{:.1} MiB", bytes as f64 / 1048576.),
     };
-    format!("{amount}  ·  {} KiB/s", v.speed / 1024)
+    format!("{amount}  ·  {} KiB/s", speed / 1024)
 }
 pub fn summary(v: &Data, l: Lang) -> String {
     let name = l.pick("Tải xuống", "Downloads");
     if v.queue.jobs.iter().any(|j| j.status == Running) {
-        format!("↓  {}", progress(v))
+        format!("↓  {}", progress(v.bytes, v.total, v.speed))
     } else {
         format!(
             "{name}  ·  {}",
@@ -30,7 +32,15 @@ fn ago(b: &Builder, seconds: u64) -> String {
     format!("{} {n} {} {}", b.t("liên lạc", "heard"), b.t(vi, en), b.t("trước", "ago"))
 }
 /// Why a transfer failed, by the code the engine keeps with the job.
-fn failure(b: &Builder, code: &str) -> String {
+fn failure(b: &Builder, j: &Job) -> String {
+    let code = j.error.as_str();
+    if !j.video.is_empty() && code == "auth" {
+        return if url::Url::parse(&j.link).is_ok_and(|u| video::private_site(&u)) {
+            b.t("Cần đăng nhập Google: WinApril không dùng tài khoản Google", "Needs a Google sign-in, which WinApril does not use")
+        } else {
+            b.t("Cần đăng nhập: bấm nút Tải bằng WinApril trong trình duyệt", "Sign-in needed: use the button in the browser")
+        };
+    }
     match code {
         "name" => b.t("Tên tệp không hợp lệ", "Invalid file name"),
         "disk" => b.t("Không ghi được vào thư mục tải xuống", "Cannot write to the download folder"),
@@ -43,14 +53,188 @@ fn failure(b: &Builder, code: &str) -> String {
         "server" => b.t("Máy chủ báo lỗi, thử lại sau", "Server error, try again later"),
         "redirect" => b.t("Chuyển hướng không an toàn", "Unsafe redirect"),
         "network" => b.t("Lỗi mạng", "Network error"),
+        "unsupported" => b.t("Máy chủ nén kiểu lạ: hãy tải bằng trình duyệt", "Unknown compression: use the browser"),
         "protected" => b.t("Nội dung được bảo vệ, không hỗ trợ", "Protected media is not supported"),
+        "blocked" => b.t("Trang đang chặn tải, thử lại sau", "The site is blocking downloads, try later"),
+        "site" => b.t("Trang này chưa được hỗ trợ", "This site is not supported"),
+        "novideo" => b.t("Không thấy video: mở video ở trang riêng rồi tải", "No video found: open it on its own page"),
+        "live" => b.t("Không tải được buổi phát trực tiếp", "Live streams cannot be downloaded"),
+        "playlist" => b.t("Chưa tải cả danh sách phát: mở từng video", "Playlists are not supported: open one video"),
+        "tools" => b.t("Không tải được công cụ video, kiểm tra mạng", "Cannot fetch the video tools, check the network"),
+        "video" => b.t("Không tải được video này", "This video could not be downloaded"),
+        "page" => b.t("Liên kết là trang web, không phải tệp", "The link is a web page, not a file"),
         _ => b.t("Lỗi tải hoặc ghép tệp", "Transfer or mux failed"),
+    }
+}
+pub(super) fn state(b: &Builder, j: &Job, live: Option<&Live>) -> String {
+    match j.status {
+        Queued => b.t("Đang chờ", "Queued"),
+        Running => match live {
+            Some(l) if l.stage == video::STAGE_TOOLS => {
+                format!("{}  ·  {:.0} MiB", b.t("Đang tải công cụ video lần đầu", "Fetching the video tools"), l.bytes as f64 / 1048576.)
+            }
+            Some(l) if l.stage == video::STAGE_JOIN => b.t("Đang ghép tệp", "Joining the file"),
+            Some(l) => progress(l.bytes, l.total, l.speed),
+            None => b.t("Đang tải", "Downloading"),
+        },
+        Paused => b.t("Tạm dừng", "Paused"),
+        Done => b.t("Đã tải", "Complete"),
+        Cancelled => b.t("Đã hủy", "Cancelled"),
+        Failed => failure(b, j),
+        Held => b.t("Đang chờ trình duyệt xác nhận", "Waiting for the browser to confirm"),
+        Choose => b.t("Chọn chất lượng", "Choose quality"),
+        Muxer => b.t("Không ghép được: thiếu ffmpeg.exe", "Cannot join: ffmpeg.exe is missing"),
+        Unsupported => b.t("Không hỗ trợ định dạng, mã hóa hoặc trực tiếp", "Unsupported format, encryption or live stream"),
+    }
+}
+/// The kind filter's entry: 0 = every kind, then the folders files are sorted into.
+pub(super) fn kind_name(at: usize, l: Lang) -> &'static str {
+    match at {
+        0 => l.pick("Mọi loại", "All kinds"),
+        1 => l.pick(names::CATEGORIES[0], "Video"),
+        2 => l.pick(names::CATEGORIES[1], "Music"),
+        3 => l.pick(names::CATEGORIES[2], "Pictures"),
+        4 => l.pick(names::CATEGORIES[3], "Documents"),
+        5 => l.pick(names::CATEGORIES[4], "Archives"),
+        6 => l.pick(names::CATEGORIES[5], "Programs"),
+        _ => l.pick(names::CATEGORIES[6], "Other"),
+    }
+}
+pub(super) fn quality_name(at: usize, l: Lang) -> &'static str {
+    match at {
+        0 => l.pick("Tốt nhất", "Best"),
+        1 => "1080p",
+        2 => "720p",
+        _ => l.pick("Chỉ âm thanh MP3", "Audio only (MP3)"),
+    }
+}
+fn since(b: &Builder, then: u64) -> String {
+    let seconds = seen::now().saturating_sub(then);
+    let (n, vi, en) = match seconds {
+        0..60 => return b.t("vừa xong", "just now"),
+        60..3600 => (seconds / 60, "phút", "min"),
+        3600..86400 => (seconds / 3600, "giờ", "h"),
+        _ => (seconds / 86400, "ngày", "days"),
+    };
+    format!("{n} {} {}", b.t(vi, en), b.t("trước", "ago"))
+}
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1048576 => format!("{:.0} KiB", bytes as f64 / 1024.),
+        1048576..1073741824 => format!("{:.1} MiB", bytes as f64 / 1048576.),
+        _ => format!("{:.2} GiB", bytes as f64 / 1073741824.),
+    }
+}
+fn back(b: &mut Builder, cmd: downloads::Action) {
+    b.button(792, 82, 196, b.t("‹ Hàng đợi", "‹ Queue"), false, Cmd::Downloads(cmd));
+}
+fn detail(b: &mut Builder, v: &Data, j: &Job) {
+    back(b, Detail(None));
+    let live = v.live.iter().find(|l| l.id == j.id);
+    let name = live.map(|l| l.name.as_str()).filter(|n| !n.is_empty()).unwrap_or(&j.name);
+    b.label(LEFT, 137, BODY, Kind::Heading, name.into());
+    let mut rows = vec![
+        (b.t("Trạng thái", "State"), state(b, j, live)),
+        (b.t("Loại", "Kind"), kind_name(names::category(&j.name) + 1, b.lang).to_string()),
+    ];
+    let size = if j.size > 0 { j.size } else { live.map_or(0, |l| l.total) };
+    if size > 0 {
+        rows.push((b.t("Dung lượng", "Size"), size_text(size)));
+    }
+    if !j.video.is_empty() {
+        let at = video::QUALITIES.iter().position(|q| *q == j.video).unwrap_or(0);
+        rows.push((b.t("Chất lượng", "Quality"), quality_name(at, b.lang).into()));
+    }
+    if !j.site.is_empty() {
+        rows.push((b.t("Nguồn", "Source"), j.site.clone()));
+    }
+    if !j.link.is_empty() {
+        rows.push((b.t("Liên kết", "Link"), j.link.clone()));
+    }
+    let file = downloads::file_of(j);
+    let place = file.as_ref().map(|f| f.display().to_string()).unwrap_or_else(|| j.dir.clone());
+    if !place.is_empty() {
+        rows.push((b.t("Lưu tại", "Saved in"), place));
+    }
+    if j.added > 0 {
+        rows.push((b.t("Thêm lúc", "Added"), since(b, j.added)));
+    }
+    if j.finished > 0 {
+        rows.push((b.t("Xong lúc", "Finished"), since(b, j.finished)));
+    }
+    for (i, (label, value)) in rows.into_iter().enumerate() {
+        let y = 170 + i as i32 * 30;
+        b.label(LEFT, y, 130, Kind::Field, label);
+        b.label(LEFT + 138, y, BODY - 138, Kind::Text, value);
+    }
+    if !j.detail.is_empty() && matches!(j.status, Failed | Unsupported) {
+        b.push(LEFT, 466, BODY, 40, Kind::Notice, j.detail.clone(), String::new(), None);
+    }
+    let mut actions = Vec::new();
+    if file.is_some() {
+        actions.push((b.t("Mở tệp", "Open file"), true, OpenFile(j.id)));
+    }
+    if j.status == Done {
+        actions.push((b.t("Mở thư mục", "Show in folder"), false, ShowFile(j.id)));
+    }
+    if !j.link.is_empty() {
+        let copy = if v.copied { b.t("Đã sao chép ✓", "Copied ✓") } else { b.t("Sao chép liên kết", "Copy link") };
+        actions.push((copy, false, CopyLink(j.id)));
+        if j.reload && !matches!(j.status, Queued | Running | Held) {
+            actions.push((b.t("Tải lại", "Download again"), false, Reload(j.id)));
+        }
+    }
+    for (i, (text, primary, action)) in actions.into_iter().enumerate() {
+        b.button(LEFT + i as i32 * 178, 520, 170, text, primary, Cmd::Downloads(action));
+    }
+    b.button(LEFT, 569, 230, b.t("Xóa khỏi danh sách", "Remove from list"), false, Cmd::Downloads(Remove(j.id)));
+    if file.is_some() {
+        b.button(LEFT + 238, 569, 200, b.t("Xóa cả tệp", "Delete the file"), false, Cmd::Downloads(DeleteFile(j.id)));
+    }
+    if v.error {
+        b.label(LEFT, 620, BODY, Kind::Warning, b.t("Không thực hiện được thao tác vừa rồi.", "That action did not work."));
+    }
+}
+fn options(b: &mut Builder, view: &View) {
+    let v = &view.downloads;
+    back(b, Options(false));
+    b.label(LEFT, 137, BODY, Kind::Heading, b.t("Thư mục lưu", "Save folder"));
+    let folder = if v.queue.folder.is_empty() { &v.folder } else { &v.queue.folder };
+    b.push(LEFT, 164, BODY, 40, Kind::Text, folder.clone(), String::new(), None);
+    b.button(LEFT, 208, 200, b.t("Chọn thư mục", "Choose folder"), false, Cmd::Downloads(ChooseFolder));
+    if !v.queue.folder.is_empty() {
+        b.button(LEFT + 208, 208, 200, b.t("Dùng mặc định", "Use the default"), false, Cmd::Downloads(DefaultFolder));
+    }
+    b.push(
+        LEFT,
+        268,
+        BODY,
+        66,
+        Kind::Toggle { on: !v.queue.flat },
+        b.t("Tự phân loại vào thư mục", "Sort into folders"),
+        b.t("Video, Nhạc, Ảnh, Tài liệu, Tệp nén, Chương trình, Khác. Chỉ áp dụng cho tệp mới.", "Video, music, pictures, documents, archives, programs, other. New files only."),
+        Some(Cmd::Downloads(Sort)),
+    );
+    b.label(LEFT, 352, BODY, Kind::Heading, b.t("Chất lượng video mặc định", "Default video quality"));
+    select::field(b, view, List::VideoQuality, Rect { x: LEFT, y: 380, w: 240, h: 36 });
+    b.label(LEFT, 436, BODY, Kind::Heading, b.t("Công cụ tải video", "Video tools"));
+    let tools = match &v.tools {
+        Some(version) => format!("yt-dlp {version}, Deno, ffmpeg  ·  {}", b.t("yt-dlp tự cập nhật mỗi ngày", "yt-dlp updates itself daily")),
+        None => b.t(
+            "Lần tải video đầu tiên sẽ tải khoảng 190 MB (yt-dlp, Deno, ffmpeg) từ GitHub.",
+            "The first video download fetches about 190 MB (yt-dlp, Deno, ffmpeg) from GitHub.",
+        ),
+    };
+    b.label(LEFT, 462, BODY, Kind::Text, tools);
+    if v.error {
+        b.label(LEFT, 500, BODY, Kind::Warning, b.t("Không thực hiện được thao tác vừa rồi.", "That action did not work."));
     }
 }
 fn browser(b: &mut Builder, v: &Data, s: &Settings, tab: &BrowserView) {
     let intro = b.t(
-        "Nhận tệp và video từ Chrome, Edge. Chỉ gửi liên kết công khai; không gửi cookie hay mật khẩu.",
-        "Take files and videos from Chrome and Edge. Public links only; no cookies or passwords are sent.",
+        "Nhận tệp và video từ Chrome, Edge. Cookie chỉ gửi khi máy chủ đòi đăng nhập; mật khẩu không gửi.",
+        "Take files and videos from Chrome and Edge. Cookies are sent only when a sign-in is needed; no passwords.",
     );
     b.label(LEFT, 137, BODY, Kind::Text, intro);
     for (i, browser) in bridge::BROWSERS.into_iter().enumerate() {
@@ -119,11 +303,18 @@ fn browser(b: &mut Builder, v: &Data, s: &Settings, tab: &BrowserView) {
         b.label(LEFT, 674, BODY, Kind::Warning, b.t("Không thực hiện được thao tác vừa rồi.", "That action did not work."));
     }
 }
-pub(super) fn page(b: &mut Builder, v: &Data, s: &Settings) {
+pub(super) fn page(b: &mut Builder, view: &View) {
+    let (v, s) = (&view.downloads, &view.settings);
     let q = &v.queue;
     if let Some(tab) = &v.browser {
-        b.button(792, 82, 196, b.t("‹ Hàng đợi", "‹ Queue"), false, Cmd::Downloads(Browser(false)));
+        back(b, Browser(false));
         return browser(b, v, s, tab);
+    }
+    if v.options {
+        return options(b, view);
+    }
+    if let Some(j) = v.detail.and_then(|id| q.jobs.iter().find(|j| j.id == id)) {
+        return detail(b, v, j);
     }
     b.button(792, 82, 196, b.t("Trình duyệt ›", "Browsers ›"), false, Cmd::Downloads(Browser(true)));
     let rate = if q.limit == 0 {
@@ -159,7 +350,7 @@ pub(super) fn page(b: &mut Builder, v: &Data, s: &Settings) {
         b.label(
             LEFT,
             191,
-            BODY,
+            370,
             Kind::Warning,
             b.t(
                 "Kiểm tra liên kết HTTP(S) và quyền lưu tệp.",
@@ -170,13 +361,16 @@ pub(super) fn page(b: &mut Builder, v: &Data, s: &Settings) {
         b.label(
             LEFT,
             191,
-            BODY,
+            370,
             Kind::Text,
-            b.t(
-                "Hàng đợi và lịch sử  ·  Chỉ tải nội dung bạn có quyền lưu.",
-                "Queue and history  ·  Only download content you have permission to save.",
-            ),
+            b.t("Bấm vào tên tệp để xem chi tiết.", "Click a name for its details."),
         )
+    }
+    select::field(b, view, List::Kind, Rect { x: 648, y: 184, w: 136, h: 36 });
+    b.push(792, 184, 196, 36, Kind::Button { primary: false }, b.t("Tùy chọn ›", "Options ›"), String::new(), Some(Cmd::Downloads(Options(true))));
+    let count = q.jobs.iter().filter(|j| v.shows(j)).count();
+    if !q.jobs.is_empty() && count == 0 {
+        b.label(LEFT, 270, BODY, Kind::Heading, b.t("Không có tệp thuộc loại này.", "No file of this kind."))
     }
     if q.jobs.is_empty() {
         b.label(
@@ -190,7 +384,7 @@ pub(super) fn page(b: &mut Builder, v: &Data, s: &Settings) {
             ),
         )
     }
-    for (i, j) in q.jobs.iter().rev().skip(v.offset).take(6).enumerate() {
+    for (i, j) in q.jobs.iter().rev().filter(|j| v.shows(j)).skip(v.offset).take(6).enumerate() {
         let y = 227 + i as i32 * 68;
         b.push(
             LEFT,
@@ -202,26 +396,10 @@ pub(super) fn page(b: &mut Builder, v: &Data, s: &Settings) {
             String::new(),
             None,
         );
-        b.label(LEFT + 14, y + 6, 340, Kind::Heading, j.name.clone());
-        let state = match j.status {
-            Queued => b.t("Đang chờ", "Queued"),
-            Running => progress(v),
-            Paused => b.t("Tạm dừng", "Paused"),
-            Done => b.t("Đã tải", "Complete"),
-            Cancelled => b.t("Đã hủy", "Cancelled"),
-            Failed => failure(b, &j.error),
-            Held => b.t("Đang chờ trình duyệt xác nhận", "Waiting for the browser to confirm"),
-            Choose => b.t("Chọn chất lượng", "Choose quality"),
-            Muxer => b.t(
-                "Cần ffmpeg.exe cạnh WinApril.exe",
-                "Place ffmpeg.exe beside WinApril.exe",
-            ),
-            Unsupported => b.t(
-                "Không hỗ trợ định dạng, mã hóa hoặc trực tiếp",
-                "Unsupported format, encryption or live stream",
-            ),
-        };
-        b.label(LEFT + 14, y + 32, 350, Kind::Text, state);
+        let live = v.live.iter().find(|l| l.id == j.id);
+        let name = live.map(|l| l.name.as_str()).filter(|n| !n.is_empty()).unwrap_or(&j.name);
+        b.push(LEFT + 14, y + 4, 340, 28, Kind::Quiet, name.into(), "left".into(), Some(Cmd::Downloads(Detail(Some(j.id)))));
+        b.label(LEFT + 14, y + 32, 350, Kind::Text, state(b, j, live));
         if matches!(j.status, Done | Cancelled) {
             continue;
         }
@@ -263,7 +441,6 @@ pub(super) fn page(b: &mut Builder, v: &Data, s: &Settings) {
     if q.jobs.iter().any(|j| j.dir.is_empty() && j.status == Done) {
         b.button(LEFT + 320, 654, 160, b.t("Thư mục tệp cũ", "Older files"), false, Cmd::Downloads(OldFolder));
     }
-    let count = q.jobs.len();
     if count > 6 {
         b.label(
             LEFT,

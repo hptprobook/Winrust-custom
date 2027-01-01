@@ -161,7 +161,7 @@ fn a_sign_in_download_carries_the_cookie_until_it_is_done() {
     let mut job = edit(d.path(), |q| Ok(q.jobs[0].clone())).unwrap();
     assert!(!job.session.is_empty());
     transfer::run(d.path(), &mut job, &Progress::new(0)).unwrap();
-    assert_eq!(fs::read(out.join(&job.name)).unwrap(), b"private");
+    assert_eq!(fs::read(&job.file).unwrap(), b"private");
     discard_url(&mut job);
     assert!(job.session.is_empty());
     stop.store(true, Relaxed);
@@ -197,7 +197,8 @@ fn a_finished_file_is_named_safely_and_never_overwrites() {
     let out = d.path().join("out");
     fs::create_dir_all(&out).unwrap();
     fs::write(out.join("báo cáo.pdf"), "mine").unwrap();
-    let mut q = Queue::default();
+    // without sorting, so that both land in the same folder
+    let mut q = Queue { flat: true, ..Queue::default() };
     q.add_with(&format!("{url}/named"), "", Add { destination: Some(&out), ..Add::default() }).unwrap();
     let job = &mut q.jobs[0];
     transfer::run(d.path(), job, &Progress::new(0)).unwrap();
@@ -241,4 +242,76 @@ fn qualities_come_only_from_open_manifests() {
     assert!(!locked.to_string().contains("127.0.0.1"));
     stop.store(true, Relaxed);
     handle.join().unwrap();
+}
+
+fn pack(data: &[u8]) -> Vec<u8> {
+    let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut out, data).unwrap();
+    out.finish().unwrap()
+}
+
+#[test]
+fn a_body_the_server_gzipped_on_its_own_is_unpacked() {
+    let file: Vec<u8> = (0..60_000u32).flat_map(|n| (n % 251).to_le_bytes()).collect();
+    let packed = pack(&file);
+    let served = packed.clone();
+    let ranged = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = ranged.clone();
+    let (url, stop, t) = server(move |request| {
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        if request.to_ascii_lowercase().contains("\r\nrange:") {
+            seen.fetch_add(1, Relaxed);
+        }
+        let encoding = if path == "/br.bin" { "br" } else { "gzip" };
+        let kind = if path == "/typed" { "Content-Type: application/x-gzip\r\n" } else { "" };
+        // what S3 and CloudFront send for a file stored packed, asked for or not
+        let mut out = reply(
+            "200 OK",
+            &format!("Content-Encoding: {encoding}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\n{kind}"),
+            if path == "/cut.exe" { &served[..served.len() / 2] } else { &served },
+        );
+        if request.starts_with("HEAD") && let Some(end) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+            out.truncate(end + 4);
+        }
+        out
+    });
+    let d = tempfile::tempdir().unwrap();
+    let get = |name: &str| {
+        let out = d.path().join(name.replace('/', "_"));
+        let mut q = Queue::default();
+        q.add_with(&format!("{url}/{name}"), "", Add { destination: Some(&out), ..Add::default() }).unwrap();
+        let mut job = q.jobs[0].clone();
+        transfer::run(d.path(), &mut job, &Progress::new(0))
+            .map(|()| fs::read(&job.file).unwrap())
+            .map_err(|_| job.error.clone())
+    };
+    assert_eq!(get("setup.exe").unwrap(), file);
+    // an archive stays packed
+    assert_eq!(get("data.tar.gz").unwrap(), packed);
+    assert_eq!(get("typed").unwrap(), packed);
+    assert_eq!(get("cut.exe").unwrap_err(), "network");
+    assert_eq!(get("br.bin").unwrap_err(), "unsupported");
+    assert_eq!(ranged.load(Relaxed), 0);
+    let probe = |p: &str| transfer::probe(&Url::parse(&format!("{url}/{p}")).unwrap(), None, None, None);
+    assert_eq!(probe("setup.exe"), Ok(()));
+    assert_eq!(probe("br.bin"), Err("unsupported"));
+    stop.store(true, Relaxed);
+    t.join().unwrap();
+}
+
+#[test]
+fn a_video_page_from_the_browser_is_queued_and_never_keeps_a_google_cookie() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("out");
+    let _app = running(d.path());
+    let video = |n: u32, url: &str, quality: &str| {
+        ask(d.path(), &out, json!({"v":2,"op":"video","id":id(n),"url":url,"quality":quality,"name":"Clip","cookie":"sid=secret"}))
+    };
+    assert_eq!(video(1, "https://www.youtube.com/watch?v=a", "720")["added"], 1);
+    assert_eq!(video(2, "https://www.facebook.com/reel/1", "")["added"], 1);
+    assert_eq!(video(3, "https://www.facebook.com/reel/1", "")["duplicate"], 1);
+    assert_eq!(video(4, "https://www.facebook.com/reel/2", "4k")["error"], "invalid");
+    let jobs = edit(d.path(), |q| Ok(q.jobs.clone())).unwrap();
+    assert_eq!(jobs.iter().map(|j| (j.video.as_str(), j.session.is_empty())).collect::<Vec<_>>(), [("720", true), ("best", false)]);
+    assert!(!fs::read_to_string(d.path().join("queue.json")).unwrap().contains("secret"));
 }

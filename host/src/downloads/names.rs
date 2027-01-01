@@ -20,6 +20,25 @@ pub fn dangerous(name: &str) -> bool {
     DANGEROUS.contains(&file_extension(name).as_str())
 }
 
+/// The folders finished files are sorted into, in the order the filter lists them.
+pub const CATEGORIES: [&str; 7] = ["Video", "Nhạc", "Ảnh", "Tài liệu", "Tệp nén", "Chương trình", "Khác"];
+
+/// Which of `CATEGORIES` a file belongs to, by its ending.
+pub fn category(name: &str) -> usize {
+    const KINDS: [&[&str]; 6] = [
+        &["mp4", "mkv", "webm", "mov", "avi", "flv", "wmv", "m4v", "ts", "3gp", "mpg", "mpeg"],
+        &["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma"],
+        &["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic", "avif", "tif", "tiff", "ico"],
+        &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "odt", "ods", "odp", "rtf", "epub", "md"],
+        &["zip", "rar", "7z", "gz", "tgz", "tar", "bz2", "xz", "zst", "iso", "cab"],
+        &["exe", "msi", "msix", "msixbundle", "appx", "appxbundle", "apk", "dmg", "deb", "rpm", "appimage"],
+    ];
+    // a runnable name saved with `.bin` behind it is still a program
+    let name = name.strip_suffix(".bin").filter(|stem| stem.contains('.')).unwrap_or(name);
+    let ext = file_extension(name);
+    KINDS.iter().position(|kind| kind.contains(&ext.as_str())).unwrap_or(CATEGORIES.len() - 1)
+}
+
 /// A plain Windows file name: no path, stream, device name or hidden direction marks.
 pub fn sanitize(raw: &str) -> String {
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
