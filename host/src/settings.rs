@@ -77,6 +77,8 @@ pub struct Settings {
     pub canvas: bool,
     /// Device path of the display chosen for it; empty = the first one that is not primary.
     pub canvas_display: String,
+    /// The tray clicks have been explained.
+    pub tray_hint_shown: bool,
 }
 
 impl Default for Settings {
@@ -118,6 +120,7 @@ impl Default for Settings {
             clipboard_imported: false,
             canvas: false,
             canvas_display: String::new(),
+            tray_hint_shown: false,
         }
     }
 }
@@ -201,6 +204,7 @@ impl Settings {
                 "download_clipboard" => s.download_clipboard = flag(s.download_clipboard),
                 "canvas" => s.canvas = flag(s.canvas),
                 "canvas_display" => s.canvas_display = v.into(),
+                "tray_hint_shown" => s.tray_hint_shown = flag(s.tray_hint_shown),
                 "clipboard_skip_secrets" => s.clipboard_skip_secrets = flag(s.clipboard_skip_secrets),
                 // an empty value is an emptied list, not the default one
                 "clipboard_excluded" => s.clipboard_excluded = v.split('|').filter(|n| !n.is_empty()).map(Into::into).collect(),
@@ -238,7 +242,7 @@ impl Settings {
              # Clipboard history\nclipboard={}\nclipboard_paused={}\nclipboard_key={}\nclipboard_skip_secrets={}\n\
              clipboard_excluded={}\nclipboard_imported={}\n\
              # Downloads\ndownload_clipboard={}\n\
-             # Canvas\ncanvas={}\ncanvas_display={}\n",
+             # Canvas\ncanvas={}\ncanvas_display={}\ntray_hint_shown={}\n",
             self.accent.code(),
             self.mode.code(),
             self.transparency.taskbar,
@@ -277,6 +281,7 @@ impl Settings {
             self.download_clipboard,
             self.canvas,
             self.canvas_display,
+            self.tray_hint_shown,
         )
     }
 }

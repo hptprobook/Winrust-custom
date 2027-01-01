@@ -128,6 +128,14 @@ fn open_file(file: &Path) -> bool {
     result as isize > 32
 }
 
+/// The caller has checked that this is a web address.
+fn open_link(link: &str) -> bool {
+    let (verb, name) = (wide("open"), wide(link));
+    // SAFETY: the strings are NUL terminated and outlive the call
+    let result = unsafe { ShellExecuteW(super::panel::owner(), verb.as_ptr(), name.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    result as isize > 32
+}
+
 /// The folder with the file marked; only the folder when the file has been moved away.
 fn show_file(j: &Job) -> bool {
     match downloads::file_of(j) {
@@ -142,6 +150,16 @@ fn show_file(j: &Job) -> bool {
             .or_else(|| Some(PathBuf::from(&j.dir)))
             .is_some_and(|d| d.is_dir() && explore(&d)),
     }
+}
+
+/// Cancelling deletes what has arrived; pausing does not.
+fn confirm_cancel(name: &str, lang: Lang) -> bool {
+    let question = wide(&match lang {
+        Lang::Vi => format!("Huỷ tải \"{name}\"?\n\nPhần đã tải sẽ bị xoá, lần sau phải tải lại từ đầu. Muốn giữ lại, chọn Không rồi bấm Tạm dừng."),
+        Lang::En => format!("Cancel \"{name}\"?\n\nWhat has been downloaded is deleted and must be downloaded again. To keep it, choose No and press Pause."),
+    });
+    // SAFETY: the strings are NUL terminated and outlive the call
+    unsafe { MessageBoxW(super::panel::owner(), question.as_ptr(), wide("WinApril").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES }
 }
 
 /// Asks, then moves the file to the Recycle Bin. `None` when the user says no.
@@ -215,6 +233,10 @@ pub fn apply(a: Action, lang: Lang) {
             .and_then(|j| downloads::file_of(&j))
             .is_some_and(|f| f.is_file() && open_file(&f)),
         Action::ShowFile(id) => job(id).is_some_and(|j| show_file(&j)),
+        // only web addresses: the shell would run anything else
+        Action::OpenLink(id) => job(id)
+            .filter(|j| j.link.starts_with("https://") || j.link.starts_with("http://"))
+            .is_some_and(|j| open_link(&j.link)),
         Action::CopyLink(id) => {
             let done = job(id).is_some_and(|j| !j.link.is_empty() && copy(&j.link));
             downloads::set_copied(done);
@@ -237,6 +259,14 @@ pub fn apply(a: Action, lang: Lang) {
                 return downloads::action(Action::Remove(id), None);
             }
             false
+        }
+        Action::Cancel(id) => {
+            use downloads::Status::{Cancelled, Choose, Done, Held};
+            let partial = job(id).filter(|j| !matches!(j.status, Done | Cancelled | Choose | Held));
+            if partial.is_some_and(|j| !confirm_cancel(&j.name, lang)) {
+                return;
+            }
+            return downloads::action(a, None);
         }
         Action::OldFolder => made(old()),
         Action::Browser(true) => {

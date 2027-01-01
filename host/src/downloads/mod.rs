@@ -507,6 +507,8 @@ pub enum Action {
     OpenFile(u64),
     ShowFile(u64),
     CopyLink(u64),
+    /// Open the job's address in the browser, for what only a browser can fetch.
+    OpenLink(u64),
     /// Download the job's link again.
     Reload(u64),
     /// Take the job out of the list; its file stays.
@@ -635,7 +637,7 @@ fn apply(dir: &Path, a: Action, input: Option<String>) -> Result<()> {
             // handled by the window host
             Folder | Browser(_) | Connect(_) | Disconnect(_) | Check | ExtensionFolder | CopyPath
             | OldFolder | ChooseFolder | DefaultFolder | OpenFile(_) | ShowFile(_) | CopyLink(_)
-            | DeleteFile(_) => {}
+            | OpenLink(_) | DeleteFile(_) => {}
             Detail(id) => {
                 let mut v = VIEW.lock().unwrap();
                 v.detail = id;

@@ -333,12 +333,13 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                 }
                 Kind::Nav { on } => {
                     if on || hovered {
-                        canvas.fill(r, 9, argb(if on { c.active } else { c.hover }, surface));
+                        canvas.fill(r, 8, argb(if on { c.active } else { c.hover }, surface));
                     }
                     if on {
                         canvas.fill(inner(0, r.h/4, 3, r.h/2), 1, argb(c.accent, 255));
                     }
                     use ui::Cmd;
+                    let own=if scene.popup {item.cmd.and_then(icons::command)} else {None};
                     let icon=if scene.popup {match item.cmd {
                         Some(Cmd::OpenPanel)=>Some(Page::Overview),
                         Some(Cmd::OpenDownloads)=>Some(Page::Downloads),
@@ -352,7 +353,8 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                         Some(Cmd::Flip(_))=>Some(Page::Taskbar),
                         _=>None,
                     }}else{None};
-                    let pad=if let Some(page)=icon {canvas.icon(page,r.x+12,r.y+9,18.0,argb(c.accent,255));40}else{14};
+                    let lines=own.or_else(||icon.map(icons::lines));
+                    let pad=if let Some(lines)=lines {canvas.glyph(lines,r.x+12,r.y+9,18.0,argb(c.accent,255));40}else{14};
                     canvas.text(inner(pad, 0, r.w-pad-6, r.h), &item.text, 14.0, on, false, text);
                 }
                 Kind::Button { primary: true } => {
@@ -362,7 +364,7 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                     if hovered {
                         canvas.stroke(r, 8, text, 1.5);
                     }
-                    canvas.text(r, &item.text, 14.0, true, true, argb(c.on_accent, 255));
+                    canvas.text(r, &item.text, 13.5, true, true, argb(c.on_accent, 255));
                 }
                 Kind::Button { primary: false } => {
                     canvas.fill(r, 8, card);
@@ -371,7 +373,7 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                 }
                 Kind::Side { on, page } => {
                     if on || hovered {
-                        canvas.fill(r, 9, argb(if on { c.active } else { c.hover }, surface));
+                        canvas.fill(r, 8, argb(if on { c.active } else { c.hover }, surface));
                     }
                     if on {
                         canvas.fill(inner(0, r.h/4, 4, r.h/2), 2, argb(c.accent, 255));
@@ -383,7 +385,7 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                     if r.w>64 {canvas.text(inner(40, 0, r.w - 42, r.h), &item.text, 13.5, on, false, ink);}
                 }
                 Kind::Clip { on, mark } => {
-                    canvas.fill(r, 9, argb(if on { c.active } else if hovered { c.hover } else { c.card }, surface));
+                    canvas.fill(r, 8, argb(if on { c.active } else if hovered { c.hover } else { c.card }, surface));
                     if on {
                         canvas.fill(inner(0, r.h/4, 3, r.h/2), 1, argb(c.accent, 255));
                     }
@@ -400,8 +402,8 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                 Kind::Logo => canvas.logo(r.x, r.y, r.w),
                 Kind::Icon { page } => canvas.icon(page, r.x, r.y, r.w as f32, argb(c.accent, 255)),
                 Kind::Search { active } => {
-                    canvas.fill(r, 9, card);
-                    canvas.stroke(r, 9, argb(if active { c.accent } else { c.line }, 255), if active { 2.0 } else { 1.0 });
+                    canvas.fill(r, 8, card);
+                    canvas.stroke(r, 8, argb(if active { c.accent } else { c.line }, 255), if active { 2.0 } else { 1.0 });
                     let (x, y) = ((r.x + 20) as f32, (r.y + r.h / 2 - 2) as f32);
                     canvas.stroke(Rect { x: r.x + 14, y: r.y + r.h / 2 - 8, w: 12, h: 12 }, 6, dim, 1.6);
                     canvas.line(&[(x + 4.0, y + 4.0), (x + 9.0, y + 9.0)], dim, 1.6);
@@ -410,8 +412,8 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                     if r.w>=235 {canvas.text(inner(r.w - 56, 0, 48, r.h), &item.sub, 12.0, false, true, dim);}
                 }
                 Kind::Appearance => {
-                    canvas.fill(r, 9, card);
-                    canvas.stroke(r, 9, argb(c.line, 255), 1.0);
+                    canvas.fill(r, 8, card);
+                    canvas.stroke(r, 8, argb(c.line, 255), 1.0);
                     canvas.fill(inner(14, r.h / 2 - 6, 12, 12), 6, argb(c.accent, 255));
                     canvas.text(inner(33, 0, r.w - 37, r.h), &item.text, 13.5, false, false, text);
                 }
@@ -419,14 +421,35 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                     if hovered {
                         canvas.fill(r, 8, argb(c.hover, surface));
                     }
-                    let left = item.sub == "left";
-                    let size = if item.text.chars().count() == 1 { 20.0 } else { 14.0 };
-                    canvas.text(r, &item.text, size, left, !left, text);
+                    // the window's own buttons are drawn: the font's characters differ in size and weight
+                    let (x, y) = ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32);
+                    match item.cmd {
+                        Some(ui::Cmd::Navigation) => {
+                            for dy in [-5.0, 0.0, 5.0] {
+                                canvas.line(&[(x - 7.0, y + dy), (x + 7.0, y + dy)], text, 1.4);
+                            }
+                        }
+                        Some(ui::Cmd::Minimize) => canvas.line(&[(x - 6.0, y), (x + 6.0, y)], text, 1.4),
+                        Some(ui::Cmd::Maximize) if item.text == "❐" => {
+                            canvas.stroke(Rect { x: r.x + r.w / 2 - 6, y: r.y + r.h / 2 - 3, w: 9, h: 9 }, 1, text, 1.4);
+                            canvas.line(&[(x - 3.0, y - 3.0), (x - 3.0, y - 6.0), (x + 6.0, y - 6.0), (x + 6.0, y + 3.0), (x + 3.0, y + 3.0)], text, 1.4);
+                        }
+                        Some(ui::Cmd::Maximize) => canvas.stroke(Rect { x: r.x + r.w / 2 - 6, y: r.y + r.h / 2 - 6, w: 12, h: 12 }, 1, text, 1.4),
+                        Some(ui::Cmd::Close) => {
+                            canvas.line(&[(x - 5.5, y - 5.5), (x + 5.5, y + 5.5)], text, 1.4);
+                            canvas.line(&[(x + 5.5, y - 5.5), (x - 5.5, y + 5.5)], text, 1.4);
+                        }
+                        _ => {
+                            let left = item.sub == "left";
+                            let size = if item.text.chars().count() == 1 { 20.0 } else { 14.0 };
+                            canvas.text(r, &item.text, size, left, !left, text);
+                        }
+                    }
                 }
                 Kind::Field => canvas.text(r, &item.text, 13.5, true, false, dim),
                 Kind::Key => {
-                    canvas.fill(r, 7, argb(c.card, surface));
-                    canvas.stroke(r, 7, argb(c.line, 255), 1.0);
+                    canvas.fill(r, 8, argb(c.card, surface));
+                    canvas.stroke(r, 8, argb(c.line, 255), 1.0);
                     canvas.text(r, &item.text, 13.5, true, true, text);
                 }
                 Kind::Divider => canvas.fill(r, 1, argb(c.line, 150)),
@@ -541,14 +564,44 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                     canvas.stroke(r, 8, argb(c.accent, 255), 2.0);
                     canvas.text(inner(12, 0, r.w - 24, r.h), &format!("{}▏", item.text), 14.0, false, false, text);
                 }
+                Kind::Tab { on } => {
+                    if hovered {
+                        canvas.fill(r, 6, argb(c.hover, surface));
+                    }
+                    if on {
+                        canvas.fill(inner(r.w / 2 - 12, r.h - 3, 24, 3), 1, argb(c.accent, 255));
+                    }
+                    canvas.text(r, &item.text, 14.0, on, true, if on { text } else { dim });
+                }
+                Kind::Zones => {
+                    canvas.fill(r, 8, argb(c.card, surface));
+                    canvas.stroke(r, 8, argb(c.line, 255), 1.0);
+                    match winapril::zones::parse(&item.sub) {
+                        Some(zones) => {
+                            for (n, zone) in zones.into_iter().enumerate() {
+                                let [x, y, u, v] = winapril::zones::scale([r.x + 6, r.y + 6, r.x + r.w - 6, r.y + r.h - 6], zone);
+                                let cell = Rect { x: x + 2, y: y + 2, w: (u - x - 4).max(1), h: (v - y - 4).max(1) };
+                                canvas.fill(cell, 4, argb(c.active, 255));
+                                canvas.stroke(cell, 4, argb(c.accent, 255), 1.0);
+                                canvas.text(cell, &(n + 1).to_string(), 15.0, true, true, text);
+                            }
+                        }
+                        None => canvas.text(r, "?", 24.0, true, true, dim),
+                    }
+                }
+                Kind::Art => {
+                    canvas.fill(r, 8, argb(c.card, surface));
+                    canvas.picture(&item.sub, 96, inner(6, 6, r.w - 12, r.h - 12), 4);
+                }
                 Kind::Title => canvas.text(r, &item.text, 30.0, true, false, text),
                 Kind::Heading => canvas.text(r, &item.text, if r.h >= 26 { 18.0 } else { 15.0 }, true, false, text),
                 Kind::Text if r.h>32 => canvas.string(r,&item.text,13.0,false,false,dim,0),
                 Kind::Text => canvas.text(r, &item.text, 13.5, false, false, dim),
-                Kind::Warning => canvas.text(r, &item.text, 13.5, true, false, argb(c.accent, 255)),
+                // amber, so that a warning does not read like a link
+                Kind::Warning => canvas.text(r, &item.text, 13.5, true, false, argb(if c.light { 0x9A5B00 } else { 0xF2B04C }, 255)),
                 Kind::Dropdown { open } => {
-                    canvas.fill(r, 7, card);
-                    canvas.stroke(r, 7, argb(if open || hovered { c.accent } else { c.line }, 255), 1.0);
+                    canvas.fill(r, 8, card);
+                    canvas.stroke(r, 8, argb(if open || hovered { c.accent } else { c.line }, 255), 1.0);
                     canvas.text(inner(12, 0, r.w - 40, r.h), &item.text, 14.0, false, false, if item.cmd.is_some() { text } else { dim });
                     canvas.chevron(r.x + r.w - 18, r.y + r.h / 2, dim);
                 }
@@ -570,9 +623,9 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                 }
                 Kind::Badge { good } => canvas.text(r, &item.text, 12.5, good, false, argb(if good { c.accent } else { c.dim }, 255)),
                 Kind::Switch { on } => {
-                    let track = inner(r.w - 46, (r.h - 26) / 2, 46, 26);
-                    canvas.fill(track, 13, argb(if on { c.accent } else { c.line }, 255));
-                    canvas.fill(Rect { x: track.x + if on { 23 } else { 3 }, y: track.y + 3, w: 20, h: 20 }, 10, argb(if on { c.on_accent } else { c.text }, 255));
+                    let track = inner(r.w - 46, (r.h - 24) / 2, 46, 24);
+                    canvas.fill(track, 12, argb(if on { c.accent } else { c.line }, 255));
+                    canvas.fill(Rect { x: track.x + if on { 24 } else { 2 }, y: track.y + 2, w: 20, h: 20 }, 10, argb(if on { c.on_accent } else { c.text }, 255));
                     canvas.text(inner(0, 0, r.w - 52, r.h), &item.text, 14.0, false, false, if item.cmd.is_some() { text } else { dim });
                 }
                 Kind::Screen { number, on } => {
@@ -594,6 +647,13 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
             let track=height-88;
             let thumb=(track*track/(track+v.limit)).max(28);
             canvas.fill(Rect{x:width-9,y:76+(track-thumb)*v.offset/v.limit,w:4,h:thumb},2,argb(c.dim,180));
+        }
+        // the sidebar's own, when its rows do not all fit
+        if let Some(v) = scene.viewport && v.side_limit > 0 {
+            let track = height - 68;
+            let visible = (track / 44).max(1);
+            let thumb = (track * visible / (visible + v.side_limit)).max(28);
+            canvas.fill(Rect { x: 2, y: 62 + (track - thumb) * v.side_offset / v.side_limit, w: 3, h: thumb }, 2, argb(c.dim, 180));
         }
         GdipDeleteGraphics(g);
         GdipDisposeImage(bitmap.cast());

@@ -12,12 +12,14 @@ mod pages;
 pub mod responsive;
 mod select;
 mod shell;
+mod tools;
 pub mod wallpaper;
 #[cfg(test)]
 mod tests;
 pub use library::{DENSITIES, density_name, filter_name};
 pub use canvas::BOARD;
 pub use select::List;
+pub use tools::{Tool, ToolsView};
 pub use shell::{hit, layer_start, leaves, name as page_name};
 pub use crate::displays::Target;
 pub use wallpaper::{Tile, Wall};
@@ -64,12 +66,14 @@ pub enum Page {
     Downloads,
     Clipboard,
     Canvas,
+    /// Window zones and icon themes.
+    Tools,
 }
 
 /// How many excluded programs the clipboard page can list.
 pub const EXCLUDED_SHOWN: usize = 12;
 
-pub const PAGES: [(Page, &str, &str); 16] = [
+pub const PAGES: [(Page, &str, &str); 17] = [
     (Page::Overview, "Tổng quan", "Overview"),
     (Page::Wallpaper, "Hình nền", "Wallpaper"),
     (Page::Library,"Thư viện hình nền","Wallpaper library"),
@@ -86,6 +90,7 @@ pub const PAGES: [(Page, &str, &str); 16] = [
     (Page::Downloads, "Tải xuống", "Downloads"),
     (Page::Clipboard, "Bộ nhớ tạm", "Clipboard"),
     (Page::Canvas, "Canvas màn hình phụ", "Second-screen Canvas"),
+    (Page::Tools, "Window Manager & Icons", "Window Manager & Icons"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,7 +115,8 @@ pub enum Switch {
 pub enum Cmd {
     Downloads(crate::downloads::Action),
     OpenDownloads,
-    Tools,
+    /// Something on the Window Manager & Icons page.
+    Tool(Tool),
     Go(Page),
     /// The buttons of the box with a line to type.
     EntryDone,
@@ -214,6 +220,12 @@ pub enum Kind {
     Group,
     Brand,
     Logo,
+    /// One of the child pages of a sidebar group.
+    Tab { on: bool },
+    /// A drawing of the window zones in `sub`.
+    Zones,
+    /// A picture file in `sub`, shown as it is.
+    Art,
     Icon { page: Page },
     Search { active: bool },
     Appearance,
@@ -357,6 +369,7 @@ pub struct View {
     /// Why the clipboard history cannot be used.
     pub clipboard_problem: Option<String>,
     pub canvas: crate::canvas::Status,
+    pub tools: ToolsView,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -380,6 +393,10 @@ pub enum Entry {
     Text,
     /// A new name for the widget of this id.
     Rename(u32),
+    /// The name of the window layout being edited.
+    LayoutName,
+    /// Its zones.
+    LayoutRule,
 }
 
 /// The longest address or text that can be typed.
@@ -441,6 +458,7 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
         Page::Library => library::page(&mut b, view),
         Page::Clipboard => clipboard::page(&mut b, view),
         Page::Canvas => canvas::page(&mut b, view),
+        Page::Tools => tools::page(&mut b, view),
         _ => pages::page(&mut b, view, page),
     }
     shell::popups(&mut b, view);
@@ -488,7 +506,7 @@ pub fn tray_items(view: &View) -> (Vec<Item>, i32) {
         rows.insert(0, (format!("● {} {version}", b.t("Cập nhật", "Update to")), Cmd::OpenUpdate));
     }
     let mut y = 46;
-    for d in view.devices.iter().filter(|d| !s.battery_hidden.contains(&d.name)).take(6) {
+    for d in view.devices.iter().filter(|d| !s.battery_hidden.contains(&d.name)) {
         let charging = if d.charging { " ⚡" } else { "" };
         b.push(16, y, TRAY_WIDTH - 32, 22, Kind::Text, format!("{}: {}{charging}", d.name, d.level()), String::new(), None);
         y += 24;

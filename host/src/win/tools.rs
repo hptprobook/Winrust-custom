@@ -32,275 +32,236 @@ pub(super) fn microphone(hwnd: HWND) {
 mod icons;
 mod layout;
 mod shell;
-use std::path::PathBuf;
-use winapril::artwork;
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+};
+use winapril::{
+    artwork,
+    ui::{Entry, Tool, ToolsView},
+};
 
-struct Dialog {
-    lang: Lang,
-    colors: winapril::theme::Colors,
+/// What the Window Manager & Icons page holds between two refreshes.
+#[derive(Default)]
+struct Model {
+    view: ToolsView,
+    /// The chosen artwork: folder, text file, Start.
     images: Vec<PathBuf>,
+    /// The accent the built-in artwork was drawn with.
+    accent: Option<u32>,
+    loaded: bool,
+}
+thread_local! {
+    static MODEL: RefCell<Model> = RefCell::new(Model::default());
+    /// The user closed a picker or said no: nothing failed.
+    static CANCELLED: Cell<bool> = const { Cell::new(false) };
 }
 
-mod view;
-thread_local! { static MODEL: RefCell<Option<Box<Dialog>>> = const { RefCell::new(None) }; }
-
-pub(super) fn create(owner: HWND, lang: Lang, colors: winapril::theme::Colors) -> HWND {
-    let mut state = Box::new(Dialog { lang, colors:winapril::theme::panel(colors), images: vec![] });
-    let h=unsafe{CreateDialogParamW(GetModuleHandleW(std::ptr::null()),310usize as _,owner,Some(proc),(&raw mut *state) as isize)};
-    if !h.is_null(){MODEL.set(Some(state));}
-    h
+fn cancelled<T>(value: Option<T>) -> Option<T> {
+    if value.is_none() {
+        CANCELLED.set(true);
+    }
+    value
 }
-pub(super) fn palette(h:HWND,colors:winapril::theme::Colors){
-    let colors=winapril::theme::panel(colors);
-    MODEL.with_borrow_mut(|state|if let Some(d)=state && d.colors!=colors{
-        d.colors=colors;
-        unsafe{windows_sys::Win32::Graphics::Gdi::InvalidateRect(h,std::ptr::null(),1);}
+
+fn confirm(h: HWND, text: &str) -> bool {
+    let yes = unsafe { MessageBoxW(h, wide(text).as_ptr(), wide("WinApril").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES };
+    cancelled(yes.then_some(())).is_some()
+}
+
+/// For the overview, without loading the whole page.
+pub(super) fn zones_on() -> bool {
+    layout::Layouts::read().is_ok_and(|db| db.active.is_some())
+}
+
+/// The layouts on disk into the view; the edited name and rule stay.
+fn reload(m: &mut Model, lang: Lang) {
+    match layout::Layouts::read() {
+        Ok(db) => {
+            m.view.layouts = db.layouts.keys().cloned().collect();
+            m.view.zones_on = db.active.is_some();
+            if !m.loaded {
+                m.view.name = db.active.clone().unwrap_or_else(|| lang.pick("Làm việc", "Work").into());
+                m.view.rule = db.layouts.get(&m.view.name).cloned().unwrap_or_else(|| "0,0,50,100;50,0,50,100".into());
+            }
+        }
+        Err(error) => {
+            m.view.failed = true;
+            m.view.status = format!("{} {error}", lang.pick("Không đọc được zones.json:", "Cannot read zones.json:"));
+        }
+    }
+    m.loaded = true;
+}
+
+fn preview_paths(images: &[PathBuf]) -> Vec<String> {
+    images.iter().map(|p| p.with_extension("png").display().to_string()).collect()
+}
+
+/// For the page, drawn again when the accent colour changes.
+pub(super) fn view(lang: Lang, accent: u32) -> ToolsView {
+    MODEL.with_borrow_mut(|m| {
+        if !m.loaded {
+            reload(m, lang);
+        }
+        if m.accent != Some(accent) && m.view.theme < artwork::THEMES.len() {
+            m.accent = Some(accent);
+            match icons::preview(m.view.theme, accent) {
+                Some(images) => m.images = images,
+                None => {
+                    m.images.clear();
+                    m.view.failed = true;
+                    m.view.status = lang.pick("Không vẽ được bản xem trước. Kiểm tra dung lượng đĩa.", "Cannot draw the preview. Check free disk space.").into();
+                }
+            }
+            m.view.previews = preview_paths(&m.images);
+        }
+        m.view.clone()
+    })
+}
+
+/// The line typed for the layout's name or zones.
+pub(super) fn typed(entry: Entry, text: &str, lang: Lang) {
+    let text = text.trim();
+    MODEL.with_borrow_mut(|m| {
+        m.view.status.clear();
+        m.view.failed = false;
+        match entry {
+            Entry::LayoutName if !text.is_empty() && text.chars().count() <= 40 => {
+                m.view.name = text.into();
+                if let Ok(db) = layout::Layouts::read()
+                    && let Some(rule) = db.layouts.get(text)
+                {
+                    m.view.rule = rule.clone();
+                }
+            }
+            Entry::LayoutName => {
+                m.view.failed = true;
+                m.view.status = lang.pick("Tên bố cục cần từ 1 đến 40 ký tự.", "A layout name has 1 to 40 characters.").into();
+            }
+            Entry::LayoutRule => {
+                m.view.rule = text.into();
+                if winapril::zones::parse(text).is_none() {
+                    m.view.failed = true;
+                    m.view.status = bad_rule(lang);
+                }
+            }
+            _ => {}
+        }
     });
 }
-fn put(h: HWND, id: i32, s: &str) {
-    unsafe {
-        SetDlgItemTextW(h, id, wide(s).as_ptr());
-    }
-}
-fn read(h: HWND, id: i32) -> String {
-    let mut buf = [0u16; 2048];
-    let n = unsafe { GetDlgItemTextW(h, id, buf.as_mut_ptr(), buf.len() as _) };
-    String::from_utf16_lossy(&buf[..n as usize])
-}
-fn combo(h: HWND, id: i32, msg: u32, w: usize, l: isize) -> isize {
-    unsafe { SendDlgItemMessageW(h, id, msg, w, l) }
-}
-fn confirm(h: HWND, text: &str) -> bool {
-    unsafe { MessageBoxW(h, wide(text).as_ptr(), wide("WinApril").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
-}
-unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
-    unsafe {
-        if msg == WM_INITDIALOG {
-            SetWindowLongPtrW(h, GWLP_USERDATA, lp);
-        }
-        let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Dialog;
-        if p.is_null() {
-            return 0;
-        }
-        // Modal child pickers can pump messages. Do not retain a mutable state borrow across them.
-        if matches!(msg, WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
-            use windows_sys::Win32::Graphics::Gdi::*;
-            let dc = wp as HDC;
-            let palette = (*p).colors;
-            let rgb = |c: u32| c.swap_bytes() >> 8;
-            let bg = rgb(if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) { palette.card } else { palette.bg });
-            SetTextColor(dc, rgb(palette.text));
-            SetBkColor(dc, bg);
-            SetDCBrushColor(dc, bg);
-            return GetStockObject(DC_BRUSH) as isize;
-        }
-        let lang = (*p).lang;
-        let t = |vi: &'static str, en: &'static str| lang.pick(vi, en);
-        let id = (wp & 65535) as i32;
-        if msg == WM_DRAWITEM && wp == 117 && lp != 0 {
-            preview_zones(h, &*(lp as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT), (*p).colors.accent);
-            return 1;
-        }
-        if msg == WM_COMMAND && id == 104 && wp >> 16 == EN_CHANGE as usize {
-            let preview = GetDlgItem(h, 117);
-            if !preview.is_null() {
-                windows_sys::Win32::Graphics::Gdi::InvalidateRect(preview, std::ptr::null(), 1);
-            }
-            return 1;
-        }
-        if msg == WM_INITDIALOG {
-            put(h, 115, "1");
-            combo(h, 102, CB_LIMITTEXT, 40, 0);
-            combo(h, 104, windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT, 1024, 0);
-            for (i, vi, en) in [
-                (114, "Vùng số", "Zone number"),
-                (116, "Gán ứng dụng • Màn hình này", "Assign app on this monitor"),
-                (100, "Cửa sổ • Giữ Shift khi kéo", "Windows • Hold Shift while dragging"),
-                (101, "Bố cục", "Layout"),
-                (103, "X, Y, rộng, cao (%) • Dùng dấu ; giữa các vùng", "X, Y, width, height (%) • Use ; between zones"),
-                (110, "Lưu và bật vùng", "Save and enable zones"),
-                (111, "Tắt vùng", "Disable zones"),
-                (112, "Lưu vị trí ứng dụng", "Save app positions"),
-                (113, "Khôi phục vị trí", "Restore positions"),
-                (120, "Biểu tượng • Xem trước", "Icons • Preview"),
-                (122, "Nhập ảnh", "Import image"),
-                (126, "WinApril • Thư mục, tệp TXT và nút Start", "WinApril • Folders, TXT files and Start button"),
-                (127, "Áp dụng chủ đề", "Apply theme"),
-                (128, "Chọn ứng dụng hoặc tệp", "Select apps or files"),
-                (129, "Chọn thư mục", "Choose folder"),
-                (130, "Hoàn tác trong WinApril", "Undo in WinApril"),
-                (131, "Windows • .lnk", "Windows • .lnk"),
-                (132, "Windows • Thư mục", "Windows • Folder"),
-                (133, "Hoàn tác Windows", "Undo Windows"),
-                (
-                    134,
-                    "Windows • Chỉ thay đổi mục đã chọn sau khi xác nhận.",
-                    "Windows • Only selected items change after confirmation.",
-                ),
-                (2, "Đóng", "Close"),
-            ] {
-                put(h, i, t(vi, en));
-            }
-            if let Ok(db) = layout::Layouts::read() {
-                for key in db.layouts.keys() {
-                    combo(h, 102, CB_ADDSTRING, 0, wide(key).as_ptr() as _);
-                }
-                let name = db.active.as_deref().unwrap_or(t("Làm việc", "Work"));
-                put(h, 102, name);
-                put(h, 104, db.layouts.get(name).map_or("0,0,50,100;50,0,50,100", String::as_str));
-                put(
-                    h,
-                    140,
-                    if db.active.is_none() {
-                        t("Vùng đang tắt", "Zones are off")
-                    } else {
-                        t("Đang bật vùng", "Zones enabled")
-                    },
-                );
-            }
-            for name in artwork::THEMES {
-                combo(h, 121, CB_ADDSTRING, 0, wide(name).as_ptr() as _);
-            }
-            combo(h, 121, CB_SETCURSEL, 0, 0);
-            if !icons::preview(h, &mut *p, None) {
-                put(h, 140, t("Không thể xem trước", "Preview unavailable"));
-            }
-            return 1;
-        }
-        if msg == WM_DESTROY {
-            icons::clear(h);
-            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-            return 0;
-        }
-        if msg==WM_SIZE || msg==0x02E3 || msg==WM_MOUSEWHEEL || msg==WM_VSCROLL {
-            let delta=if msg==WM_MOUSEWHEEL {-(wp as i32>>16)/2}
-            else if msg==WM_VSCROLL {
-                match (wp&65535) as i32 {
-                    0=>-32,1=>32,2=>-200,3=>200,
-                    4|5=> (wp>>16) as i32-GetScrollPos(h,SB_VERT),
-                    6=>-1000,7=>1000,_=>0,
-                }
-            }else{0};
-            view::arrange(h,delta);
-            return 1;
-        }
-        if msg != WM_COMMAND {
-            return 0;
-        }
-        if id == IDCANCEL {
-            PostMessageW(GetParent(h),embedded::RETURN,0,0);
-            return 1;
-        }
-        if id == 102 && wp >> 16 == CBN_SELCHANGE as usize {
-            let i = combo(h, 102, CB_GETCURSEL, 0, 0);
-            let mut key = [0u16; 128];
-            let len = combo(h, 102, CB_GETLBTEXTLEN, i as usize, 0);
-            if (1..128).contains(&len)
-                && combo(h, 102, CB_GETLBTEXT, i as usize, key.as_mut_ptr() as _) == len
-                && let Ok(db) = layout::Layouts::read()
-                && let Some(rule) = db.layouts.get(&String::from_utf16_lossy(&key[..len as usize]))
-            {
-                put(h, 104, rule);
-            }
-            return 1;
-        }
-        if id == 121 && wp >> 16 != CBN_SELCHANGE as usize {
-            return 0;
-        }
-        if !matches!(id,110..=113|116|121|122|127..=133) {
-            return 0;
-        }
-        let result = if id <= 116 {
-            let name = read(h, 102).trim().to_owned();
-            let rule = read(h, 104);
-            layout::Layouts::read().ok().and_then(|mut db| {
-                if id == 116 {
-                    if db.layouts.get(&name) != Some(&rule) {
-                        return None;
-                    }
-                    let zone = read(h, 115).parse::<usize>().ok()?.checked_sub(1)?;
-                    let path = sys::pick_file(
-                        h,
-                        t("Chọn ứng dụng để khôi phục vị trí", "Choose application for manual restore"),
-                        "Application|*.exe",
-                    )?;
-                    return db.assign(&name, &path, &sys::window_display(h), zone);
-                }
-                if id == 112 && !db.layouts.contains_key(&name) {
-                    return None;
-                }
-                if id == 112
-                    && !confirm(
-                        h,
-                        t(
-                            "Lưu đường dẫn ứng dụng và thay thế vị trí đã lưu trong bố cục này?",
-                            "Save application paths and replace positions in this layout?",
-                        ),
-                    )
-                {
-                    return None;
-                }
-                let add = id == 110 && !db.layouts.contains_key(&name);
-                let count = db.change(id, &name, &rule)?;
-                if add {
-                    combo(h, 102, CB_ADDSTRING, 0, wide(&name).as_ptr() as _);
-                }
-                Some(count)
-            })
-        } else if id == 121 || id == 122 {
-            let custom = if id == 122 {
-                let Some(path) = sys::pick_file(h, t("Chọn ảnh vuông", "Select square artwork"), "PNG, SVG, ICO|*.png;*.svg;*.ico")
-                else {
-                    return 1;
-                };
-                Some(PathBuf::from(path))
-            } else {
-                None
-            };
-            icons::preview(h, &mut *p, custom).then_some(1)
-        } else {
-            let images = (*p).images.clone();
-            icons::apply(h, id, lang, &images)
-        };
-        let status = match result {
-            Some(_) if id == 110 => t("Đã bật vùng • Giữ Shift khi kéo", "Zones enabled • Hold Shift while dragging").into(),
-            Some(_) if id == 111 => t("Đã tắt vùng", "Zones disabled").into(),
-            Some(n) if id == 112 || id == 113 => format!("{} {n}", t("Số cửa sổ xử lý", "Windows processed")),
-            Some(_) if id == 121 || id == 122 => t("Chỉ xem trước", "Preview only").into(),
-            Some(_) if (127..=130).contains(&id) => {
-                t("Đã lưu. Mở lại Start hoặc làm mới desktop.", "Saved. Reopen Start or refresh the desktop.").into()
-            }
-            Some(_) => t("Đã xong", "Done").into(),
-            None => t("Chưa áp dụng. Kiểm tra bố cục, tệp hoặc quyền.", "Not applied. Check the layout, files or permissions.").into(),
-        };
-        put(h, 140, &status);
-        1
-    }
+
+fn bad_rule(lang: Lang) -> String {
+    lang.pick("Các vùng chưa đúng: mỗi vùng là x,y,rộng,cao trong khoảng 0–100, ngăn bằng dấu ;", "Invalid zones: each is x,y,width,height within 0–100, separated by ;").into()
 }
 
-fn preview_zones(h: HWND, item: &windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT, accent: u32) {
-    use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
-    unsafe {
-        let r = item.rcItem;
-        let dc = item.hDC;
-        FillRect(dc, &r, GetSysColorBrush(COLOR_WINDOW));
-        let Some(zones) = winapril::zones::parse(&read(h, 104)) else {
-            FrameRect(dc, &r, GetSysColorBrush(COLOR_WINDOWTEXT));
-            return;
-        };
-        let brush = CreateSolidBrush(accent.swap_bytes() >> 8);
-        let old = SetBkMode(dc, TRANSPARENT as _);
-        let fg = SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-        for (i, z) in zones.into_iter().enumerate() {
-            let [left, top, right, bottom] = winapril::zones::scale([r.left, r.top, r.right, r.bottom], z);
-            let mut cell = RECT { left, top, right, bottom };
-            FrameRect(dc, &cell, GetSysColorBrush(COLOR_WINDOWTEXT));
-            InflateRect(&mut cell, -1, -1);
-            FrameRect(dc, &cell, brush);
-            DrawTextW(dc, wide((i + 1).to_string()).as_ptr(), -1, &mut cell, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+/// One press on the page. Pickers and questions run without a borrow: their message loops reach the panel.
+pub(super) fn command(h: HWND, tool: Tool, lang: Lang, accent: u32) {
+    let (name, rule, zone, images) = MODEL.with_borrow(|m| (m.view.name.clone(), m.view.rule.clone(), m.view.zone, m.images.clone()));
+    let t = |vi: &'static str, en: &'static str| lang.pick(vi, en).to_string();
+    CANCELLED.set(false);
+    let report: Option<Result<String, String>> = match tool {
+        Tool::Name | Tool::Rule => None,
+        Tool::Pick(i) => {
+            MODEL.with_borrow_mut(|m| {
+                if let Ok(db) = layout::Layouts::read()
+                    && let Some((name, rule)) = db.layouts.iter().nth(i)
+                {
+                    (m.view.name, m.view.rule) = (name.clone(), rule.clone());
+                }
+            });
+            Some(Ok(String::new()))
         }
-        SetTextColor(dc, fg);
-        SetBkMode(dc, old);
-        DeleteObject(brush);
-    }
+        Tool::Zone(up) => {
+            let count = winapril::zones::parse(&rule).map_or(1, |z| z.len());
+            MODEL.with_borrow_mut(|m| m.view.zone = if up { (zone + 1).min(count - 1) } else { zone.saturating_sub(1).min(count - 1) });
+            None
+        }
+        Tool::Theme(theme) => {
+            MODEL.with_borrow_mut(|m| (m.view.theme, m.accent) = (theme, None));
+            view(lang, accent);
+            Some(Ok(t("Chỉ xem trước. Bấm Áp dụng chủ đề để dùng.", "Preview only. Press Apply theme to use it.")))
+        }
+        Tool::Import => {
+            let path = sys::pick_file(h, &t("Chọn ảnh vuông", "Select square artwork"), "PNG, SVG, ICO|*.png;*.svg;*.ico");
+            path.map(|path| match icons::custom(PathBuf::from(path).as_path()) {
+                Some(images) => {
+                    MODEL.with_borrow_mut(|m| {
+                        m.view.previews = preview_paths(&images);
+                        m.images = images;
+                        m.view.theme = usize::MAX;
+                    });
+                    Ok(t("Chỉ xem trước. Bấm Áp dụng chủ đề để dùng.", "Preview only. Press Apply theme to use it."))
+                }
+                None => Err(t(
+                    "Không nhập được: cần tệp PNG, SVG hoặc ICO dưới 4 MB trên ổ đĩa trong máy.",
+                    "Cannot import: use a PNG, SVG or ICO under 4 MB on a local drive.",
+                )),
+            })
+        }
+        Tool::Save => Some(match layout::Layouts::read().ok().and_then(|mut db| db.change(110, &name, &rule)) {
+            Some(_) => Ok(t("Đã bật vùng. Giữ Shift khi kéo cửa sổ.", "Zones on. Hold Shift while dragging a window.")),
+            None if winapril::zones::parse(&rule).is_none() => Err(bad_rule(lang)),
+            None => Err(t("Không ghi được zones.json. Kiểm tra quyền và dung lượng đĩa.", "Cannot write zones.json. Check permissions and disk space.")),
+        }),
+        Tool::Disable => Some(match layout::Layouts::read().ok().and_then(|mut db| db.change(111, &name, &rule)) {
+            Some(_) => Ok(t("Đã tắt vùng.", "Zones off.")),
+            None => Err(t("Không ghi được zones.json.", "Cannot write zones.json.")),
+        }),
+        Tool::SavePlaces => match layout::Layouts::read() {
+            Ok(db) if !db.layouts.contains_key(&name) => Some(Err(t("Hãy lưu bố cục này trước.", "Save this layout first."))),
+            Ok(mut db) => confirm(h, &t("Lưu đường dẫn ứng dụng và thay thế vị trí đã lưu trong bố cục này?", "Save application paths and replace positions in this layout?")).then(|| {
+                db.change(112, &name, &rule)
+                    .map(|n| format!("{} {n}", t("Số cửa sổ đã lưu:", "Windows saved:")))
+                    .ok_or_else(|| t("Không có cửa sổ nào để lưu (bỏ qua cửa sổ thu nhỏ, phóng to hoặc quyền cao).", "No window to save (minimized, maximized and elevated ones are skipped)."))
+            }),
+            Err(_) => Some(Err(t("Không đọc được zones.json.", "Cannot read zones.json."))),
+        },
+        Tool::RestorePlaces => Some(
+            layout::Layouts::read()
+                .ok()
+                .and_then(|mut db| db.change(113, &name, &rule))
+                .map(|n| format!("{} {n}", t("Số cửa sổ đã đưa về chỗ:", "Windows moved back:")))
+                .ok_or_else(|| t("Bố cục này chưa lưu vị trí nào.", "This layout has no saved positions.")),
+        ),
+        Tool::Assign => {
+            let saved = layout::Layouts::read().ok().filter(|db| db.layouts.get(&name) == Some(&rule));
+            match saved {
+                None => Some(Err(t("Bấm \"Lưu và bật vùng\" trước khi gán ứng dụng.", "Press \"Save and enable\" before assigning an app."))),
+                Some(mut db) => sys::pick_file(h, &t("Chọn ứng dụng để khôi phục vị trí", "Choose application for manual restore"), "Application|*.exe").map(|path| {
+                    db.assign(&name, &path, &sys::window_display(h), zone)
+                        .map(|_| format!("{} {}", t("Đã gán vào vùng", "Assigned to zone"), zone + 1))
+                        .ok_or_else(|| t("Không gán được: kiểm tra số vùng và quyền ghi.", "Cannot assign: check the zone number and write access."))
+                }),
+            }
+        }
+        Tool::ApplyTheme | Tool::ApplyFiles | Tool::ApplyFolder | Tool::UndoTheme | Tool::WindowsShortcut | Tool::WindowsFolder | Tool::UndoWindows => {
+            let id = match tool {
+                Tool::ApplyTheme => 127,
+                Tool::ApplyFiles => 128,
+                Tool::ApplyFolder => 129,
+                Tool::UndoTheme => 130,
+                Tool::WindowsShortcut => 131,
+                Tool::WindowsFolder => 132,
+                _ => 133,
+            };
+            let done = icons::apply(h, id, lang, &images);
+            match done {
+                Some(_) => Some(Ok(t("Đã lưu. Mở lại Start hoặc làm mới desktop.", "Saved. Reopen Start or refresh the desktop."))),
+                None if CANCELLED.get() => None,
+                None if id == 130 || id == 133 => Some(Err(t("Không có gì để hoàn tác, hoặc mục đã bị thay đổi sau đó.", "Nothing to undo, or the item was changed afterwards."))),
+                None if id > 130 => Some(Err(t(
+                    "Chưa đổi. Mục phải thuộc thư mục người dùng (ngoài AppData), chưa đổi trước đó và thư mục chưa có desktop.ini.",
+                    "Not changed. Use an item in your user folder (not AppData), not changed before, and a folder without desktop.ini.",
+                ))),
+                None => Some(Err(t("Chưa áp dụng. Chọn lại chủ đề và kiểm tra quyền ghi.", "Not applied. Choose the theme again and check write access."))),
+            }
+        }
+    };
+    MODEL.with_borrow_mut(|m| {
+        if let Some(report) = report {
+            m.view.failed = report.is_err();
+            m.view.status = report.unwrap_or_else(|e| e);
+        }
+        reload(m, lang);
+    });
 }

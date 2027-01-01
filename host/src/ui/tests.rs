@@ -51,7 +51,11 @@ fn every_page_fits_in_both_languages() {
         view.settings.save_folder = r"C:\a".into();
         view.update = UpdateView { offer: Some(Offer { version: "9.9.9".into(), prerelease: true, notes: vec!["x".into(); 20] }), ..Default::default() };
         for (page, ..) in PAGES {
-            let (w, h) = size(page);
+            let (w, mut h) = size(page);
+            // Overview scrolls: a second row of displays hangs below the window
+            if page == Page::Overview {
+                h += 200;
+            }
             check(&page_items(&view, page), w, h, &format!("{page:?}"));
         }
         let (items, height) = tray_items(&view);
@@ -97,13 +101,63 @@ fn five_accents_are_offered_and_the_chosen_one_is_marked() {
 }
 
 #[test]
-fn every_destination_is_a_full_sidebar_row() {
-    let items = page_items(&View::default(), Page::Overview);
-    let rows: Vec<&Item> = items.iter().filter(|i| matches!(i.kind, Kind::Side { .. })).collect();
-    assert_eq!(rows.len(), PAGES.len() + 2);
-    for cmd in PAGES.iter().map(|p| Cmd::Go(p.0)).chain([Cmd::ManageApps, Cmd::Tools]) {
-        let row = rows.iter().find(|i| i.cmd == Some(cmd)).unwrap();
-        assert_eq!((row.rect.w, row.rect.h), (208, 32));
+fn seven_sidebar_rows_and_their_tabs_reach_every_page() {
+    let rows = |items: &[Item]| items.iter().filter(|i| matches!(i.kind, Kind::Side { .. })).cloned().collect::<Vec<_>>();
+    let sidebar = rows(&page_items(&View::default(), Page::Overview));
+    assert_eq!(sidebar.len(), 7);
+    assert!(sidebar.iter().all(|r| (r.rect.w, r.rect.h) == (208, 40) && r.rect.y + r.rect.h <= HEIGHT));
+    let mut reached = Vec::new();
+    for lang in [Lang::Vi, Lang::En] {
+        let mut view = View::default();
+        view.settings.language = lang;
+        for &(page, _, _) in &PAGES {
+            let items = page_items(&view, page);
+            assert_eq!(rows(&items).iter().filter(|r| matches!(r.kind, Kind::Side { on: true, .. })).count(), 1, "{page:?}");
+            let tabs: Vec<Item> = items.iter().filter(|i| matches!(i.kind, Kind::Tab { .. })).cloned().collect();
+            check(&tabs, size(page).0, size(page).1, &format!("tabs of {page:?}"));
+            reached.extend(tabs.iter().chain(&rows(&items)).filter_map(|i| i.cmd));
+        }
+    }
+    for cmd in PAGES.iter().map(|p| Cmd::Go(p.0)).chain([Cmd::ManageApps]) {
+        assert!(reached.contains(&cmd), "{cmd:?}");
+    }
+}
+
+#[test]
+fn the_window_manager_page_fits_with_every_state() {
+    for language in [Lang::Vi, Lang::En] {
+        for popup in [Popup::None, Popup::Select(List::ZoneLayout), Popup::Select(List::IconTheme)] {
+            let mut view = View { popup: popup.clone(), ..Default::default() };
+            view.settings.language = language;
+            view.tools.layouts = vec!["Làm việc".into(), "Đọc".into()];
+            view.tools.name = "Làm việc".into();
+            view.tools.rule = "0,0,50,100;50,0,50,100".into();
+            view.tools.status = "x".repeat(90);
+            view.tools.failed = true;
+            let items = page_items(&view, Page::Tools);
+            let from = if popup == Popup::None { 0 } else { layer_start(&items) };
+            check(&items[from..], WIDTH, HEIGHT, "window manager");
+        }
+    }
+}
+
+#[test]
+fn the_overview_shows_every_display_one_under_the_other_when_narrow() {
+    let tile = |number| Tile { number, ..Tile::default() };
+    let view = View { wall: Wall { monitors: (1..=4).map(tile).collect(), ..Wall::default() }, ..Default::default() };
+    let items = page_items(&view, Page::Overview);
+    assert_eq!(items.iter().filter(|i| matches!(i.kind, Kind::Screen { .. })).count(), 4);
+    for (width, dpi) in [(1024, 96), (700, 96), (1400, 192)] {
+        let mut shown = items.clone();
+        let layout = responsive::LayoutBox::new(Page::Overview, (width, 720), dpi, None);
+        let mut viewport = flow::Viewport::default();
+        viewport.layout(layout, &mut shown, Page::Overview, Lang::Vi, false, None);
+        let screens: Vec<Rect> = shown.iter().filter(|i| matches!(i.kind, Kind::Screen { .. })).map(|i| i.rect).collect();
+        assert_eq!(screens.len(), 4);
+        for (i, a) in screens.iter().enumerate() {
+            assert!(screens[i + 1..].iter().all(|b| a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y), "{width}: {screens:?}");
+        }
+        assert!(viewport.limit > 0, "{width}: scrolls to the last display");
     }
 }
 
@@ -142,7 +196,7 @@ fn tools_are_reachable_and_mic_is_opt_in() {
     for lang in [Lang::Vi,Lang::En] {
         v.settings.language=lang;
         assert!(page_items(&v,Page::Shortcuts).iter().any(|i|i.cmd==Some(Cmd::EditKey(5))));
-        assert!(page_items(&v,Page::Components).iter().any(|i|i.cmd==Some(Cmd::Tools)));
+        assert!(page_items(&v,Page::Components).iter().any(|i|i.cmd==Some(Cmd::Go(Page::Tools))));
     }
     v.settings.mic_key="Ctrl+Alt+M".into();
     assert_eq!(Settings::parse(&v.settings.text()).mic_key,"Ctrl+Alt+M");
@@ -224,6 +278,54 @@ fn a_download_opens_its_details_and_the_save_options_fit() {
             assert_eq!(has(Action::DefaultFolder), !folder.is_empty());
         }
     }
+}
+
+#[test]
+fn a_failed_download_offers_the_way_out_of_its_cause() {
+    use crate::downloads::Action::{ChooseFolder, OpenLink, Toggle};
+    let mut view = View::default();
+    view.downloads.detail = Some(7);
+    // code, then whether trying again, the browser and another folder are offered
+    for (code, retry, browser, folder) in [
+        ("network", true, false, false),
+        ("disk", true, false, true),
+        ("auth", false, true, false),
+        ("dangerous", false, true, false),
+        ("gone", false, false, false),
+        ("redirect", false, false, false),
+    ] {
+        let job = format!(
+            r#"{{"id":7,"request":"","url":"https://example.test/v","name":"a.zip","status":"Failed","qualities":[],"choice":0,"selected":false,"reload":true,"link":"https://example.test/v","error":"{code}"}}"#
+        );
+        view.downloads.queue.jobs = vec![serde_json::from_str(&job).unwrap()];
+        let items = page_items(&view, Page::Downloads);
+        check(&items, WIDTH, HEIGHT, code);
+        let has = |a| items.iter().any(|i| i.cmd == Some(Cmd::Downloads(a)));
+        assert_eq!((has(Toggle(7)), has(OpenLink(7)), has(ChooseFolder)), (retry, browser, folder), "{code}");
+    }
+}
+
+#[test]
+fn a_short_sidebar_scrolls_to_the_focused_row_and_every_display_is_listed() {
+    let l = responsive::LayoutBox::new(Page::Overview, (1200, 300), 96, None);
+    let draw = |focus| {
+        let mut viewport = flow::Viewport::default();
+        let mut items = page_items(&View::default(), Page::Overview);
+        viewport.layout(l, &mut items, Page::Overview, Lang::Vi, false, focus);
+        (viewport, items)
+    };
+    let (viewport, items) = draw(None);
+    let side: Vec<_> = (0..items.len()).filter(|&i| matches!(items[i].kind, Kind::Side { .. })).collect();
+    let last = *side.last().unwrap();
+    assert!(viewport.side_limit > 0 && items[last].rect.h == 0);
+    let (viewport, items) = draw(Some(last));
+    assert!(viewport.side_offset > 0 && items[last].rect.h == 40 && items[last].rect.y + 40 <= 300);
+    assert!(side.iter().all(|&i| items[i].rect.h == 0 || items[i].rect.h == 40));
+
+    let mut view = View::default();
+    view.wall.monitors = (1..=8).map(|number| Tile { number, ..Tile::default() }).collect();
+    let screens = |items: Vec<Item>| items.iter().filter(|i| matches!(i.kind, Kind::Screen { .. })).count();
+    assert_eq!(screens(page_items(&view, Page::Overview)), 8);
 }
 
 #[test]
@@ -446,12 +548,15 @@ fn with_list(list: List, language: Lang) -> (View, Page) {
         List::Layout | List::Layer => Page::Wallpaper,
         List::Filter | List::Density => Page::Library,
         List::Kind | List::VideoQuality => Page::Downloads,
+        List::ZoneLayout | List::IconTheme => Page::Tools,
     };
+    view.tools.layouts = vec!["a".into(), "b".into(), "c".into()];
+    view.tools.name = "a".into();
     view.downloads.options = list == List::VideoQuality;
     (view, page)
 }
 
-const LISTS: [List; 6] = [List::Layout, List::Layer, List::Filter, List::Density, List::Kind, List::VideoQuality];
+const LISTS: [List; 8] = [List::Layout, List::Layer, List::Filter, List::Density, List::Kind, List::VideoQuality, List::ZoneLayout, List::IconTheme];
 
 #[test]
 fn an_open_list_sits_under_its_field_and_marks_the_value_in_use() {

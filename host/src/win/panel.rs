@@ -13,7 +13,7 @@ use winapril::{
 };
 use std::{cell::RefCell, path::PathBuf, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::Gdi::*,
     UI::{Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP}, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -47,7 +47,6 @@ struct Window {
     sidebar: Option<bool>,
     logical_width: i32,
     viewport: ui::flow::Viewport,
-    embedded: super::embedded::Pages,
     hover: Option<usize>,
     focus: Option<usize>,
     library_origin: Option<usize>,
@@ -147,21 +146,6 @@ pub fn open(state: State, page: Option<Page>) {
     }
 }
 
-pub fn manage(state: State,cmd:Cmd) {
-    open(state,None);
-    let hwnd=owner();
-    on(hwnd,|w|{
-        w.go(Page::Components);
-        w.embedded.select(hwnd,cmd,&w.state.view.settings,w.state.colors);
-        w.refresh();
-    });
-}
-
-pub fn dialog_key(message:&MSG)->bool{
-    let h=on(owner(),|w|w.embedded.tools).unwrap_or(null_mut());
-    unsafe{!h.is_null() && IsChild(h,message.hwnd)!=0 && IsDialogMessageW(h,message)!=0}
-}
-
 pub fn open_tray(state: State) {
     close_tray();
     create(&TRAY, state, true, Page::Overview);
@@ -220,7 +204,7 @@ fn create(slot: &'static Slot, state: State, tray: bool, page: Page) {
         let mut animate = 0i32;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut animate).cast(), 0);
         let opacity = if animate != 0 && state.colors.effects { 40 } else { 255 };
-        slot.set(Some(Window { hwnd, tray, page, pixels:(w,h), sidebar:None, logical_width:width, viewport:Default::default(), embedded:Default::default(), items: Vec::new(), height, scale, hover: None, focus: None, library_origin: None, wheel: 0, scroll_track: None, editing: None, drag: None, preview_pending: false, glass: false, carry: None, opacity, drawn: String::new(), video: None, popup: Popup::None, layer: Target::Windows, pick: None, swallow: false, state, board: None, holding: false }));
+        slot.set(Some(Window { hwnd, tray, page, pixels:(w,h), sidebar:None, logical_width:width, viewport:Default::default(), items: Vec::new(), height, scale, hover: None, focus: None, library_origin: None, wheel: 0, scroll_track: None, editing: None, drag: None, preview_pending: false, glass: false, carry: None, opacity, drawn: String::new(), video: None, popup: Popup::None, layer: Target::Windows, pick: None, swallow: false, state, board: None, holding: false }));
         on(hwnd, Window::refresh);
         if !tray {
             DragAcceptFiles(hwnd, 1);
@@ -279,7 +263,6 @@ impl Window {
             self.glass = false;
         }
 
-        self.embedded.selected=None;
         self.viewport.offset=0;
         self.page = page;
         self.popup = Popup::None;
@@ -336,40 +319,16 @@ impl Window {
             self.pick = None;
         }
         view.pick = self.pick.clone();
+        if self.page == Page::Tools && !self.tray {
+            view.tools = super::tools::view(view.settings.language, self.state.colors.accent);
+        }
         self.items = if self.tray { ui::tray_items(&view).0 } else { ui::page_items(&view, self.page) };
         if !self.tray {
             let layout=ui::responsive::LayoutBox::new(self.page,self.pixels,unsafe{GetDpiForWindow(self.hwnd)},self.sidebar);
             self.logical_width=layout.width;
             self.height=layout.height;
             self.scale=layout.scale;
-            if let Some(cmd)=self.embedded.selected {
-                let lang=view.settings.language;
-                let mut body=false;
-                self.items.retain_mut(|i|{
-                    if i.kind==Kind::Popup {body=false;}
-                    if i.kind==Kind::Title {
-                        body=true;
-                        i.text=if cmd==Cmd::Tools {lang.pick("Cửa sổ và biểu tượng","Windows and icons")}else{lang.pick("Quản lý ứng dụng","Manage apps")}.into();
-                        return true;
-                    }
-                    if let Kind::Side{on,..}=&mut i.kind {*on=false;}
-                    !body
-                });
-            }
             self.viewport.layout(layout,&mut self.items,self.page,view.settings.language,unsafe{IsZoomed(self.hwnd)!=0},self.focus);
-            if let Some(cmd)=self.embedded.selected {
-                if let Some(Item{kind:Kind::Side{on,..},..})=self.items.iter_mut().find(|i|i.cmd==Some(cmd)){*on=true;}
-                let visible=self.popup==Popup::None && !self.viewport.menu;
-                let top=if cmd==Cmd::Tools {128}else{72};
-                let x=layout.side+8;
-                let area=Rect{x,y:top,w:layout.width-x-8,h:layout.height-top-8};
-                self.embedded.place(self.hwnd,area,self.scale,!visible,self.state.colors);
-                if visible && self.embedded.failed {
-                    self.items.push(Item{rect:Rect{x:x+16,y:152,w:area.w-32,h:64},kind:Kind::Warning,text:view.settings.language.pick("Không mở được. Chọn lại mục này để thử lại.","Could not open. Select this page to retry.").into(),sub:String::new(),cmd:None});
-                }
-            } else if !self.embedded.tools.is_null() || self.embedded.worker.is_some(){
-                self.embedded.place(self.hwnd,Rect{x:0,y:0,w:1,h:1},self.scale,true,self.state.colors);
-            }
         }
         // a display with no picture of its own shows the one Windows has
         for item in &mut self.items {
@@ -393,6 +352,7 @@ impl Window {
         {
             colors.alpha = 100 - value.min(100);
         }
+        super::access::publish(self.hwnd as isize, self.read_out(&view).into_iter().map(|(node, _)| node).collect());
         let drawn = format!("{:?}{:?}{:?}{:?}{:?}", self.items, colors, self.hover, self.focus, preview);
         if !self.tray {
             super::canvas::watch(self.page == Page::Canvas);
@@ -419,6 +379,58 @@ impl Window {
             self.present(&scene);
         }
         self.sync_videos();
+    }
+
+    /// What a screen reader finds on the window, in the order it is drawn; under a popup, only the popup.
+    fn read_out(&self, view: &ui::View) -> Vec<(super::access::Node, Option<Cmd>)> {
+        use super::access::{Node, Role};
+        let lang = view.settings.language;
+        let scale = f64::from(self.scale);
+        let layer = ui::layer_start(&self.items);
+        let focused = self.focus;
+        self.items
+            .iter()
+            .enumerate()
+            .skip(layer)
+            .filter_map(|(index, item)| {
+                let r = item.rect;
+                let text = item.text.as_str();
+                let mut name = match item.cmd {
+                    Some(Cmd::Minimize) => lang.pick("Thu nhỏ", "Minimize").into(),
+                    Some(Cmd::Maximize) => lang.pick("Phóng to", "Maximize").into(),
+                    Some(Cmd::Close) => lang.pick("Đóng", "Close").into(),
+                    Some(Cmd::Navigation) => lang.pick("Danh mục", "Navigation").into(),
+                    _ => text.to_string(),
+                };
+                match item.kind {
+                    Kind::Toggle { .. } | Kind::Switch { .. } if !item.sub.is_empty() => name = format!("{name}. {}", item.sub),
+                    Kind::Screen { number, .. } => name = format!("{} {number}", lang.pick("Màn hình", "Display")),
+                    Kind::Side { on: true, .. } | Kind::Tab { on: true } | Kind::Option { on: true } | Kind::Swatch { on: true, .. } => {
+                        name = format!("{name}, {}", lang.pick("đang chọn", "selected"));
+                    }
+                    Kind::Dropdown { .. } => name = format!("{} {name}", lang.pick("Danh sách:", "List:")),
+                    Kind::Input => name = lang.pick("Ô nhập", "Text box").into(),
+                    Kind::Zones => name = format!("{} {}", lang.pick("Các vùng:", "Zones:"), item.sub),
+                    _ => {}
+                }
+                // an empty box with nothing to press says nothing
+                // (a sidebar row scrolled out of sight is still there to be read and pressed)
+                if name.trim().is_empty() || r.w <= 0 || (r.h <= 0 && !matches!(item.kind, Kind::Side { .. })) {
+                    return None;
+                }
+                let role = match item.kind {
+                    Kind::Input => Role::Input,
+                    Kind::Toggle { on } | Kind::Switch { on } if item.cmd.is_some() => Role::Toggle(on),
+                    Kind::Slider { value, max } if item.cmd.is_some() => Role::Slider { value, max },
+                    Kind::Tab { .. } if item.cmd.is_some() => Role::Tab,
+                    _ if item.cmd.is_some() => Role::Button,
+                    _ => Role::Text,
+                };
+                let rect = [r.x, r.y, r.w, r.h].map(|v| f64::from(v) * scale);
+                let value = if item.kind == Kind::Input { item.text.clone() } else { String::new() };
+                Some((Node { name, role, rect, focus: focused == Some(index), value }, item.cmd))
+            })
+            .collect()
     }
 
     fn present(&self, scene: &paint::Scene) {
@@ -820,10 +832,17 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
                 popup
             });
             if let Some(Popup::Entry { entry, text }) = typed {
+                if matches!(entry, ui::Entry::LayoutName | ui::Entry::LayoutRule) {
+                    let lang = on(hwnd, |w| w.state.view.settings.language).unwrap_or_default();
+                    super::tools::typed(entry, &text, lang);
+                    on(hwnd, Window::refresh);
+                    return;
+                }
                 match entry {
                     ui::Entry::Site => super::canvas::create(Make::Site, &text),
                     ui::Entry::Text => super::canvas::create(Make::Text, &text),
                     ui::Entry::Rename(id) => super::canvas::rename(id, &text),
+                    ui::Entry::LayoutName | ui::Entry::LayoutRule => {}
                 }
                 super::refresh();
             }
@@ -869,6 +888,25 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
                 w.go(page);
                 w.refresh();
             });
+        }
+        Cmd::Tool(ui::Tool::Name) => {
+            on(hwnd, |w| {
+                let name = super::tools::view(w.state.view.settings.language, w.state.colors.accent).name;
+                w.ask(ui::Entry::LayoutName, name);
+            });
+        }
+        Cmd::Tool(ui::Tool::Rule) => {
+            on(hwnd, |w| {
+                let rule = super::tools::view(w.state.view.settings.language, w.state.colors.accent).rule;
+                w.ask(ui::Entry::LayoutRule, rule);
+            });
+        }
+        Cmd::Tool(tool) => {
+            // pickers open from here, with the window released
+            if let Some((lang, accent)) = on(hwnd, |w| (w.state.view.settings.language, w.state.colors.accent)) {
+                super::tools::command(hwnd, tool, lang, accent);
+                on(hwnd, Window::refresh);
+            }
         }
         Cmd::Search => {
             on(hwnd, Window::open_search);
@@ -948,7 +986,6 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
 
 /// The players stop while their windows still exist.
 fn close(hwnd: HWND) {
-    if on(hwnd,|w|w.embedded.busy(hwnd))==Some(true) {return;}
     on(hwnd, |w| {w.remember(); w.video = None;});
     unsafe { DestroyWindow(hwnd) };
 }
@@ -988,8 +1025,6 @@ fn point(lp: LPARAM, scale: f32) -> (i32, i32) {
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match message {
-            super::embedded::READY => {on(hwnd,Window::refresh);}
-            super::embedded::RETURN => {on(hwnd,|w|{w.go(Page::Components);w.refresh();});}
             WM_NCLBUTTONDBLCLK if wp==HTCAPTION as usize => {
                 ShowWindow(hwnd,if IsZoomed(hwnd)!=0 {SW_RESTORE}else{SW_MAXIMIZE});
             }
@@ -1041,6 +1076,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             }
             WM_MOUSEWHEEL => {
                 on(hwnd,|w| {
+                    // over the sidebar the wheel moves the sidebar; it gets screen coordinates
+                    let mut at = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+                    ScreenToClient(hwnd, &mut at);
+                    let on_side = w.viewport.menu || w.items.iter().any(|i| matches!(i.kind, Kind::Side { .. }) && (at.x as f32 / w.scale) < (i.rect.x + i.rect.w + 8) as f32);
+                    if w.viewport.side_limit>0 && w.popup==Popup::None && on_side {
+                        let step = if (wp>>16) as i16 > 0 { -1 } else { 1 };
+                        w.viewport.side_offset=(w.viewport.side_offset+step).clamp(0,w.viewport.side_limit);
+                        w.focus=None;w.hover=None;w.refresh();return;
+                    }
                     if w.viewport.limit>0 && w.popup==Popup::None && w.layer_start()==0 && !w.holding {
                         let delta=(wp>>16) as i16 as i32;
                         let next=(w.viewport.offset-delta*3/4).clamp(0,w.viewport.limit);
@@ -1215,12 +1259,32 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     Some(None) if down => {
                         if let Some(Some((cmd, value))) = on(hwnd, |w| w.key(vk)) {
                             run(hwnd, cmd, value);
+                            // the keyboard stays on the row or tab it just opened
+                            if matches!(cmd, Cmd::Go(_)) {
+                                on(hwnd, |w| {
+                                    w.focus_on(cmd);
+                                    w.refresh();
+                                });
+                            }
                         }
                     }
                     _ => {}
                 }
                 if message == WM_SYSKEYDOWN && vk == VK_F4 {
                     close(hwnd);
+                }
+            }
+            WM_GETOBJECT => {
+                return super::access::object(hwnd as isize, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, message, wp, lp));
+            }
+            super::access::INVOKE | super::access::SLIDE if super::access::current(hwnd as isize, lp) => {
+                // the element's own command: a sidebar row scrolled out of sight has no place to press
+                let cmd = on(hwnd, |w| {
+                    let view = w.state.view.clone();
+                    w.read_out(&view).into_iter().nth(wp & 0xFFFF)?.1
+                });
+                if let Some(Some(cmd)) = cmd {
+                    run(hwnd, cmd, (message == super::access::SLIDE).then_some((wp >> 16) as u8));
                 }
             }
             WM_CHAR => {
@@ -1245,7 +1309,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
             }
             WM_DPICHANGED if lp!=0 => {
-                let r=&*(lp as *const windows_sys::Win32::Foundation::RECT);
+                let r=&*(lp as *const RECT);
                 if on(hwnd,|w|!w.tray)==Some(true){
                     SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
                     on(hwnd,|w|{w.drawn.clear();w.refresh();});
@@ -1279,6 +1343,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 });
             }
             WM_DESTROY => {
+                super::access::forget(hwnd as isize);
                 for slot in [&PANEL, &TRAY] {
                     if handle(slot) == hwnd {
                         let closed = slot.with(|s| s.try_borrow_mut().ok().and_then(|mut w| w.take()));

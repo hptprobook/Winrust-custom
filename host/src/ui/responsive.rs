@@ -41,15 +41,12 @@ impl LayoutBox {
         let rail = self.side <= 64;
         let gap = self.width - self.side - (size(page).0 - SIDE);
         let shift = self.side - SIDE + gap / 2;
-        let stacked = !self.wide
-            && page == Page::Overview
-            && items.iter().any(|i| i.cmd == Some(Cmd::Wallpaper(1)));
         let mut n = 0;
         let mut first_toggle = None;
         let mut buttons = Vec::new();
         let mut popup = false;
         let mut y = 60;
-        let step = ((self.height - 64 - 4 * 16) / 18).clamp(32, 42);
+        let step = 44;
         items.retain_mut(|i| {
             let r = &mut i.rect;
             match i.kind {
@@ -59,17 +56,6 @@ impl LayoutBox {
                     r.w = self.side - 64;
                     return !rail;
                 }
-                Kind::Group if r.x < SIDE => {
-                    if rail {
-                        return false;
-                    }
-                    r.y = y;
-                    r.h = 16;
-                    r.w = self.side - 24;
-                    r.x = 14;
-                    y += 16;
-                    return true;
-                }
                 Kind::Side { .. } => {
                     if self.side == 0 {
                         return false;
@@ -78,7 +64,7 @@ impl LayoutBox {
                         x: 8,
                         y,
                         w: self.side - 16,
-                        h: step,
+                        h: step - 4,
                     };
                     y += step;
                     return true;
@@ -89,21 +75,6 @@ impl LayoutBox {
             if popup {
                 r.x += shift;
                 return true;
-            }
-            // Keep monitor previews and their links in the same grid cell.
-            if stacked && (169..349).contains(&r.y) {
-                if r.x >= LEFT + 370 {
-                    r.y += 193;
-                    r.x -= 370;
-                }
-                if matches!(i.kind, Kind::Screen { .. }) {
-                    r.w = BODY;
-                }
-                if matches!(i.kind, Kind::Link) {
-                    r.x = LEFT + BODY - r.w;
-                }
-            } else if stacked && r.y == 368 {
-                r.y += 193;
             }
             r.x += shift;
             if matches!(i.cmd, Some(Cmd::Minimize | Cmd::Close)) {
@@ -140,6 +111,14 @@ impl LayoutBox {
             }
             true
         });
+        // in two columns the devices take half the height, so the notes under them come up
+        if page == Page::Devices && n > 0 {
+            let mut note = first_toggle.unwrap_or(0) + (n + 1) / 2 * 79 + 8;
+            for i in items.iter_mut().filter(|i| i.kind == Kind::Text && i.rect.y >= 636) {
+                i.rect.y = note;
+                note += 24;
+            }
+        }
         let mut add = |x, y, w, h, label: &str, cmd| {
             buttons.push(Item {
                 rect: Rect { x, y, w, h },

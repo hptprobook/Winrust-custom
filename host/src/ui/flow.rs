@@ -3,6 +3,9 @@
 use super::*;
 use responsive::LayoutBox;
 
+/// Height of one sidebar row when the rows are placed here.
+const SIDE_ROW: i32 = 44;
+
 #[derive(Default)]
 pub struct Viewport {
     pub offset: i32,
@@ -10,6 +13,9 @@ pub struct Viewport {
     pub start: usize,
     pub end: usize,
     pub menu: bool,
+    /// Sidebar rows scrolled past, and how many can be. Only a very short window needs it.
+    pub side_offset: i32,
+    pub side_limit: i32,
 }
 
 fn pack(items: &mut [Item], left: i32, width: i32, top: i32) -> i32 {
@@ -22,6 +28,10 @@ fn pack(items: &mut [Item], left: i32, width: i32, top: i32) -> i32 {
         let mut w = r.w.min(width);
         let mut h = r.h;
         match item.kind {
+            Kind::Title if item.text.is_empty() => {
+                (r.x, r.y, r.w, r.h) = (left, y, 0, 0);
+                continue;
+            }
             Kind::Panel | Kind::Divider => {
                 r.w = 0;
                 r.h = 0;
@@ -76,6 +86,15 @@ fn compact(body: &mut [Item], page: Page, left: i32, width: i32) {
             if i.rect.x >= origin + 756 && i.rect.y >= 180 {
                 i.rect.y += 640;
             }
+        }
+    }
+    // one display under the other, each with its own name and link
+    if page == Page::Overview {
+        for i in body.iter_mut().filter(|i| i.rect.y >= overview::DISPLAYS) {
+            let (at, column) = (i.rect.y - overview::DISPLAYS, (i.rect.x - origin) / 370);
+            let (row, inside) = (at / overview::DISPLAY_ROW, at % overview::DISPLAY_ROW);
+            i.rect.y = overview::DISPLAYS + (row * 2 + column.clamp(0, 1)) * (overview::DISPLAY_ROW + width * 9 / 16 - 104) + inside;
+            i.rect.x -= column.clamp(0, 1) * 370;
         }
     }
     if page == Page::Toolbar {
@@ -313,7 +332,6 @@ impl Viewport {
             .unwrap_or(items.len());
         self.menu = side > 64 && w - side < 440;
         let mut nav = 0;
-        let mut groups = 0;
         let mut nav_ids = Vec::new();
         let narrow = w - side < 790;
         for (index, i) in items[..self.start].iter_mut().enumerate() {
@@ -322,9 +340,6 @@ impl Viewport {
                 nav += 1;
                 nav_ids.push(index);
                 continue;
-            }
-            if i.kind == Kind::Group {
-                groups += 1;
             }
             if self.menu
                 && !matches!(
@@ -371,29 +386,32 @@ impl Viewport {
                 }
             }
         }
+        self.side_limit = 0;
         if self.menu || h < 720 {
             let cols = if self.menu { 2 } else { 1 };
             let cell = if self.menu { (w - 24) / 2 } else { side - 16 };
-            let step = ((h - 68) / ((nav + cols - 1) / cols).max(1)).min(44);
+            // rows keep their size; the ones that do not fit are scrolled to
+            let visible = ((h - 68) / SIDE_ROW).max(1);
+            self.side_limit = ((nav + cols - 1) / cols - visible).max(0);
+            if let Some(j) = focus.and_then(|f| nav_ids.iter().position(|&i| i == f)) {
+                let row = j as i32 / cols;
+                self.side_offset = self.side_offset.min(row).max(row + 1 - visible);
+            }
+            self.side_offset = self.side_offset.clamp(0, self.side_limit);
             for (j, index) in nav_ids.into_iter().enumerate() {
                 let k = j as i32;
+                let row = k / cols - self.side_offset;
+                // a row out of sight keeps its place in the keyboard order, with no height to press or draw
+                let shown = (0..visible).contains(&row);
                 items[index].rect = Rect {
                     x: 8 + (k % cols) * (cell + 8),
-                    y: 62 + k / cols * step,
+                    y: 62 + row.clamp(0, visible - 1) * SIDE_ROW,
                     w: cell,
-                    h: step,
+                    h: if shown { SIDE_ROW - 4 } else { 0 },
                 };
             }
-            if groups > 0 {
-                for i in &mut items[..self.start] {
-                    if i.kind == Kind::Group {
-                        i.rect.x = 0;
-                        i.rect.y = 0;
-                        i.rect.w = 0;
-                        i.rect.h = 0;
-                    }
-                }
-            }
+        } else {
+            self.side_offset = 0;
         }
         if self.menu {
             items.truncate(self.start);

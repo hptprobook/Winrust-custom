@@ -1,7 +1,7 @@
 ; WinApril installer (Inno Setup 6.7.4). Packs a finished dist folder; it does not build.
 ; Windows:  ISCC.exe /DPayload=C:\path\WinApril installer\WinApril.iss
 ; Linux:    installer/build-installer.sh <portable.zip>
-#define AppVersion "0.10.0"
+#define AppVersion "0.11.0"
 #ifndef Payload
   #define Payload "..\dist\WinApril"
 #endif
@@ -109,6 +109,27 @@ begin
     Result := FindWindowByClassName('DragonDesktopHost');
 end;
 
+function GetProp(Window: HWND; Name: String): THandle;
+external 'GetPropW@user32.dll stdcall';
+
+{ "Manage apps" is its own process. It ends with the host, but only after a running uninstall or
+  quarantine, which must not be cut short. False: it is still working. }
+function AppsWindowIdle: Boolean;
+var
+  I: Integer;
+  Window: HWND;
+begin
+  for I := 1 to 600 do
+  begin
+    Window := FindWindowByClassName('WinAprilApps04');
+    if (Window = 0) or (GetProp(Window, 'WinAprilBusy') = 0) then
+      break;
+    Sleep(200);
+  end;
+  Window := FindWindowByClassName('WinAprilApps04');
+  Result := (Window = 0) or (GetProp(Window, 'WinAprilBusy') = 0);
+end;
+
 { The app's own way out: it gives the taskbar and wallpaper back before it ends. }
 function QuitHost: Boolean;
 var
@@ -186,6 +207,8 @@ begin
     RestoreWindows(Dir);
     Closed := HostWindow = 0;
   end;
+  if Closed then
+    Closed := AppsWindowIdle;
   if Closed then
   begin
     { the guard process gives Windows back after the host ends }

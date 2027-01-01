@@ -150,11 +150,19 @@ fn localized_entry_points_in_five_themes() {
             let mut view = View::default();
             view.settings.language = lang;
             view.settings.accent = accent;
-            // on the Components page: its button and the sidebar row
-            for (entries, count) in [(tray_items(&view).0, 1), (page_items(&view, Page::Components), 2)] {
-                let items: Vec<_> = entries.iter().filter(|i| i.cmd == Some(Cmd::ManageApps)).collect();
-                assert_eq!(items.len(), count);
-                assert!(items.iter().all(|i| i.text == lang.pick("Quản lý ứng dụng", "Manage apps")));
+            let label = lang.pick("Quản lý ứng dụng", "Manage apps");
+            let sidebar = lang.pick("Quản lý ứng dụng ↗", "Manage apps ↗");
+            for (entries, mut expected) in [
+                (tray_items(&view).0, vec![label]),
+                (page_items(&view, Page::Components), vec![label, sidebar]),
+            ] {
+                let mut labels: Vec<_> = entries.iter()
+                    .filter(|i| i.cmd == Some(Cmd::ManageApps))
+                    .map(|i| i.text.as_str())
+                    .collect();
+                labels.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(labels, expected);
             }
         }
     }

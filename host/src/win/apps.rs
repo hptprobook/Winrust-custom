@@ -32,7 +32,7 @@ use windows_sys::Win32::{
 };
 const EVENT: u32 = WM_APP + 81;
 const CHECK: u32 = WM_APP + 82;
-const CLASS: &str = "WinAprilApps04";
+pub(super) const CLASS: &str = "WinAprilApps04";
 type Response = Result<Page, String>;
 enum Page {
     Apps(Vec<App>, Vec<String>, HashMap<String, Option<table::Icon>>),
@@ -57,36 +57,47 @@ fn rgb(c: u32) -> u32 {
 }
 #[derive(Clone, Copy)]
 struct Paint {
+    accent: Accent,
+    light: bool,
     c: Colors,
     bg: HBRUSH,
     card: HBRUSH,
 }
 thread_local! {static PAINT:Cell<Option<Paint>>=const{Cell::new(None)};}
+unsafe fn palette(accent: Accent, light: bool) -> Paint {
+    let mut c = colors(accent, light, 0, false);
+    c.bg = if light { 0xf5f6f8 } else { 0x202124 };
+    c.card = if light { 0xffffff } else { 0x2b2d31 };
+    c.text = if light { 0x191b20 } else { 0xf5f6f8 };
+    Paint { accent, light, c, bg: CreateSolidBrush(rgb(c.bg)), card: CreateSolidBrush(rgb(c.card)) }
+}
+unsafe fn look(ctl: HWND, light: bool) {
+    SetWindowTheme(ctl, wide(if light { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(), null_mut());
+}
+unsafe fn list_colors(list: HWND, c: Colors) {
+    for (message, color) in [(LVM_SETBKCOLOR, c.card), (LVM_SETTEXTBKCOLOR, c.card), (LVM_SETTEXTCOLOR, c.text)] {
+        SendMessageW(list, message, 0, rgb(color) as _);
+    }
+}
+/// The host changed light, dark or accent while this window is open.
+unsafe fn retheme(h: HWND, accent: Accent, light: bool) {
+    let Some(old) = PAINT.get() else { return };
+    if old.accent == accent && old.light == light {
+        return;
+    }
+    let new = palette(accent, light);
+    PAINT.set(Some(new));
+    SetClassLongPtrW(h, GCLP_HBRBACKGROUND, new.bg as isize);
+    DeleteObject(old.bg);
+    DeleteObject(old.card);
+    for id in 1..=13 {
+        look(GetDlgItem(h, id), light);
+    }
+    list_colors(GetDlgItem(h, 6), new.c);
+    RedrawWindow(h, std::ptr::null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+}
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
-        super::embedded::THEME => {
-            let light=w!=0;
-            if let Some(accent)=winapril::theme::ACCENTS.into_iter().find(|a|colors(*a,light,0,false).accent==l as u32) {
-                let c=winapril::theme::panel(colors(accent,light,0,false));
-                let new=Paint{c,bg:CreateSolidBrush(rgb(c.bg)),card:CreateSolidBrush(rgb(c.card))};
-                SetClassLongPtrW(h,GCLP_HBRBACKGROUND,new.bg as isize);
-                if let Some(old)=PAINT.replace(Some(new)) {
-                    DeleteObject(old.bg);
-                    DeleteObject(old.card);
-                }
-                for id in 1..=13 {
-                    let child=GetDlgItem(h,id);
-                    if child.is_null(){continue}
-                    SetWindowTheme(child,wide(if light {"Explorer"}else{"DarkMode_Explorer"}).as_ptr(),null_mut());
-                    InvalidateRect(child,null_mut(),1);
-                }
-                for (msg,color) in [(LVM_SETBKCOLOR,c.card),(LVM_SETTEXTBKCOLOR,c.card),(LVM_SETTEXTCOLOR,c.text)] {
-                    SendMessageW(GetDlgItem(h,6),msg,0,rgb(color) as _);
-                }
-                InvalidateRect(h,null_mut(),1);
-            }
-            0
-        }
         WM_EXITSIZEMOVE => {
             super::placement::save(h, "apps");
             0
@@ -192,7 +203,22 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             );
             0
         }
+        super::manage::THEME => {
+            retheme(h, winapril::theme::ACCENTS.get(l as usize).copied().unwrap_or_default(), w == 1);
+            0
+        }
+        // a running uninstall or quarantine is finished first
+        super::manage::QUIT => {
+            if GetPropW(h, wide("WinAprilBusy").as_ptr()).is_null() {
+                DestroyWindow(h);
+            } else {
+                SetPropW(h, wide("WinAprilQuit").as_ptr(), h);
+            }
+            0
+        }
         WM_DESTROY => {
+            RemovePropW(h, wide("WinAprilBusy").as_ptr());
+            RemovePropW(h, wide("WinAprilQuit").as_ptr());
             PostQuitMessage(0);
             0
         }
@@ -367,6 +393,10 @@ impl Ui {
             for i in 3..=13 {
                 EnableWindow(self.ctl(i), 1);
             }
+        }
+        if unsafe { !GetPropW(self.h, wide("WinAprilQuit").as_ptr()).is_null() } {
+            unsafe { DestroyWindow(self.h) };
+            return;
         }
         match r {
             Ok(Page::Message(msg)) => {
@@ -784,22 +814,10 @@ impl Ui {
     }
 }
 pub fn open(args: &[String]) {
-    let [lang, accent, mode, extra @ ..] = args else { return };
-    let parent = if let [id] = extra {
-        let Some(hwnd) = id.parse::<usize>().ok().map(|n|n as HWND) else {return};
-        let mut name=[0u16;64];
-        let n=unsafe{GetClassNameW(hwnd,name.as_mut_ptr(),name.len() as i32)};
-        if String::from_utf16_lossy(&name[..n as usize])!="WinAprilPanel" {return}
-        hwnd
-    } else { null_mut() };
-    let embedded = !parent.is_null();
+    let [lang, accent, mode, ..] = args else { return };
     let l = Lang::parse(lang);
-    let mut c = colors(Accent::parse(accent), mode == "light", 0, false);
+    let (accent, light) = (Accent::parse(accent), mode == "light");
     unsafe {
-        let light = mode == "light";
-        c.bg = if light { 0xf5f6f8 } else { 0x202124 };
-        c.card = if light { 0xffffff } else { 0x2b2d31 };
-        c.text = if light { 0x191b20 } else { 0xf5f6f8 };
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as _,
@@ -831,17 +849,14 @@ pub fn open(args: &[String]) {
         }
         let inst = GetModuleHandleW(null_mut());
         let class = wide(CLASS);
-        let p = Paint {
-            c,
-            bg: CreateSolidBrush(rgb(c.bg)),
-            card: CreateSolidBrush(rgb(c.card)),
-        };
+        let p = palette(accent, light);
         PAINT.set(Some(p));
         let wc = WNDCLASSW {
             lpfnWndProc: Some(proc),
             hInstance: inst,
             lpszClassName: class.as_ptr(),
             hbrBackground: p.bg,
+            hIcon: super::sys::app_icon(SM_CXICON),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..std::mem::zeroed()
         };
@@ -853,13 +868,13 @@ pub fn open(args: &[String]) {
             0,
             class.as_ptr(),
             wide(format!("WinApril  ·  {title}")).as_ptr(),
-            (if embedded {WS_CHILD} else {WS_OVERLAPPEDWINDOW}) | WS_CLIPCHILDREN,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1024,
             740,
-            parent,
-            if embedded {super::embedded::APPS_ID as _} else {null_mut()},
+            null_mut(),
+            null_mut(),
             inst,
             null_mut(),
         );
@@ -881,16 +896,7 @@ pub fn open(args: &[String]) {
                 inst,
                 null_mut(),
             );
-            SetWindowTheme(
-                ctl,
-                wide(if light {
-                    "Explorer"
-                } else {
-                    "DarkMode_Explorer"
-                })
-                .as_ptr(),
-                null_mut(),
-            );
+            look(ctl, light);
             ctl
         };
         child(1, "STATIC", title, 0);
@@ -931,13 +937,7 @@ pub fn open(args: &[String]) {
             0,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP) as _,
         );
-        for (msg, color) in [
-            (LVM_SETBKCOLOR, c.card),
-            (LVM_SETTEXTBKCOLOR, c.card),
-            (LVM_SETTEXTCOLOR, c.text),
-        ] {
-            SendMessageW(list, msg, 0, rgb(color) as _);
-        }
+        list_colors(list, p.c);
         table::headers(list, l, 0, false, true);
         child(
             7,
@@ -965,9 +965,7 @@ pub fn open(args: &[String]) {
             width = width.min(area.rcWork.right - area.rcWork.left);
             height = height.min(area.rcWork.bottom - area.rcWork.top);
         }
-        if embedded {
-            SetWindowPos(h,null_mut(),0,0,1,1,SWP_NOACTIVATE|SWP_NOZORDER);
-        } else if let Some((x,y,w,height)) = super::placement::restore("apps") {
+        if let Some((x,y,w,height)) = super::placement::restore("apps") {
             SetWindowPos(h, null_mut(), x, y, w, height, SWP_NOZORDER);
         } else {
             SetWindowPos(h, null_mut(), 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
@@ -985,7 +983,7 @@ pub fn open(args: &[String]) {
             busy: None,
         };
         ui.draw();
-        if embedded {PostMessageW(parent,super::embedded::READY,0,0);} else {ShowWindow(h, SW_SHOW);}
+        ShowWindow(h, SW_SHOW);
         ui.start(inventory);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

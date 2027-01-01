@@ -35,49 +35,13 @@ fn import(path: &Path) -> Option<Vec<u8>> {
     fs::File::open(path).ok()?.take(4 * 1024 * 1024 + 1).read_to_end(&mut data).ok()?;
     artwork::convert(&data, &path.extension()?.to_str()?.to_ascii_lowercase())
 }
-fn replace(h: HWND, i: i32, ic: HICON) {
-    let old = combo(h, i, STM_SETICON, ic as usize, 0);
-    if old != 0 {
-        unsafe {
-            DestroyIcon(old as HICON);
-        }
-    }
+/// An imported picture stands for all three roles.
+pub(super) fn custom(path: &Path) -> Option<Vec<PathBuf>> {
+    import(path).and_then(store).map(|ic| vec![ic; 3])
 }
-pub(super) fn clear(h: HWND) {
-    for i in 123..126 {
-        replace(h, i, null_mut());
-    }
-}
-pub(super) fn preview(h: HWND, d: &mut Dialog, path: Option<PathBuf>) -> bool {
-    d.images.clear();
-    clear(h);
-    let theme = combo(h, 121, CB_GETCURSEL, 0, 0) as usize;
-    let images = if let Some(p) = path {
-        let Some(ic) = import(&p).and_then(store) else { return false };
-        combo(h, 121, CB_SETCURSEL, usize::MAX, 0);
-        vec![ic; 3]
-    } else {
-        if theme >= artwork::THEMES.len() {
-            return false;
-        }
-        let Some(icons) = (0..3)
-            .map(|r| artwork::convert(artwork::design(theme, r, d.colors.accent).as_bytes(), "svg").and_then(store))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        icons
-    };
-    for (i, p) in images.iter().enumerate() {
-        let px = unsafe { GetDpiForWindow(h) } as i32 * 32 / 96;
-        let ic = unsafe { LoadImageW(null_mut(), wide(p).as_ptr(), IMAGE_ICON, px, px, LR_LOADFROMFILE) };
-        if ic.is_null() {
-            return false;
-        }
-        replace(h, 123 + i as i32, ic);
-    }
-    d.images = images;
-    true
+/// The built-in artwork of a theme: folder, text file, Start.
+pub(super) fn preview(theme: usize, accent: u32) -> Option<Vec<PathBuf>> {
+    (0..3).map(|r| artwork::convert(artwork::design(theme, r, accent).as_bytes(), "svg").and_then(store)).collect()
 }
 
 type Map = BTreeMap<String, String>;
@@ -99,12 +63,16 @@ pub(super) fn apply(h: HWND, id: i32, lang: Lang, images: &[PathBuf]) -> Option<
     }
     let selected = match id {
         127 => artwork::ROLES.map(str::to_owned).to_vec(),
-        128 => sys::pick_icon_targets(h, t("Thay biểu tượng các mục đã chọn", "Override selected items"), "Files|*.*").ok()?,
-        129 | 132 => vec![sys::pick_folder(h, t("Chọn thư mục", "Select folder"))?],
-        131 => vec![sys::shortcut(h, t("Chọn lối tắt", "Select shortcut"))?],
+        128 => cancelled(sys::pick_icon_targets(h, t("Thay biểu tượng các mục đã chọn", "Override selected items"), "Files|*.*").ok())?,
+        129 | 132 => vec![cancelled(sys::pick_folder(h, t("Chọn thư mục", "Select folder")))?],
+        131 => vec![cancelled(sys::shortcut(h, t("Chọn lối tắt", "Select shortcut")))?],
         _ => return None,
     };
-    if selected.is_empty() || selected.len() > 100 || images.len() != 3 {
+    if selected.is_empty() {
+        CANCELLED.set(true);
+        return None;
+    }
+    if selected.len() > 100 || images.len() != 3 {
         return None;
     }
     if id >= 131 {

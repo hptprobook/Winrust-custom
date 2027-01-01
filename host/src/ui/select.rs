@@ -15,16 +15,26 @@ pub enum List {
     Kind,
     /// The quality a video is downloaded in when none was picked.
     VideoQuality,
+    /// A saved window layout.
+    ZoneLayout,
+    /// The icon theme shown.
+    IconTheme,
 }
 
 const ROW: i32 = 38;
 const MIN_WIDTH: i32 = 180;
 
 /// Each option: its name, whether it is the one in use, and what picking it does.
-fn options(v: &View, list: List) -> Vec<(&'static str, bool, Cmd)> {
+fn options(v: &View, list: List) -> Vec<(String, bool, Cmd)> {
+    use super::tools::Tool;
     let lang = v.settings.language;
     let grid = &v.library.grid;
-    match list {
+    let fixed: Vec<(&'static str, bool, Cmd)> = match list {
+        List::ZoneLayout => {
+            let t = &v.tools;
+            return t.layouts.iter().enumerate().map(|(i, name)| (name.clone(), *name == t.name, Cmd::Tool(Tool::Pick(i)))).collect();
+        }
+        List::IconTheme => crate::artwork::THEMES.iter().enumerate().map(|(i, name)| (*name, i == v.tools.theme, Cmd::Tool(Tool::Theme(i)))).collect(),
         List::Layout => [Layout::Each, Layout::Sync, Layout::Span].map(|l| (wallpaper::layout_name(l, lang), l == v.wall.layout, Cmd::Layout(l))).into(),
         List::Layer => {
             let used = v.layer.unwrap_or(Target::Windows);
@@ -41,14 +51,15 @@ fn options(v: &View, list: List) -> Vec<(&'static str, bool, Cmd)> {
                 (downloads::quality_name(q, lang), on, Cmd::Downloads(crate::downloads::Action::VideoQuality(q)))
             })
             .collect(),
-    }
+    };
+    fixed.into_iter().map(|(name, on, cmd)| (name.to_string(), on, cmd)).collect()
 }
 
 /// The closed list on a page.
 pub(super) fn field(b: &mut Builder, v: &View, list: List, rect: Rect) {
-    let text = options(v, list).into_iter().find(|o| o.1).map_or("", |o| o.0);
+    let text = options(v, list).into_iter().find(|o| o.1).map_or_else(String::new, |o| o.0);
     let open = v.popup == Popup::Select(list);
-    b.push(rect.x, rect.y, rect.w, rect.h, Kind::Dropdown { open }, text.into(), String::new(), Some(Cmd::List(list)));
+    b.push(rect.x, rect.y, rect.w, rect.h, Kind::Dropdown { open }, text, String::new(), Some(Cmd::List(list)));
 }
 
 /// The open list: under its field, or above it at the foot of the window. Nothing when the page has no such field.
@@ -62,6 +73,6 @@ pub(super) fn open(b: &mut Builder, v: &View, list: List) {
     let y = if below + height <= HEIGHT { below } else { field.y - 6 - height };
     b.push(x, y, width, height, Kind::Popup, String::new(), String::new(), None);
     for (i, (name, on, cmd)) in options.into_iter().enumerate() {
-        b.push(x + 8, y + 8 + i as i32 * ROW, width - 16, ROW - 2, Kind::Option { on }, name.into(), String::new(), Some(cmd));
+        b.push(x + 8, y + 8 + i as i32 * ROW, width - 16, ROW - 2, Kind::Option { on }, name, String::new(), Some(cmd));
     }
 }

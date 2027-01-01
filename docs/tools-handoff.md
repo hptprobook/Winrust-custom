@@ -7,9 +7,9 @@ The tools were developed on a 0.3.0 tree. No changes to OCR, translation, captur
 
 ## Merge with 0.6
 
-- Keep the integrated Cargo graph and version. Merge the new host dependencies and features, then reconcile Cargo.lock. Keep shared source path from host/src/lib.rs to winrust/common/src/zones.rs. Keep the three new SVGs, their license, NOTICE.md text and app.rc dialog 310.
+- Keep the integrated Cargo graph and version. Merge the new host dependencies and features, then reconcile Cargo.lock. Keep shared source path from host/src/lib.rs to winrust/common/src/zones.rs. Keep the three new SVGs, their license, NOTICE.md text. (Dialog 310 in app.rc no longer exists: see below.)
 - Combine the host settings read/write, hotkey arrays, reset and unregister logic, WM_HOTKEY, and shortcut rows. This isolated host uses shortcut index 4 and Win32 ID 5 for the microphone. Reserve a distinct unused ID and row if clipboard history also uses this slot. Keep the clipboard shortcut and its privacy controls.
-- Retain all new Components actions from the integrated host. Place Cmd::Tools where it has room. This branch uses the third button in the existing row at y=530. The modal uses native dialog focus, keyboard and system control colors. The launcher, zone outline and icon previews inherit the host accent. It does not repaint native controls in the host's dark palette.
+- Retain all new Components actions from the integrated host. Place Cmd::Tools where it has room. Window Manager & Icons is now a page of the control panel (Windows → Window Manager & Icons, `host/src/ui/tools.rs` and `host/src/win/tools.rs`); the native dialog and `win/tools/view.rs` were removed. It follows the panel's colors, keyboard order and screen reader tree. The zone outline and icon previews inherit the host accent.
 - Re-run the panel layout suite after combining the rows. Rebuild the three executables and collect notices from the merged dependency graph.
 
 ## Controls and limits
@@ -23,6 +23,6 @@ The tools were developed on a 0.3.0 tree. No changes to OCR, translation, captur
 
 ## Validation
 
-83 host library tests passed on Linux including bilingual layout, key conflicts, disabled microphone default, mixed-origin geometry, malformed inputs, all 15 style/role combinations, PNG and ICO and guarded display undo. Debug builds of WinApril, topbar and rust-explorer linked for x86_64-pc-windows-gnullvm. LLVM identified three x64 COFF files and dialog resource 310. No Windows execution or browser test.
+83 host library tests passed on Linux including bilingual layout, key conflicts, disabled microphone default, mixed-origin geometry, malformed inputs, all 15 style/role combinations, PNG and ICO and guarded display undo. Debug builds of WinApril, topbar and rust-explorer linked for x86_64-pc-windows-gnullvm. LLVM identified three x64 COFF files (and, in that build, the since removed dialog resource 310). No Windows execution or browser test.
 
-On Windows 10 and 11, check audio hotplug and service restart, private API failure, independent communications role, Bluetooth and mute readback. Check mixed DPI, Shift release, cancellation, Snap, monitor removal, duplicate apps and privilege boundaries. Check dialog keyboard focus, high contrast, Vietnamese clipping and five accents. Use disposable shortcuts and folders to verify target/argument preservation, undo after restart, refusal after user edits, partial failure and icon refresh. Check an upgrade from the combined 0.6 state and hotkey collisions before release.
+On Windows 10 and 11, check audio hotplug and service restart, private API failure, independent communications role, Bluetooth and mute readback. Check mixed DPI, Shift release, cancellation, Snap, monitor removal, duplicate apps and privilege boundaries. Check the page's keyboard focus, high contrast, Vietnamese clipping and five accents. Use disposable shortcuts and folders to verify target/argument preservation, undo after restart, refusal after user edits, partial failure and icon refresh. Check an upgrade from the combined 0.6 state and hotkey collisions before release.

@@ -2,17 +2,66 @@
 
 use super::*;
 
-/// Sidebar groups: heading (none for the first) and pages.
-const GROUPS: [(&str, &str, &[Page]); 5] = [
-    ("", "", &[Page::Overview, Page::Downloads]),
-    ("MÀN HÌNH", "DISPLAY", &[Page::Wallpaper, Page::Library, Page::Canvas]),
-    ("CHỤP VÀ PHÍM TẮT", "CAPTURE AND KEYS", &[Page::Capture, Page::Toolbar, Page::Shortcuts, Page::Clipboard]),
-    ("WINDOWS", "WINDOWS", &[Page::Taskbar, Page::Explorer, Page::Components]),
-    ("HỆ THỐNG", "SYSTEM", &[Page::Performance, Page::Devices, Page::Recovery, Page::Update]),
+/// A child page of a group: its label and what opens it.
+type Tab = (&'static str, &'static str, Cmd);
+
+struct Group {
+    vi: &'static str,
+    en: &'static str,
+    /// Whose icon the sidebar row shows.
+    icon: Page,
+    tabs: &'static [Tab],
+}
+
+/// The seven rows of the sidebar. The first tab of a group is where its row leads.
+const GROUPS: [Group; 7] = [
+    Group { vi: "Tổng quan", en: "Overview", icon: Page::Overview, tabs: &[("Tổng quan", "Overview", Cmd::Go(Page::Overview))] },
+    Group { vi: "Tải xuống", en: "Downloads", icon: Page::Downloads, tabs: &[("Tải xuống", "Downloads", Cmd::Go(Page::Downloads))] },
+    Group {
+        vi: "Hình nền",
+        en: "Wallpaper",
+        icon: Page::Wallpaper,
+        tabs: &[("Hình nền", "Wallpaper", Cmd::Go(Page::Wallpaper)), ("Thư viện", "Library", Cmd::Go(Page::Library)), ("Canvas", "Canvas", Cmd::Go(Page::Canvas))],
+    },
+    Group {
+        vi: "Chụp màn hình",
+        en: "Screenshots",
+        icon: Page::Capture,
+        tabs: &[
+            ("Chụp", "Capture", Cmd::Go(Page::Capture)),
+            ("Thanh công cụ", "Toolbar", Cmd::Go(Page::Toolbar)),
+            ("Phím tắt", "Shortcuts", Cmd::Go(Page::Shortcuts)),
+            ("Clipboard", "Clipboard", Cmd::Go(Page::Clipboard)),
+        ],
+    },
+    Group {
+        vi: "Windows",
+        en: "Windows",
+        icon: Page::Components,
+        tabs: &[
+            ("Taskbar", "Taskbar", Cmd::Go(Page::Taskbar)),
+            ("Explorer", "Explorer", Cmd::Go(Page::Explorer)),
+            ("Thành phần Windows", "Components", Cmd::Go(Page::Components)),
+            ("Window Manager & Icons", "Window Manager & Icons", Cmd::Go(Page::Tools)),
+            ("Quản lý ứng dụng ↗", "Manage apps ↗", Cmd::ManageApps),
+        ],
+    },
+    Group {
+        vi: "Thiết bị & Hiệu năng",
+        en: "Devices & Performance",
+        icon: Page::Performance,
+        tabs: &[("Pin thiết bị", "Device battery", Cmd::Go(Page::Devices)), ("Hiệu năng", "Performance", Cmd::Go(Page::Performance))],
+    },
+    Group {
+        vi: "Hệ thống",
+        en: "System",
+        icon: Page::Recovery,
+        tabs: &[("Khôi phục", "Recovery", Cmd::Go(Page::Recovery)), ("Cập nhật", "Updates", Cmd::Go(Page::Update))],
+    },
 ];
 
 /// Height of one sidebar row: all of them fit the shortest window.
-const ROW: i32 = 32;
+const ROW: i32 = 44;
 
 pub fn name(page: Page, lang: Lang) -> &'static str {
     PAGES.iter().find(|p| p.0 == page).map_or("", |p| lang.pick(p.1, p.2))
@@ -22,25 +71,11 @@ pub fn name(page: Page, lang: Lang) -> &'static str {
 pub(super) fn frame(b: &mut Builder, v: &View, page: Page) {
     b.push(22, 17, 36, 36, Kind::Logo, String::new(), String::new(), None);
     b.push(69, 21, 150, 30, Kind::Brand, "WinApril".into(), String::new(), None);
-    let mut y = 69;
-    for (vi, en, pages) in GROUPS {
-        if !vi.is_empty() {
-            b.push(25, y + 2, 200, 18, Kind::Group, b.t(vi, en), String::new(), None);
-            y += 18;
-        }
-        for &p in pages {
-            let text = name(p, b.lang).to_string();
-            b.push(12, y, 208, ROW, Kind::Side { on: p == page, page: p }, text, String::new(), Some(Cmd::Go(p)));
-            y += ROW;
-        }
-        // the two management pages are rows of their own, with the other Windows pages
-        if en == "WINDOWS" {
-            for (vi, en, cmd) in [("Quản lý ứng dụng", "Manage apps", Cmd::ManageApps), ("Cửa sổ và biểu tượng", "Windows and icons", Cmd::Tools)] {
-                let text = b.t(vi, en);
-                b.push(12, y, 208, ROW, Kind::Side { on: false, page: Page::Components }, text, String::new(), Some(cmd));
-                y += ROW;
-            }
-        }
+    let current = GROUPS.iter().find(|g| g.tabs.iter().any(|t| t.2 == Cmd::Go(page)));
+    for (i, group) in GROUPS.iter().enumerate() {
+        let on = current.is_some_and(|c| c.en == group.en);
+        let text = b.t(group.vi, group.en);
+        b.push(12, 69 + i as i32 * ROW, 208, ROW - 4, Kind::Side { on, page: group.icon }, text, String::new(), Some(group.tabs[0].2));
     }
 
     // what hangs at the right edge moves with it on a wider page
@@ -63,7 +98,21 @@ pub(super) fn frame(b: &mut Builder, v: &View, page: Page) {
     b.push(933 + wide, 18, 28, 36, Kind::Quiet, "–".into(), String::new(), Some(Cmd::Minimize));
     b.push(963 + wide, 18, 28, 36, Kind::Quiet, "×".into(), String::new(), Some(Cmd::Close));
 
-    b.push(LEFT, 82, 500, 42, Kind::Title, name(page, b.lang).into(), String::new(), None);
+    // A group with child pages shows them in the title's place; the empty title still marks
+    // where the part that scrolls begins.
+    match current.filter(|g| g.tabs.len() > 1) {
+        Some(group) => {
+            b.push(LEFT, 82, 1, 1, Kind::Title, String::new(), String::new(), None);
+            let mut x = LEFT;
+            for &(vi, en, cmd) in group.tabs {
+                let text = b.t(vi, en);
+                let w = text.chars().count() as i32 * 7 + 28;
+                b.push(x, 80, w, 38, Kind::Tab { on: cmd == Cmd::Go(page) }, text, String::new(), Some(cmd));
+                x += w + 2;
+            }
+        }
+        None => b.push(LEFT, 82, 500, 42, Kind::Title, name(page, b.lang).into(), String::new(), None),
+    }
 }
 
 /// Drawn last, over the page. The first item of a popup is its box.
@@ -78,6 +127,8 @@ pub(super) fn popups(b: &mut Builder, v: &View) {
                 Entry::Site => b.t("Địa chỉ web cần mở", "Web address to open"),
                 Entry::Text => b.t("Chữ hiện trên ô", "Words to show on the tile"),
                 Entry::Rename(_) => b.t("Tên mới của ô", "New name of the tile"),
+                Entry::LayoutName => b.t("Tên bố cục (tên mới sẽ tạo bố cục mới)", "Layout name (a new name makes a new layout)"),
+                Entry::LayoutRule => b.t("Các vùng: x,y,rộng,cao;…", "Zones: x,y,width,height;…"),
             };
             b.push(x + 24, 316, 512, 26, Kind::Heading, title, String::new(), None);
             // the end of a long line is what is being typed

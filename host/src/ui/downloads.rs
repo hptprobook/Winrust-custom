@@ -12,14 +12,30 @@ fn progress(bytes: u64, total: u64, speed: u64) -> String {
 }
 pub fn summary(v: &Data, l: Lang) -> String {
     let name = l.pick("Tải xuống", "Downloads");
+    let failed = match v.queue.jobs.iter().filter(|j| j.status == Failed).count() {
+        0 => String::new(),
+        n => format!("  ·  {n} {}", l.pick("lỗi", "failed")),
+    };
     if v.queue.jobs.iter().any(|j| j.status == Running) {
-        format!("↓  {}", progress(v.bytes, v.total, v.speed))
+        format!("↓  {}{failed}", progress(v.bytes, v.total, v.speed))
     } else {
         format!(
-            "{name}  ·  {}",
+            "{name}  ·  {}{failed}",
             v.queue.jobs.iter().filter(|j| j.status == Queued).count()
         )
     }
+}
+/// The time left at the present speed, when the size is known.
+fn remaining(b: &Builder, l: &Live) -> String {
+    let Some(seconds) = l.total.checked_sub(l.bytes).filter(|_| l.total > 0).and_then(|left| left.checked_div(l.speed)) else {
+        return String::new();
+    };
+    let (n, unit) = match seconds {
+        0..60 => (seconds, b.t("giây", "s")),
+        60..3600 => (seconds / 60, b.t("phút", "min")),
+        _ => (seconds / 3600, b.t("giờ", "h")),
+    };
+    format!("  ·  {} {n} {unit}", b.t("còn", "left"))
 }
 /// How long since the extension last spoke; old news is not a working connection.
 fn ago(b: &Builder, seconds: u64) -> String {
@@ -74,7 +90,7 @@ pub(super) fn state(b: &Builder, j: &Job, live: Option<&Live>) -> String {
                 format!("{}  ·  {:.0} MiB", b.t("Đang tải công cụ video lần đầu", "Fetching the video tools"), l.bytes as f64 / 1048576.)
             }
             Some(l) if l.stage == video::STAGE_JOIN => b.t("Đang ghép tệp", "Joining the file"),
-            Some(l) => progress(l.bytes, l.total, l.speed),
+            Some(l) => format!("{}{}", progress(l.bytes, l.total, l.speed), remaining(b, l)),
             None => b.t("Đang tải", "Downloading"),
         },
         Paused => b.t("Tạm dừng", "Paused"),
@@ -108,7 +124,7 @@ pub(super) fn quality_name(at: usize, l: Lang) -> &'static str {
         _ => l.pick("Chỉ âm thanh MP3", "Audio only (MP3)"),
     }
 }
-fn since(b: &Builder, then: u64) -> String {
+pub(super) fn since(b: &Builder, then: u64) -> String {
     let seconds = seen::now().saturating_sub(then);
     let (n, vi, en) = match seconds {
         0..60 => return b.t("vừa xong", "just now"),
@@ -128,6 +144,18 @@ fn size_text(bytes: u64) -> String {
 }
 fn back(b: &mut Builder, cmd: downloads::Action) {
     b.button(792, 82, 196, b.t("‹ Hàng đợi", "‹ Queue"), false, Cmd::Downloads(cmd));
+}
+/// Whether the same request can end differently.
+fn retry_helps(j: &Job) -> bool {
+    !matches!(
+        j.error.as_str(),
+        "name" | "dangerous" | "html" | "auth" | "gone" | "redirect" | "unsupported" | "protected" | "site" | "novideo" | "live" | "playlist" | "page"
+    )
+}
+/// Whether the browser, signed in and able to run the page, gets further than we did.
+fn browser_helps(j: &Job) -> bool {
+    matches!(j.error.as_str(), "auth" | "dangerous" | "unsupported" | "html" | "page" | "novideo" | "site")
+        && (j.link.starts_with("https://") || j.link.starts_with("http://"))
 }
 fn detail(b: &mut Builder, v: &Data, j: &Job) {
     back(b, Detail(None));
@@ -172,6 +200,19 @@ fn detail(b: &mut Builder, v: &Data, j: &Job) {
         b.push(LEFT, 466, BODY, 40, Kind::Notice, j.detail.clone(), String::new(), None);
     }
     let mut actions = Vec::new();
+    let mut moved = false;
+    if matches!(j.status, Failed | Unsupported | Muxer) {
+        if retry_helps(j) {
+            actions.push((b.t("Thử lại", "Retry"), true, Toggle(j.id)));
+        }
+        if browser_helps(j) {
+            actions.push((b.t("Mở trong trình duyệt", "Open in browser"), true, OpenLink(j.id)));
+        }
+        if j.error == "disk" {
+            actions.push((b.t("Đổi thư mục lưu", "Change folder"), false, ChooseFolder));
+            moved = j.reload;
+        }
+    }
     if file.is_some() {
         actions.push((b.t("Mở tệp", "Open file"), true, OpenFile(j.id)));
     }
@@ -191,6 +232,10 @@ fn detail(b: &mut Builder, v: &Data, j: &Job) {
     b.button(LEFT, 569, 230, b.t("Xóa khỏi danh sách", "Remove from list"), false, Cmd::Downloads(Remove(j.id)));
     if file.is_some() {
         b.button(LEFT + 238, 569, 200, b.t("Xóa cả tệp", "Delete the file"), false, Cmd::Downloads(DeleteFile(j.id)));
+    }
+    // a job keeps the folder it began with
+    if moved {
+        b.label(LEFT, 646, BODY, Kind::Text, b.t("Thư mục mới áp dụng cho lượt tải sau: đổi xong hãy bấm “Tải lại”.", "The new folder is for new downloads: change it, then press “Download again”."));
     }
     if v.error {
         b.label(LEFT, 620, BODY, Kind::Warning, b.t("Không thực hiện được thao tác vừa rồi.", "That action did not work."));

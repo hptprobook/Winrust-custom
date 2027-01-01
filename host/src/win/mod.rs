@@ -1,14 +1,15 @@
 //! The host window: tray icon, shortcuts, timer, and what the WinApril windows ask for.
+mod access;
 mod battery;
 mod canvas;
 pub(crate) mod apps;
 mod clipboard;
 mod tools;
-mod embedded;
 mod desktop;
 mod downloads;
 mod identify;
 mod library;
+mod manage;
 
 mod frames;
 mod http;
@@ -167,6 +168,12 @@ pub fn run() {
         tray(hwnd, NIM_ADD, None);
         let problems = with(|s| s.apply(hwnd)).unwrap_or_default();
         report(hwnd, &problems);
+        // once, and not on top of a problem's message
+        if problems.is_empty() && !background && with(|s| !s.settings.tray_hint_shown) == Some(true) {
+            change(|s| s.tray_hint_shown = true);
+            let lang = with(|s| s.settings.language).unwrap_or_default();
+            tray(hwnd, NIM_MODIFY, Some(lang.pick("Biểu tượng ở khay: bấm chuột trái để chụp màn hình, chuột phải để mở menu.", "Tray icon: left click to capture, right click for the menu.")));
+        }
         if first && !background {
             open_panel(None);
         }
@@ -174,7 +181,6 @@ pub fn run() {
         SetTimer(hwnd, 1, 1000, None);
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            if panel::dialog_key(&message) {continue;}
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -191,7 +197,8 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, balloon: Option<&str>) {
         data.uCallbackMessage = TRAY;
         data.hIcon = sys::app_icon(SM_CXSMICON);
         let downloads = winapril::downloads::view();
-        if downloads.queue.jobs.iter().any(|j| j.status == winapril::downloads::Status::Running) {
+        use winapril::downloads::Status::{Failed, Running};
+        if downloads.queue.jobs.iter().any(|j| matches!(j.status, Running | Failed)) {
             fill(&mut data.szTip, &format!("WinApril  {}", winapril::ui::download_summary(&downloads, Lang::En)));
         } else {
             TIP.with_borrow(|tip| fill(&mut data.szTip, tip));
@@ -210,6 +217,21 @@ fn fill(target: &mut [u16], text: &str) {
     for (slot, c) in target.iter_mut().zip(text.encode_utf16().take(room).chain([0])) {
         *slot = c;
     }
+}
+
+/// Says what "back to Windows" resets before it does.
+fn confirm_restore(lang: Lang, autostart_off: bool) -> bool {
+    let mut text = lang
+        .pick(
+            "Khôi phục giao diện Windows? Những mục sau sẽ được đặt lại:\n\n• Dùng thanh tác vụ và menu Start của Windows\n• Bỏ hình nền Windows đã chọn trong WinApril, trên mọi màn hình",
+            "Restore the Windows desktop? This resets:\n\n• The Windows taskbar and Start menu are used\n• The Windows wallpaper chosen in WinApril is removed, on every display",
+        )
+        .to_string();
+    if autostart_off {
+        text += lang.pick("\n• Tắt khởi động cùng Windows", "\n• Start with Windows is turned off");
+    }
+    text += lang.pick("\n\nTệp ảnh, video và các cài đặt khác được giữ nguyên.", "\n\nYour picture and video files and other settings are kept.");
+    unsafe { MessageBoxW(panel::owner(), wide(text).as_ptr(), wide("WinApril").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
 }
 
 /// The skipped version the update jobs need, and the language.
@@ -396,6 +418,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 with(Suite::shutdown);
             }
             WM_DESTROY => {
+                manage::quit();
                 canvas::close();
                 with(Suite::shutdown);
                 tray(hwnd, NIM_DELETE, None);
@@ -519,6 +542,7 @@ fn state() -> Option<panel::State> {
                 devices: s.battery.devices.clone(),
                 solid_when_maximized: shared("topbar-opaque-maximized.txt"),
                 canvas: canvas_page(s),
+                tools: winapril::ui::ToolsView { zones_on: tools::zones_on(), ..Default::default() },
             },
             colors: theme::current(&s.settings),
             see_through: s.monitors.iter().map(|m| (m.device.clone(), winapril::theme::opacity(s.displays.transparency(&s.settings, &m.key).panel, theme::power().saver))).collect(),
@@ -778,7 +802,7 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             (s.capture_key, s.screen_key, s.pause_key, s.panel_key, s.clipboard_key) = (d.capture_key, d.screen_key, d.pause_key, d.panel_key, d.clipboard_key);
             s.mic_key = d.mic_key;
         }),
-        Cmd::ManageApps | Cmd::Tools => panel::manage(state, cmd),
+        Cmd::ManageApps => manage::apps(&state.view.settings, state.colors.light),
         Cmd::OpenExplorer => {
             let opened = with(|s| Command::new(&s.paths.explorer).env("WINAPRIL_MANAGED", "1").spawn().is_ok());
             if opened == Some(false) {
@@ -798,11 +822,15 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
         Cmd::SettingsFile => {
             with(|s| Command::new("notepad.exe").arg(s.paths.settings()).spawn().is_ok());
         }
-        Cmd::Restore(autostart_off) => change_displays(|s| {
-            s.settings.taskbar = Taskbar::Windows;
-            s.displays.clear_windows(&mut s.settings);
-            s.settings.autostart &= !autostart_off;
-        }),
+        Cmd::Restore(autostart_off) => {
+            if confirm_restore(lang, autostart_off) {
+                change_displays(|s| {
+                    s.settings.taskbar = Taskbar::Windows;
+                    s.displays.clear_windows(&mut s.settings);
+                    s.settings.autostart &= !autostart_off;
+                })
+            }
+        }
         Cmd::OpenPanel => open_panel(None),
         Cmd::PenColor(color) => change(|s| s.pen_color = color),
         // dialogs, like the file one, run outside of `with`
@@ -897,7 +925,7 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
         },
         // handled by the window itself
         Cmd::Navigation | Cmd::Maximize | Cmd::Go(_) | Cmd::Minimize | Cmd::Close | Cmd::EditKey(_) | Cmd::Search | Cmd::Appearance | Cmd::GlassView(_) => {}
-        Cmd::Wallpaper(_) | Cmd::List(_) | Cmd::Layer(_) | Cmd::Pick(_) | Cmd::ApplyPick | Cmd::CancelPick => {}
+        Cmd::Wallpaper(_) | Cmd::List(_) | Cmd::Layer(_) | Cmd::Pick(_) | Cmd::ApplyPick | Cmd::CancelPick | Cmd::Tool(_) => {}
     }
 }
 

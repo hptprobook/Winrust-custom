@@ -137,7 +137,7 @@ pub(super) fn page(b: &mut Builder, v: &View, page: Page) {
             for (i, status) in v.status.iter().take(4).enumerate() {
                 b.label(LEFT, 414 + i as i32 * 26, BODY, Kind::Text, status.clone());
             }
-            b.button(LEFT, 578, 260, b.t("Cửa sổ và biểu tượng", "Windows and icons"), true, Cmd::Tools);
+            b.button(LEFT, 578, 260, "Window Manager & Icons".into(), true, Cmd::Go(Page::Tools));
             b.button(LEFT + 422, 530, 230, b.t("Quản lý ứng dụng", "Manage apps"), true, Cmd::ManageApps);
             b.button(LEFT, 530, 220, b.t("Khởi động lại thành phần", "Restart the parts"), false, Cmd::RestartParts);
             b.button(LEFT + 232, 530, 180, b.t("Mở tệp cài đặt", "Open settings file"), false, Cmd::SettingsFile);
@@ -146,15 +146,28 @@ pub(super) fn page(b: &mut Builder, v: &View, page: Page) {
             subtitle(b, "Trình quản lý tệp rust-explorer, dùng chung màu chủ đề.", "The rust-explorer file manager, in the shared theme.");
             row(b, 185, 70, "Explorer".into(), String::new());
             b.button(LEFT + 464, 200, 240, b.t("Mở Explorer nâng cấp", "Open the upgraded Explorer"), true, Cmd::OpenExplorer);
+            b.label(LEFT, 280, BODY, Kind::Text, b.t("Explorer mở ở cửa sổ riêng. Cũng mở được từ menu khay (chuột phải vào biểu tượng).", "Explorer opens in its own window. The tray menu (right click the icon) opens it too."));
         }
         Page::Recovery => {
             subtitle(b, "Trả lại thanh tác vụ, hình nền Windows và tắt tự khởi động.", "Give back the taskbar and Windows wallpaper, and turn off autostart.");
             row(b, 185, 70, b.t("Trở về Windows", "Back to Windows"), String::new());
             b.button(LEFT + 404, 200, 300, b.t("Trở về và tắt tự khởi động", "Restore, no autostart"), true, Cmd::Restore(true));
+            b.label(LEFT, 280, BODY, Kind::Heading, b.t("Những gì được đặt lại", "What is reset"));
+            for (i, (vi, en)) in [
+                ("• Thanh tác vụ và menu Start trở về của Windows", "• The Windows taskbar and Start menu return"),
+                ("• Hình nền Windows đã chọn trong WinApril bị bỏ, trên mọi màn hình", "• The Windows wallpaper chosen in WinApril is removed, on every display"),
+                ("• WinApril không còn khởi động cùng Windows", "• WinApril no longer starts with Windows"),
+                ("Bạn được hỏi lại trước khi đặt. Tệp ảnh, video và cài đặt khác được giữ nguyên.", "You are asked first. Your files and other settings are kept."),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                b.label(LEFT, 316 + i as i32 * 28, BODY, Kind::Text, b.t(vi, en));
+            }
         }
         Page::Update => update(b, &v.update),
         Page::Devices => devices(b, v),
-        Page::Downloads | Page::Overview | Page::Wallpaper | Page::Library | Page::Clipboard | Page::Canvas => {}
+        Page::Downloads | Page::Overview | Page::Wallpaper | Page::Library | Page::Clipboard | Page::Canvas | Page::Tools => {}
     }
 }
 
@@ -163,7 +176,7 @@ fn devices(b: &mut Builder, v: &View) {
     if v.devices.is_empty() {
         b.label(LEFT, 169, BODY, Kind::Text, b.t("Chưa thấy thiết bị nào cho biết pin.", "No device with a readable battery yet."));
     }
-    for (i, d) in v.devices.iter().take(6).enumerate() {
+    for (i, d) in v.devices.iter().enumerate() {
         let shown = !v.settings.battery_hidden.contains(&d.name);
         let state = if d.charging {
             b.t(" · đang sạc", " · charging")
@@ -174,8 +187,10 @@ fn devices(b: &mut Builder, v: &View) {
         };
         b.push(LEFT, 169 + i as i32 * 76, BODY, 70, Kind::Toggle { on: shown }, d.name.clone(), format!("{}{state}", d.level()), Some(Cmd::DeviceShow(i)));
     }
-    b.label(LEFT, 636, BODY, Kind::Text, b.t("Báo khi còn 20%, 10% và 5%. Tắt một thiết bị để ẩn pin và cảnh báo của nó.", "Notices at 20%, 10% and 5%. Turn a device off to hide its level and notices."));
-    b.label(LEFT, 660, BODY, Kind::Text, b.t("L30 Pro: chỉ qua Bluetooth, chưa đọc được qua 2,4 GHz. RAWM V4 GT chưa hỗ trợ.", "L30 Pro: Bluetooth only, 2.4 GHz is not supported. RAWM V4 GT is not supported."));
+    // under the last device, however many there are
+    let note = (180 + v.devices.len() as i32 * 76).max(636);
+    b.label(LEFT, note, BODY, Kind::Text, b.t("Báo khi còn 20%, 10% và 5%. Tắt một thiết bị để ẩn pin và cảnh báo của nó.", "Notices at 20%, 10% and 5%. Turn a device off to hide its level and notices."));
+    b.label(LEFT, note + 24, BODY, Kind::Text, b.t("L30 Pro: chỉ qua Bluetooth, chưa đọc được qua 2,4 GHz. RAWM V4 GT chưa hỗ trợ.", "L30 Pro: Bluetooth only, 2.4 GHz is not supported. RAWM V4 GT is not supported."));
 }
 
 fn update(b: &mut Builder, u: &UpdateView) {

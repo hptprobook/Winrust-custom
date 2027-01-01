@@ -364,6 +364,8 @@ impl Suite {
 
     pub fn publish_as(&self, settings: &Settings, displays: &Displays) -> bool {
         let see_through = displays.see_through(settings, &self.monitors);
+        // "Manage apps" is its own process and follows along
+        super::manage::theme(settings.accent, theme::current(settings).light);
         theme::publish(settings, &displays.panels(settings, &self.monitors, false, None).own, &see_through)
     }
 

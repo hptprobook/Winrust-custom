@@ -4,7 +4,7 @@
 use std::f32::consts::{PI, TAU};
 
 /// In `Page` order.
-const PATHS: [&str; 16] = [
+const PATHS: [&str; 17] = [
     "M3 10L12 3 21 10V21H15V14H9V21H3Z",
     "M3 3H21V21H3ZM3 17L9 11 14 16 17 13 21 17M15 8h1",
     "M3 4H7V20H3ZM10 4H14V20H10ZM17 5L21 19",
@@ -21,6 +21,7 @@ const PATHS: [&str; 16] = [
     "M12 2V14M7 9L12 14 17 9M3 13V21H21V13M7 18H17",
     "M8 4H5V21H19V4H16M8 3H16V6H8ZM8 11H16M8 15H16",
     "M2 4H22V18H2ZM5 7H11V11H5ZM13 7H19V15H13ZM5 13H11V15H5ZM8 21H16",
+    "M3 4H21V20H3ZM3 9H21M12 9V20",
 ];
 
 pub type Line = Vec<(f32, f32)>;
@@ -29,8 +30,10 @@ pub type Line = Vec<(f32, f32)>;
 pub fn command(cmd: crate::ui::Cmd) -> Option<Vec<Line>> {
     use crate::ui::Cmd;
     match cmd {
+        // a half-filled circle and a power button, for the tray rows without a page
+        Cmd::Mode => Some(parse("M12 3A9 9 0 1 1 11 3ZM12 3V21")),
+        Cmd::Exit => Some(parse("M12 3V11M7 5A9 9 0 1 0 17 5")),
         Cmd::ManageApps => Some(parse("M12 2L21 7V17L12 22 3 17V7ZM3 7L12 12 21 7M12 12V22")),
-        Cmd::Tools => Some(parse("M3 4H21V20H3ZM3 9H21M12 9V20")),
         _ => None,
     }
 }
