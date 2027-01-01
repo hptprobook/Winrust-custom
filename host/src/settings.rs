@@ -67,10 +67,16 @@ pub struct Settings {
     pub clipboard_key: String,
     /// Leave out texts that look like keys or passwords.
     pub clipboard_skip_secrets: bool,
+    /// Offer to download a file link that has just been copied.
+    pub download_clipboard: bool,
     /// Programs whose copies are never kept, as `name.exe`.
     pub clipboard_excluded: Vec<String>,
     /// WinRust's pinned texts have been taken over.
     pub clipboard_imported: bool,
+    /// Widgets on a display other than the primary one. Off until the user turns it on.
+    pub canvas: bool,
+    /// Device path of the display chosen for it; empty = the first one that is not primary.
+    pub canvas_display: String,
 }
 
 impl Default for Settings {
@@ -107,8 +113,11 @@ impl Default for Settings {
             clipboard_paused: false,
             clipboard_key: "Alt+Shift+V".into(),
             clipboard_skip_secrets: true,
+            download_clipboard: false,
             clipboard_excluded: DEFAULT_EXCLUDED.map(Into::into).to_vec(),
             clipboard_imported: false,
+            canvas: false,
+            canvas_display: String::new(),
         }
     }
 }
@@ -189,6 +198,9 @@ impl Settings {
                 "clipboard" => s.clipboard = flag(s.clipboard),
                 "clipboard_paused" => s.clipboard_paused = flag(s.clipboard_paused),
                 "clipboard_key" => s.clipboard_key = v.into(),
+                "download_clipboard" => s.download_clipboard = flag(s.download_clipboard),
+                "canvas" => s.canvas = flag(s.canvas),
+                "canvas_display" => s.canvas_display = v.into(),
                 "clipboard_skip_secrets" => s.clipboard_skip_secrets = flag(s.clipboard_skip_secrets),
                 // an empty value is an emptied list, not the default one
                 "clipboard_excluded" => s.clipboard_excluded = v.split('|').filter(|n| !n.is_empty()).map(Into::into).collect(),
@@ -224,7 +236,9 @@ impl Settings {
              # Updates\nskipped_version={}\n\
              # Wireless devices not shown, names separated by |\nbattery_hidden={}\n\
              # Clipboard history\nclipboard={}\nclipboard_paused={}\nclipboard_key={}\nclipboard_skip_secrets={}\n\
-             clipboard_excluded={}\nclipboard_imported={}\n",
+             clipboard_excluded={}\nclipboard_imported={}\n\
+             # Downloads\ndownload_clipboard={}\n\
+             # Canvas\ncanvas={}\ncanvas_display={}\n",
             self.accent.code(),
             self.mode.code(),
             self.transparency.taskbar,
@@ -260,6 +274,9 @@ impl Settings {
             self.clipboard_skip_secrets,
             self.clipboard_excluded.join("|"),
             self.clipboard_imported,
+            self.download_clipboard,
+            self.canvas,
+            self.canvas_display,
         )
     }
 }
@@ -297,7 +314,7 @@ mod tests {
     #[test]
     fn the_clipboard_is_off_until_chosen_and_its_choices_are_kept() {
         let s = Settings::parse("");
-        assert!(!s.clipboard && !s.clipboard_paused && s.clipboard_skip_secrets);
+        assert!(!s.clipboard && !s.clipboard_paused && s.clipboard_skip_secrets && !s.download_clipboard);
         assert_eq!((s.clipboard_key.as_str(), s.clipboard_excluded.len()), ("Alt+Shift+V", 4));
         let s = Settings { clipboard: true, clipboard_paused: true, clipboard_excluded: Vec::new(), ..Settings::default() };
         assert_eq!(Settings::parse(&s.text()), s);

@@ -160,16 +160,143 @@ pub enum Action {
     Locate,
     Next,
     Previous,
+    Search,
+    Clear,
+    Type(char),
+    /// Open the type list or the tile size list; `Filter` and `Density` are the choice.
+    Filters,
+    Densities,
+    Filter(usize),
+    Density(usize),
+    Scroll(i32),
+    Seek(usize),
+    Browse(i32),
+    Back,
 }
 #[derive(Default, Clone)]
 pub struct Shelf {
     pub draft: Option<String>,
     pub selected: Option<usize>,
     pub page: usize,
+    pub grid: Grid,
     pub replacing: bool,
+    pub hits: Option<Vec<usize>>,
     pub notice: String,
 }
+#[derive(Default, Clone)]
+pub struct Grid {
+    pub row: usize,
+    pub density: usize,
+    pub filter: usize,
+    pub query: String,
+    pub editing: bool,
+    pub last: usize,
+    pub position: usize,
+}
+impl Grid {
+    pub fn columns(&self) -> usize {
+        [4, 5, 3][self.density]
+    }
+    pub fn rows(&self) -> usize {
+        self.columns()
+    }
+    /// Entries that pass the type and file name filters, in library order.
+    pub fn matches(&self, entries: &[String]) -> Vec<usize> {
+        let q = crate::search::fold(&self.query);
+        let kind = |p: &str| match media(p) {
+            Some(Background::Live(_)) => 2,
+            _ => 1,
+        };
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                (self.filter == 0 || self.filter == kind(p))
+                    && (q.is_empty()
+                        || crate::search::fold(p.rsplit(['/', '\\']).next().unwrap_or(p))
+                            .contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+    /// The visible part of `count` matches; also keeps the scroll row inside the list.
+    pub fn range(&mut self, count: usize) -> std::ops::Range<usize> {
+        self.last = count.div_ceil(self.columns()).saturating_sub(self.rows());
+        self.row = self.row.min(self.last);
+        let first = self.row * self.columns();
+        first..count.min(first + self.rows() * self.columns())
+    }
+    /// Moves from visible card `at` by `delta` matches and scrolls only as far as needed.
+    /// Returns the new visible card.
+    pub fn step(&mut self, at: usize, delta: isize, count: usize) -> usize {
+        let cols = self.columns();
+        let from = self.row * cols + at;
+        let last = count.saturating_sub(1);
+        let to = match from.checked_add_signed(delta) {
+            Some(to) if to <= last => to,
+            // down into a short last row lands on its last card
+            Some(_) if from / cols < last / cols => last,
+            Some(_) => from,
+            // up from the top row stays in its column
+            None => from % cols,
+        };
+        let row = to / cols;
+        self.row = self.row.min(row).max((row + 1).saturating_sub(self.rows()));
+        to - self.row * cols
+    }
+    pub fn change(&mut self, a: Action) {
+        use Action::*;
+        self.editing = matches!(a, Search | Type(_));
+        match a {
+            Clear => self.query.clear(),
+            Type('\u{8}') => {
+                self.query.pop();
+            }
+            // a leading space is the key that opened the box
+            Type(c)
+                if !c.is_control()
+                    && !(c == ' ' && self.query.is_empty())
+                    && self.query.chars().count() < 64 =>
+            {
+                self.query.push(c)
+            }
+            Filter(kind) if kind != self.filter => self.filter = kind % 3,
+            Density(density) => {
+                let first = self.row * self.columns();
+                self.density = density % 3;
+                self.row = first / self.columns();
+                return;
+            }
+            Scroll(d) => {
+                self.row = self.row.saturating_add_signed(d as isize);
+                return;
+            }
+            Seek(row) => {
+                self.row = row;
+                return;
+            }
+            _ => return,
+        }
+        self.row = 0;
+    }
+}
 impl Shelf {
+    pub fn change(&mut self, action: Action) {
+        if matches!(action, Action::Filter(_) | Action::Clear | Action::Type(_)) {
+            self.hits = None;
+        }
+        self.grid.change(action);
+    }
+    /// The next or previous match in the large view; the grid stays where it was.
+    pub fn browse(&mut self, m: &Manifest, delta: i32) {
+        let hits = self
+            .hits
+            .get_or_insert_with(|| self.grid.matches(&m.entries));
+        if let Some(at) = hits.iter().position(|i| Some(*i) == self.selected) {
+            let next = (at as i64 + delta as i64).rem_euclid(hits.len() as i64);
+            self.selected = Some(hits[next as usize]);
+        }
+    }
     pub fn cancel(&mut self) {
         self.draft = None;
         self.replacing = false;
@@ -189,7 +316,10 @@ pub struct View {
     pub draft: bool,
     pub notice: String,
     pub page: usize,
+    pub grid: Grid,
+    /// Entries that match the filters; on the wallpaper page, all entries.
     pub count: usize,
+    pub total: usize,
 }
 #[cfg(test)]
 mod tests {
@@ -275,4 +405,68 @@ mod tests {
         fs::remove_file(f).unwrap();
         fs::remove_dir(dir).unwrap();
     }
+}
+
+#[test]
+fn browse_filtered_library_keeps_origin_and_wraps() {
+    use Action::*;
+    let name = |i| format!("{i}.{}", if i % 2 == 0 { "jpg" } else { "mp4" });
+    let m = Manifest {
+        version: 1,
+        entries: (0..199).map(name).collect(),
+    };
+    let mut shelf = Shelf {
+        selected: Some(198),
+        ..Default::default()
+    };
+    shelf.change(Filter(1));
+    shelf.change(Seek(21));
+    shelf.browse(&m, 1);
+    assert_eq!(shelf.selected, Some(0));
+    shelf.browse(&m, -1);
+    assert_eq!(shelf.selected, Some(198));
+    assert_eq!(shelf.grid.row, 21);
+    shelf.change(Type('x'));
+    shelf.browse(&m, -1);
+    assert!(shelf.hits.as_ref().unwrap().is_empty());
+    shelf.change(Clear);
+    shelf.browse(&m, -1);
+    assert_eq!(shelf.selected, Some(196));
+}
+
+#[test]
+fn arrow_keys_move_over_199_cards_and_scroll_as_needed() {
+    let mut g = Grid::default();
+    // 4 x 4 cards are visible; 199 entries give 50 rows, the last with 3 cards
+    assert_eq!(g.range(199), 0..16);
+    assert_eq!(g.step(0, -1, 199), 0);
+    assert_eq!(g.step(2, -4, 199), 2);
+    assert_eq!((g.step(15, 1, 199), g.row), (12, 1));
+    assert_eq!((g.step(0, -4, 199), g.row), (0, 0));
+    // down from the row above the short last row goes to the last card
+    g.row = usize::MAX;
+    assert_eq!(g.range(199), 184..199);
+    let at = g.step(11, 4, 199);
+    assert_eq!((g.row * 4 + at, g.row), (198, 46));
+    assert_eq!(g.step(at, 1, 199), at);
+    assert_eq!(g.step(at, 4, 199), at);
+    // page up, then End and Home
+    assert_eq!((g.step(at, -16, 199), g.row), (2, 45));
+    let at = g.step(2, 198 - (45 * 4 + 2), 199);
+    assert_eq!(g.row * 4 + at, 198);
+    assert_eq!((g.step(at, -198, 199), g.row), (0, 0));
+    // one card only
+    g.row = 0;
+    assert_eq!(g.step(0, 1, 1), 0);
+    assert_eq!(g.step(0, 4, 1), 0);
+}
+
+#[test]
+fn search_box_ignores_a_leading_space_and_a_repeated_filter_keeps_the_row() {
+    let mut g = Grid::default();
+    g.change(Action::Type(' '));
+    assert!(g.query.is_empty() && g.editing);
+    g.row = 7;
+    g.change(Action::Filter(0));
+    assert_eq!(g.row, 7);
 }

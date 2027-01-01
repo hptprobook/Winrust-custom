@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "winapril"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "embed-resource",
  "image",

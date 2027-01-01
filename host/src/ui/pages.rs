@@ -154,7 +154,7 @@ pub(super) fn page(b: &mut Builder, v: &View, page: Page) {
         }
         Page::Update => update(b, &v.update),
         Page::Devices => devices(b, v),
-        Page::Downloads | Page::Overview | Page::Wallpaper | Page::Library | Page::Clipboard => {}
+        Page::Downloads | Page::Overview | Page::Wallpaper | Page::Library | Page::Clipboard | Page::Canvas => {}
     }
 }
 

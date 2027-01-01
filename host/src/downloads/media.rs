@@ -22,8 +22,16 @@ pub(super) fn link(base: &Url, s: &str) -> Media<Url> {
     }
     Ok(u)
 }
+/// Redirects of a manifest or segment stay on its own site.
+fn same_site(a: &Agent, u: &Url) -> Media<(Url, ureq::http::Response<ureq::Body>)> {
+    let (last, r) = get(a, u).map_err(|_| Failed)?;
+    if last.origin() != u.origin() {
+        return Err(Unsupported);
+    }
+    Ok((last, r))
+}
 fn manifest(a: &Agent, u: &Url, p: &Progress) -> Media<String> {
-    let mut r = get(a, u).map_err(|_| Failed)?;
+    let mut r = same_site(a, u)?.1;
     let mut data = Vec::new();
     let mut reader = r.body_mut().as_reader().take(1_048_577);
     let mut buf = [0; 8192];
@@ -327,7 +335,7 @@ fn download_with(
         let mut f = File::create(&file).map_err(|_| Failed)?;
         for url in urls {
             p.check().map_err(|_| Failed)?;
-            copy(get(a, url).map_err(|_| Failed)?, &mut f, p, None).map_err(|_| Failed)?
+            copy(same_site(a, url)?.1, &mut f, p, None).map_err(|_| Failed)?
         }
         inputs.push(file)
     }
@@ -345,13 +353,47 @@ fn download_with(
         } else {
             return Err(Status::Muxer);
         };
-        j.name = format!("{}.{ext}", j.name.split('.').next().ok_or(Failed)?);
+        j.name = format!("{}.{ext}", stem(&j.name));
         return fs::rename(&inputs[0], out).map_err(|_| Failed);
     }
-    j.name = format!("{}.mkv", j.name.split('.').next().ok_or(Failed)?);
+    j.name = format!("{}.mkv", stem(&j.name));
     mux(exe, &inputs, out, p)
 }
 
+fn stem(name: &str) -> &str {
+    name.rsplit_once('.').map_or(name, |(s, _)| s)
+}
+/// The qualities a page may offer, after the manifest and its first variant pass every check.
+/// A list of one entry or none means there is nothing to choose.
+pub(super) fn variants(u: &Url) -> std::result::Result<Vec<String>, &'static str> {
+    let a = super::transfer::client();
+    let p = Progress::new(0);
+    let reason = |s: Status| if s == Failed { "network" } else { "unsupported" };
+    let text = manifest(&a, u, &p).map_err(reason)?;
+    if ["#EXT-X-KEY", "#EXT-X-SESSION-KEY", "ContentProtection"]
+        .iter()
+        .any(|x| text.contains(x))
+    {
+        return Err("protected");
+    }
+    let mut j = Job::probe();
+    let parse = |j: &mut Job| {
+        if extension(u) == "mpd" {
+            dash(u, &text, j)
+        } else {
+            hls(&a, u, &text, j, &p)
+        }
+    };
+    match parse(&mut j) {
+        Ok(_) => Ok(vec![]),
+        Err(Status::Choose) => {
+            j.selected = true;
+            parse(&mut j).map_err(reason)?;
+            Ok(j.qualities)
+        }
+        Err(e) => Err(reason(e)),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

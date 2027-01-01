@@ -284,7 +284,10 @@ pub(super) unsafe fn on_timer(hwnd: HWND, wp: WPARAM) {
                 lang::sync_poll_rate(hwnd);
             }
             if work_area_drifted() { if may_fix_drift() { fix_work_area_drift(hwnd); } } else { note_work_area_healthy(); }
-            if wp == 1 { keep_maximized_clear_of_bar(GetForegroundWindow()); }
+            if wp == 1 {
+                keep_maximized_clear_of_bar(GetForegroundWindow());
+                if left_alone_changed() { fs_update(BAR.load(Relaxed) as HWND); } // no window event tells of it
+            }
             if !fly::any_open() { notify_ui::flush_pending(); }
             refresh_status();
             note_front();

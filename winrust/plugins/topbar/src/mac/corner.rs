@@ -108,7 +108,7 @@ unsafe fn zoomed_here(w: HWND) -> Option<(RECT, i32)> {
 /// A maximized window gets the height its app is set to: the whole screen, or down to the dock. Only the size
 /// changes, as when the work area changes: the window stays maximized.
 pub(crate) unsafe fn fit_app(w: HWND) {
-    if !crate::mac_dock() || i18n::style::autohide() || !floats() || IsHungAppWindow(w) != 0 {
+    if !crate::mac_dock() || i18n::style::autohide() || !floats() || IsHungAppWindow(w) != 0 || crate::fullscreen::game_on_screen() {
         return;
     }
     let Some((r, frame)) = zoomed_here(w) else { return };

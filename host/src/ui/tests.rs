@@ -20,6 +20,7 @@ fn library_states() {
         let mut view=View::default();
         view.settings.language=language;
         view.library.count=18;
+        view.library.total=18;
         view.library.page=1;
         view.library.cards=(6..12).map(|i|(i,format!("D:/Ảnh/{i}.mp4"),false,true)).collect();
         view.library.preview=Background::Live("D:/Ảnh/6.mp4".into());
@@ -101,7 +102,7 @@ fn every_destination_is_a_full_sidebar_row() {
     assert_eq!(rows.len(), PAGES.len());
     for (page, ..) in PAGES {
         let row = rows.iter().find(|i| i.cmd == Some(Cmd::Go(page))).unwrap();
-        assert_eq!((row.rect.w, row.rect.h), (208, 37));
+        assert_eq!((row.rect.w, row.rect.h), (208, 35));
     }
 }
 
@@ -146,4 +147,207 @@ fn tools_are_reachable_and_mic_is_opt_in() {
     assert_eq!(Settings::parse(&v.settings.text()).mic_key,"Ctrl+Alt+M");
     let keys=["PrintScreen","Ctrl+PrintScreen","none","Ctrl+Shift+D","Alt+Shift+V","none"];
     assert!(crate::hotkey::check(5,"Ctrl+Shift+D",&keys,None).is_err());
+}
+
+#[test]
+fn the_browser_tab_fits_and_offers_only_what_the_state_allows() {
+    use crate::downloads::{Action, BrowserView, bridge, seen::Seen};
+    for language in [Lang::Vi, Lang::En] {
+        for state in [bridge::State::Missing, bridge::State::Connected, bridge::State::Elsewhere, bridge::State::Broken] {
+            let mut view = View::default();
+            view.settings.language = language;
+            view.downloads.browser = Some(BrowserView {
+                states: [state, bridge::State::Missing],
+                seen: [Some(Seen { at: 1, version: "0.6.1".into() }), None],
+                check: Some(false),
+                folder: r"C:\Users\name\AppData\Local\Programs\WinApril\extension".into(),
+                copied: true,
+            });
+            view.downloads.error = true;
+            let items = page_items(&view, Page::Downloads);
+            check(&items, WIDTH, HEIGHT, "browser tab");
+            let has = |a| items.iter().any(|i| i.cmd == Some(Cmd::Downloads(a)));
+            assert!(has(Action::Connect(bridge::Browser::Chrome)) && has(Action::Connect(bridge::Browser::Edge)));
+            assert_eq!(has(Action::Disconnect(bridge::Browser::Chrome)), matches!(state, bridge::State::Connected | bridge::State::Broken));
+            assert!(!has(Action::Disconnect(bridge::Browser::Edge)));
+            assert!(has(Action::Browser(false)) && has(Action::CopyPath) && has(Action::ExtensionFolder));
+            assert!(items.iter().any(|i| i.cmd == Some(Cmd::Flip(Switch::DownloadClipboard))));
+        }
+    }
+}
+
+#[test]
+fn library_virtual_grid_199() {
+    use crate::library::Action::*;
+    let entries:Vec<_>=(0..199).map(|i|format!("D:/Hình/Đồi {i}.{}",if i%2==0{"png"}else{"mp4"})).collect();
+    for language in [Lang::En,Lang::Vi] {
+        let mut v=View::default();
+        v.settings.language=language;
+        v.wall.monitors=vec![Tile{number:1,..Default::default()},Tile{number:2,..Default::default()}];
+        v.library.count=entries.len();
+        v.library.total=entries.len();
+        for expected in [16,25,9] {
+            v.library.grid.row=0;
+            let mut seen=std::collections::HashSet::new();
+            loop {
+                let g=&mut v.library.grid;
+                let range=g.range(entries.len());
+                if g.row==0 {assert_eq!(range.len(),expected)}
+                assert!(range.len()<=expected);
+                seen.extend(range.clone());
+                v.library.cards=range.map(|i|(i,entries[i].clone(),i==198,true)).collect();
+                let items=page_items(&v,Page::Library);
+                check(&items,WIDTH,HEIGHT,"scrolling library");
+                assert!(items.iter().any(|i|i.cmd==Some(Cmd::Screen(1))));
+                assert!(!items.iter().any(|i|matches!(i.cmd,Some(Cmd::Library(Next|Previous)))));
+                if v.library.grid.row==v.library.grid.last {break}
+                v.library.grid.change(Scroll(1));
+            }
+            assert_eq!(seen.len(),199);
+            let next=(v.library.grid.density+1)%3;
+            v.library.grid.change(Density(next));
+        }
+        let grid=&mut v.library.grid;
+        grid.change(Seek(usize::MAX));
+        assert_eq!(grid.range(199),184..199);
+        grid.change(Filter(1));
+        assert_eq!(grid.matches(&entries).len(),100);
+        grid.change(Filter(2));
+        assert_eq!(grid.matches(&entries).len(),99);
+        for c in "doi 197".chars(){grid.change(Type(c))}
+        assert_eq!(grid.matches(&entries),[197]);
+        assert_eq!(grid.range(1),0..1);
+        grid.change(Type('x'));
+        assert!(grid.matches(&entries).is_empty());
+        assert_eq!(grid.range(0),0..0);
+        grid.change(Type('\u{8}'));
+        grid.change(Scroll(-1));
+        assert_eq!(grid.row,0);
+        assert_eq!(grid.matches(&entries),[197]);
+    }
+}
+
+#[test]
+fn large_view_covers_the_grid_and_only_its_own_controls_work() {
+    use crate::library::Action::*;
+    for language in [Lang::Vi, Lang::En] {
+        let mut v = View::default();
+        v.settings.language = language;
+        v.wall.monitors = (1..=4)
+            .map(|number| Tile {
+                number,
+                ..Default::default()
+            })
+            .collect();
+        v.library.count = 199;
+        v.library.total = 199;
+        v.library.selected = Some(2);
+        v.library.grid.position = 2;
+        v.library.grid.range(199);
+        v.library.cards = (0..16)
+            .map(|i| (i, format!("D:/{i}.png"), false, true))
+            .collect();
+        v.library.preview = Background::Image("D:/2.png".into());
+        for (draft, missing) in [(false, false), (false, true), (true, false)] {
+            (v.library.draft, v.library.missing) = (draft, missing);
+            let items = page_items(&v, Page::Library);
+            check(&items, WIDTH, HEIGHT, "large view");
+            let popup = items.iter().position(|i| i.kind == Kind::Popup).unwrap();
+            // the grid is still there behind, but only the box answers
+            assert!(items[..popup].iter().any(|i| i.text.contains("199")));
+            assert!(items[..popup].iter().all(|i| i.cmd.is_none()));
+            let area = items[popup].rect;
+            let inside = |r: Rect| {
+                area.contains(r.x, r.y) && area.contains(r.x + r.w - 1, r.y + r.h - 1)
+            };
+            assert!(items[popup + 1..].iter().all(|i| inside(i.rect)));
+            let has = |a| items[popup..].iter().any(|i| i.cmd == Some(Cmd::Library(a)));
+            assert!(has(Back));
+            assert_eq!(has(Browse(1)), !draft);
+            assert_eq!(has(Remove), !draft);
+            let monitors = (0..4).all(|n| items.iter().any(|i| i.cmd == Some(Cmd::Screen(n))));
+            assert!(monitors);
+            let position = items.iter().any(|i| i.text == "3 / 199");
+            assert_eq!(position, !draft);
+            // the video window must not cover a control
+            if let Some(preview) = items.iter().find(|i| i.kind == Kind::Preview) {
+                let a = preview.rect;
+                for b in items[popup..].iter().filter(|i| i.cmd.is_some()) {
+                    let b = b.rect;
+                    assert!(
+                        a.x + a.w <= b.x
+                            || b.x + b.w <= a.x
+                            || a.y + a.h <= b.y
+                            || b.y + b.h <= a.y
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn library_toolbar_shows_counts_and_both_empty_states() {
+    let mut v = View::default();
+    v.settings.language = Lang::Vi;
+    let text = |v: &View, t: &str| page_items(v, Page::Library).iter().any(|i| i.text == t);
+    assert!(text(&v, "0 mục") && text(&v, "Thư viện trống. Bấm Thêm… để chọn ảnh hoặc video."));
+    v.library.total = 199;
+    assert!(text(&v, "0 / 199") && text(&v, "Không tìm thấy hình nền."));
+    v.library.count = 199;
+    v.library.grid.density = 2;
+    assert!(text(&v, "199 mục") && text(&v, "Tất cả") && text(&v, "Lưới lớn"));
+    v.library.grid.query = "đồi".into();
+    check(&page_items(&v, Page::Library), WIDTH, HEIGHT, "typed search");
+}
+
+#[test]
+fn the_quick_pick_strip_keeps_its_six_named_thumbnails() {
+    let mut v = View::default();
+    v.library.count = 199;
+    v.library.total = 199;
+    v.library.cards = (0..6)
+        .map(|i| (i, format!("D:/{i}.png"), false, true))
+        .collect();
+    let items = page_items(&v, Page::Wallpaper);
+    let strip: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i.kind, Kind::Thumbnail { .. }))
+        .collect();
+    assert_eq!(strip.len(), 6);
+    assert!(strip.iter().all(|i| i.rect.w == 110 && i.rect.y == 427));
+    assert_eq!(strip[5].text, "5.png");
+    assert!(!items.iter().any(|i| matches!(i.kind, Kind::Card { .. })));
+}
+
+#[test]
+fn the_canvas_page_fits_while_off_locked_and_editing() {
+    use crate::canvas::{Action, Layout, MAX_APPS, Scene, Status, Widget};
+    for language in [Lang::Vi, Lang::En] {
+        let mut view = View::default();
+        view.settings.language = language;
+        let has = |v: &View, a: Action| page_items(v, Page::Canvas).iter().any(|i| i.cmd == Some(Cmd::Canvas(a)));
+        check(&page_items(&view, Page::Canvas), WIDTH, HEIGHT, "one display");
+        assert!(!has(&view, Action::Lock));
+
+        view.settings.canvas = true;
+        let mut layout = Layout::default();
+        layout.apps = vec![Default::default(); MAX_APPS - 1];
+        view.canvas = Status { displays: vec!["x".into(); 3], running: true, layout, ..Default::default() };
+        check(&page_items(&view, Page::Canvas), WIDTH, HEIGHT, "locked");
+        assert!(has(&view, Action::Lock) && has(&view, Action::AddApp) && has(&view, Action::Scene(Scene::Music)));
+        assert!(!has(&view, Action::Add(Widget::Clock)));
+
+        view.canvas.layout.locked = false;
+        view.canvas.can_undo = true;
+        view.canvas.can_redo = true;
+        view.canvas.layout.scene = Scene::Gaming;
+        for widget in Widget::ALL {
+            let item = crate::canvas::Item::new(Scene::Gaming, widget, 0.0, 0.0);
+            view.canvas.layout.items_mut().push(item);
+        }
+        view.canvas.selected = view.canvas.layout.items().iter().position(|i| i.widget == Widget::Notes);
+        check(&page_items(&view, Page::Canvas), WIDTH, HEIGHT, "editing");
+        assert!(has(&view, Action::Size) && has(&view, Action::OpenNotes) && has(&view, Action::Layers(1)));
+    }
 }

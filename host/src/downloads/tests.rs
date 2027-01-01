@@ -361,6 +361,7 @@ fn taskbar_status_has_one_job_and_no_url() {
         total: 10,
         speed: 7,
         error: false,
+        browser: None,
     };
     assert_eq!(
         bar::status(&v),

@@ -2,7 +2,7 @@
 
 One Windows desktop app: WinRust taskbar and Start menu, frame-rust live wallpapers and
 Flameshot capture, run by one host with one tray icon. Vietnamese (default) and English.
-Version 0.6.0 (pre-release). Status: **0.6.0 is not yet checked on Windows or on any battery
+Version 0.6.1 (pre-release). Status: **0.6.1 is not yet checked on Windows or on any battery
 device**.
 
 Run `WinApril.exe` from the assembled folder (see `BUILD.md`). Explorer stays the
@@ -39,12 +39,18 @@ Windows shell. Autostart is off.
   When the desktop picture cannot be decoded, WinApril
   uses Windows' own copy, then the last good picture, then the system colour, and logs it. The
   wallpaper engine writes `%APPDATA%\WinApril\engine.log`.
+- Canvas (Canvas page, off by default): widgets on a display other than the primary one, in four
+  scenes with an editor. Hidden while a window there is maximized or full screen. Details and
+  limits: `docs/canvas.md`.
 - Clipboard history (Clipboard page, off by default): text, pictures and file paths, encrypted on
   this computer, opened with Alt+Shift+V. Details and limits: `docs/clipboard.md`.
-- Downloads (Downloads page): a queue for copied HTTP(S) links and unencrypted HLS/DASH video,
-  with pause, resume, a speed limit and a pill on the WinApril taskbar. The optional Chrome/Edge
-  extension queues a video link. A link in the clipboard history can be sent here from its row
-  menu. Details and limits: `docs/downloads-handoff.md`.
+- Downloads (Downloads page): a queue for HTTP(S) files and unencrypted HLS/DASH video, with
+  pause, resume, a speed limit and a pill on the WinApril taskbar. New downloads are saved in
+  `Downloads\WinApril`. The optional Chrome/Edge extension adds "Tải bằng WinApril" to the
+  right-click menu, sends links from a page or a pasted list, puts a button on video players and,
+  only after you allow it, takes over the browser's public downloads. Connect each browser under
+  Downloads > Browsers. Noticing copied file links is off by default. Details and limits:
+  `docs/downloads-handoff.md`.
 - Audio mixer (taskbar speaker flyout): device and per-app controls. The default device changes for
   apps and media only; the calls device stays as it is. A microphone mute shortcut is available and off by default.
 - Window zones (Components, "Windows and icons"): off by default. Hold Shift while dragging a window;

@@ -123,7 +123,7 @@ pub(crate) unsafe fn fullscreen_monitors(bar: HWND) -> Vec<[i32; 4]> {
             !reported.is_empty()
         });
     });
-    found
+    super::game::with_left_alone(found)
 }
 
 /// A borderless overlay without `WS_EX_APPWINDOW` is a screen-capture overlay rather than a fullscreen

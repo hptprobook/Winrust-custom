@@ -79,6 +79,19 @@ fn current() -> bool {
     CURRENT.load(Ordering::SeqCst) == GENERATION.get()
 }
 
+/// The copied text, under the same rules as the history: nothing its source marks as private,
+/// nothing from an excluded program.
+pub fn copied_text(window: HWND, excluded: &[String]) -> Option<String> {
+    let programs: Vec<String> = [unsafe { GetClipboardOwner() }, unsafe { GetForegroundWindow() }].into_iter().filter(|w| !w.is_null()).filter_map(system::program_of).collect();
+    if rules::excluded(excluded, programs.iter().map(String::as_str)) {
+        return None;
+    }
+    match system::read(window)? {
+        Raw::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
 fn capture(window: HWND) {
     let sequence = unsafe { GetClipboardSequenceNumber() };
     if sequence == SEEN.replace(sequence) || !current() {

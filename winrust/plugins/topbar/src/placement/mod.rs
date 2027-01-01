@@ -226,7 +226,7 @@ unsafe fn main_work_pair() -> Option<([i32; 4], [i32; 4])> {
 
 /// Explorer and display changes can reset the work area after the bar has already claimed its edge.
 pub(super) unsafe fn work_area_drifted() -> bool {
-    if cached_work(BAR_WORK.get()).is_none() { return false; }
+    if cached_work(BAR_WORK.get()).is_none() || crate::fullscreen::game_on_screen() { return false; } // nothing moves under a game
     second::drifted(main_work_pair()) // and every other monitor: a fullscreen app can reset one without touching the bar's (#601)
 }
 
@@ -280,7 +280,7 @@ mod unlock;
 
 use fit::fit_maximized;
 pub(crate) use unlock::{UNLOCK_TIMER, listen_unlock, session_changed, unlock_look};
-pub(crate) use fit::{clamp_rect, fit_normal, fit_restored, keep_maximized_clear_of_bar, workspace};
+pub(crate) use fit::{clamp_rect, fit_normal, fit_restored, frontmost_zoomed, keep_maximized_clear_of_bar, strip_overlap, workspace};
 #[cfg(test)]
 pub(crate) use fit::{frame_overhang, maximized_rect, trim_reserved_edges};
 

@@ -1,7 +1,7 @@
 ; WinApril installer (Inno Setup 6.7.4). Packs a finished dist folder; it does not build.
 ; Windows:  ISCC.exe /DPayload=C:\path\WinApril installer\WinApril.iss
 ; Linux:    installer/build-installer.sh <portable.zip>
-#define AppVersion "0.6.0"
+#define AppVersion "0.6.1"
 #ifndef Payload
   #define Payload "..\dist\WinApril"
 #endif
@@ -55,8 +55,8 @@ Name: "autostart"; Description: "{cm:AutostartTask}"; Flags: unchecked; Check: F
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
-Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\org.winapril.downloads"; ValueType: string; ValueName: ""; ValueData: "{app}\native.json"; Flags: uninsdeletekey; Tasks: bridge
-Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\org.winapril.downloads"; ValueType: string; ValueName: ""; ValueData: "{app}\native.json"; Flags: uninsdeletekey; Tasks: bridge
+Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\org.winapril.downloads"; ValueType: string; ValueName: ""; ValueData: "{app}\native.json"; Flags: uninsdeletekey; Tasks: bridge; Check: not InAppUpdate
+Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\org.winapril.downloads"; ValueType: string; ValueName: ""; ValueData: "{app}\native.json"; Flags: uninsdeletekey; Tasks: bridge; Check: not InAppUpdate
 
 [Icons]
 Name: "{group}\WinApril"; Filename: "{app}\WinApril.exe"
@@ -235,6 +235,17 @@ begin
     Exec(ExpandConstant('{app}\WinApril.exe'), '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
+{ The app can register the bridge itself: remove what points into this folder, nothing else. }
+procedure RemoveBridge(const Vendor, Dir: String);
+var
+  Key, Value: String;
+begin
+  Key := 'Software\' + Vendor + '\NativeMessagingHosts\org.winapril.downloads';
+  if RegQueryStringValue(HKCU, Key, '', Value) and
+    (CompareText(Value, AddBackslash(Dir) + 'native.json') = 0) then
+    RegDeleteKeyIncludingSubkeys(HKCU, Key);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Dir, Value: String;
@@ -247,6 +258,8 @@ begin
       SuppressibleMsgBox(CustomMessage('StillRunning'), mbError, MB_OK, IDOK);
       Abort;
     end;
+    RemoveBridge('Google\Chrome', Dir);
+    RemoveBridge('Microsoft\Edge', Dir);
     { before any file is removed }
     RestoreWindows(Dir);
     EndOwnProcesses(Dir);

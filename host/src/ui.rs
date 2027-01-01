@@ -1,6 +1,7 @@
 //! What the settings window and the tray popup show: a list of items in logical pixels. Painting and input
 //! are in `win/panel.rs`; this half is plain data, so it is tested on any OS.
 
+mod canvas;
 mod downloads;
 pub use downloads::summary as download_summary;
 pub mod clipboard;
@@ -11,6 +12,7 @@ mod shell;
 pub mod wallpaper;
 #[cfg(test)]
 mod tests;
+pub use library::{DENSITIES, density_name, filter_name};
 pub use shell::name as page_name;
 pub use crate::displays::Target;
 pub use wallpaper::{Tile, Wall};
@@ -48,12 +50,13 @@ pub enum Page {
     Devices,
     Downloads,
     Clipboard,
+    Canvas,
 }
 
 /// How many excluded programs the clipboard page can list.
 pub const EXCLUDED_SHOWN: usize = 12;
 
-pub const PAGES: [(Page, &str, &str); 15] = [
+pub const PAGES: [(Page, &str, &str); 16] = [
     (Page::Overview, "Tổng quan", "Overview"),
     (Page::Wallpaper, "Hình nền", "Wallpaper"),
     (Page::Library,"Thư viện hình nền","Wallpaper library"),
@@ -69,6 +72,7 @@ pub const PAGES: [(Page, &str, &str); 15] = [
     (Page::Devices, "Pin thiết bị", "Device battery"),
     (Page::Downloads, "Tải xuống", "Downloads"),
     (Page::Clipboard, "Bộ nhớ tạm", "Clipboard"),
+    (Page::Canvas, "Canvas màn hình phụ", "Second-screen Canvas"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,6 +89,8 @@ pub enum Switch {
     PauseSaver,
     Clipboard,
     ClipboardSecrets,
+    DownloadClipboard,
+    Canvas,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -166,10 +172,17 @@ pub enum Cmd {
     CancelPick,
     Search,
     Appearance,
+    /// Something on the Canvas page.
+    Canvas(crate::canvas::Action),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
+    LibraryScroll { row: usize, last: usize },
+    /// The library's search box; `typed` shows the text as a value, not as a hint.
+    Finder { typed: bool, editing: bool },
+    /// Dims the window under the library's large view.
+    Scrim,
     /// A clipboard entry: two lines beside a picture slot.
     Clip { on: bool, mark: &'static str },
     /// A line of the tray popup or of the search results.
@@ -203,6 +216,8 @@ pub enum Kind {
     Swatch { accent: Accent, on: bool },
     /// A pen colour, 0xRRGGBB.
     Dot { color: u32, on: bool },
+    /// A wallpaper of the library grid: `sub` is its file, the text its tags.
+    Card { ready: bool },
     /// The picture or video of a background.
     Thumbnail {selected:bool,ready:bool},
     Preview,
@@ -314,6 +329,7 @@ pub struct View {
     pub pick: Option<(usize, String)>,
     /// Why the clipboard history cannot be used.
     pub clipboard_problem: Option<String>,
+    pub canvas: crate::canvas::Status,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -373,11 +389,12 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
     let mut b = Builder { lang: view.settings.language, items: Vec::new() };
     shell::frame(&mut b, view, page);
     match page {
-        Page::Downloads => downloads::page(&mut b, &view.downloads),
+        Page::Downloads => downloads::page(&mut b, &view.downloads, &view.settings),
         Page::Overview => overview::page(&mut b, view),
         Page::Wallpaper => wallpaper::page(&mut b, view),
         Page::Library => library::page(&mut b, view),
         Page::Clipboard => clipboard::page(&mut b, view),
+        Page::Canvas => canvas::page(&mut b, view),
         _ => pages::page(&mut b, view, page),
     }
     shell::popups(&mut b, view);

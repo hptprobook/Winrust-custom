@@ -1,0 +1,24 @@
+<!doctype html><meta charset="utf-8"><title>WinApril Downloads</title><style>
+body{max-width:640px;margin:32px auto;padding:0 16px;font:15px/1.55 system-ui;color-scheme:light dark;background:Canvas;color:CanvasText}
+textarea,input[type=text]{display:block;width:100%;box-sizing:border-box;font:inherit;padding:8px;border-radius:6px;margin:4px 0 12px}
+button{padding:9px 14px;border-radius:6px;cursor:pointer;font:inherit}
+fieldset{border:1px solid GrayText;border-radius:8px;margin:0 0 20px;padding:12px 16px}
+label{display:block}
+:focus-visible{outline:2px solid Highlight;outline-offset:2px}
+</style><h1>WinApril Downloads</h1>
+<fieldset><legend id="t-take"></legend>
+<p id="t-explain"></p>
+<button id="takeover"></button>
+<p id="takeover-state" role="status"></p>
+<label><input type="radio" name="scope" value="all"> <span id="t-all"></span></label>
+<label><input type="radio" name="scope" value="selected"> <span id="t-selected"></span></label>
+<label><span id="t-sites"></span><textarea id="sites" rows="3"></textarea></label>
+<label><span id="t-exsites"></span><textarea id="excludeSites" rows="3"></textarea></label>
+<label><span id="t-extypes"></span><input type="text" id="excludeTypes"></label>
+<button id="save"></button> <span id="saved" role="status"></span>
+</fieldset>
+<fieldset><legend id="t-bulk"></legend>
+<label><span id="t-links"></span><textarea id="links" rows="8"></textarea></label>
+<button id="add"></button> <span id="added" role="status"></span>
+</fieldset>
+<script src="rules.js"></script><script src="options.js"></script>

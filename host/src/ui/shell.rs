@@ -5,7 +5,7 @@ use super::*;
 /// Sidebar groups: heading (none for the first) and pages.
 const GROUPS: [(&str, &str, &[Page]); 5] = [
     ("", "", &[Page::Overview, Page::Downloads]),
-    ("MÀN HÌNH", "DISPLAY", &[Page::Wallpaper, Page::Library]),
+    ("MÀN HÌNH", "DISPLAY", &[Page::Wallpaper, Page::Library, Page::Canvas]),
     ("CHỤP VÀ PHÍM TẮT", "CAPTURE AND KEYS", &[Page::Capture, Page::Toolbar, Page::Shortcuts, Page::Clipboard]),
     ("WINDOWS", "WINDOWS", &[Page::Taskbar, Page::Explorer, Page::Components]),
     ("HỆ THỐNG", "SYSTEM", &[Page::Performance, Page::Devices, Page::Recovery, Page::Update]),
@@ -23,12 +23,12 @@ pub(super) fn frame(b: &mut Builder, v: &View, page: Page) {
     for (vi, en, pages) in GROUPS {
         if !vi.is_empty() {
             b.push(25, y + 2, 200, 18, Kind::Group, b.t(vi, en), String::new(), None);
-            y += 21;
+            y += 20;
         }
         for &p in pages {
             let text = name(p, b.lang).to_string();
-            b.push(12, y, 208, 37, Kind::Side { on: p == page, page: p }, text, String::new(), Some(Cmd::Go(p)));
-            y += 37;
+            b.push(12, y, 208, 35, Kind::Side { on: p == page, page: p }, text, String::new(), Some(Cmd::Go(p)));
+            y += 35;
         }
     }
 

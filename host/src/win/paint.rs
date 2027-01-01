@@ -29,7 +29,7 @@ thread_local! {
 
 pub fn clear_previews() {
     IMAGES.with_borrow_mut(|cache|cache.retain(|(_,width),image|{
-        if *width!=640 {return true}
+        if *width<640 {return true}
         if !image.is_null(){unsafe{GdipDisposeImage(*image);}}
         false
     }));
@@ -298,6 +298,21 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
             let dim = argb(c.dim, 255);
             let card = argb(if hovered { c.hover } else { c.card }, surface);
             match item.kind {
+                Kind::LibraryScroll{row,last}=>{
+                    canvas.fill(inner(8,0,4,r.h),2,argb(c.line,255));
+                    let top=((r.h-38) as usize*row/last.max(1)) as i32;
+                    canvas.fill(inner(6,top,8,38),4,argb(if hovered{c.accent}else{c.dim},255));
+                }
+                Kind::Scrim => canvas.fill(r, 19, argb(0x0B0C14, 150)),
+                Kind::Finder { typed, editing } => {
+                    canvas.fill(r, 8, card);
+                    canvas.stroke(r, 8, argb(if editing { c.accent } else { c.line }, 255), if editing { 2.0 } else { 1.0 });
+                    let (x, y) = ((r.x + 18) as f32, (r.y + r.h / 2 - 2) as f32);
+                    canvas.stroke(Rect { x: r.x + 12, y: r.y + r.h / 2 - 8, w: 12, h: 12 }, 6, dim, 1.6);
+                    canvas.line(&[(x + 4.0, y + 4.0), (x + 9.0, y + 9.0)], dim, 1.6);
+                    let ink = if typed || editing { text } else { dim };
+                    canvas.text(inner(36, 0, r.w - 42, r.h), &item.text, 13.5, false, false, ink);
+                }
                 Kind::Nav { on } => {
                     if on || hovered {
                         canvas.fill(r, 9, argb(if on { c.active } else { c.hover }, surface));
@@ -329,7 +344,7 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                         canvas.fill(inner(0, 10, 4, r.h - 20), 2, argb(c.accent, 255));
                     }
                     let ink = if on { argb(c.accent, 255) } else { text };
-                    canvas.icon(page, r.x + 14, r.y + 10, 19.5, ink);
+                    canvas.icon(page, r.x + 14, r.y + 8, 19.5, ink);
                     canvas.text(inner(44, 0, r.w - 44, r.h), &item.text, 13.5, on, false, ink);
                 }
                 Kind::Clip { on, mark } => {
@@ -436,13 +451,33 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                     canvas.text(inner(10,r.h-29,r.w-20,25),&item.text,12.5,false,false,text);
                     canvas.stroke(r,12,argb(if selected||hovered{c.accent}else{c.line},255),if selected{3.0}else{1.0});
                 }
+                Kind::Card { ready } => {
+                    canvas.fill(r, 12, argb(c.active, 255));
+                    let mut bitmap = null_mut();
+                    let h = if ready { super::library::bitmap(&item.sub) } else { 0 };
+                    if h != 0 && GdipCreateBitmapFromHBITMAP(h as _, null_mut(), &mut bitmap) == 0 {
+                        canvas.draw_picture(bitmap.cast(), r, 12);
+                        GdipDisposeImage(bitmap.cast());
+                    } else {
+                        // no picture (yet): the name tells the file apart, also a missing one
+                        let name = item.sub.rsplit(['/', '\\']).next().unwrap_or(&item.sub);
+                        canvas.text(inner(8, r.h - 28, r.w - 16, 22), name, 12.0, false, true, dim);
+                    }
+                    if !item.text.is_empty() {
+                        let width = (item.text.chars().count() as i32 * 7 + 18).min(r.w - 8);
+                        canvas.fill(inner(4, 4, width, 23), 7, argb(c.bg, 230));
+                        canvas.text(inner(10, 4, width - 10, 23), &item.text, 12.0, false, false, text);
+                    }
+                    canvas.stroke(r, 12, argb(if hovered { c.accent } else { c.line }, 255), 1.0);
+                }
                 Kind::Preview => {
                     canvas.fill(r, 17, argb(c.active, 255));
                     canvas.glow(r.x + r.w * 3 / 4, r.y + r.h / 3, r.h / 2, c.accent, 120);
                     if let Some(path) = &scene.preview {
-                        canvas.picture(path, 640, r, 17);
+                        canvas.picture(path, 1280, r, 17);
                     }
                     canvas.stroke(r, 17, argb(c.line, 255), 1.0);
+                    if item.text.is_empty() { continue; }
                     let chip = inner(10, r.h - 36, r.w - 20, 26);
                     canvas.fill(chip, 9, argb(c.bg, 220));
                     canvas.text(Rect { x: chip.x + 10, w: chip.w - 20, ..chip }, &item.text, 12.5, false, false, text);

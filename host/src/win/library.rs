@@ -1,8 +1,8 @@
 use super::{panel, sys};
 use std::{cell::RefCell, collections::HashMap, sync::mpsc};
 use winapril::{
-    library::*,
     files::{file, write},
+    library::*,
     settings::Settings,
 };
 use windows::Win32::{Foundation::SIZE, System::Com::*, UI::Shell::*};
@@ -20,7 +20,8 @@ impl Drop for Bitmap {
 }
 struct Cache {
     tx: mpsc::SyncSender<String>,
-    rx: mpsc::Receiver<(String, Bitmap)>,
+    rx: mpsc::Receiver<(String, Bitmap, bool)>,
+    missing: std::collections::HashSet<String>,
     images: HashMap<String, Option<Bitmap>>,
 }
 impl Cache {
@@ -32,8 +33,13 @@ impl Cache {
                 return;
             }
             for path in requests {
-                let bitmap = thumbnail(&path).unwrap_or(Bitmap(0));
-                if results.send((path, bitmap)).is_err() {
+                let missing = !available(&path);
+                let bitmap = if missing {
+                    Bitmap(0)
+                } else {
+                    thumbnail(&path).unwrap_or(Bitmap(0))
+                };
+                if results.send((path, bitmap, missing)).is_err() {
                     break;
                 }
             }
@@ -42,6 +48,7 @@ impl Cache {
         Self {
             tx,
             rx,
+            missing: Default::default(),
             images: HashMap::new(),
         }
     }
@@ -84,8 +91,37 @@ pub fn bitmap(path: &str) -> isize {
             .map_or(0, |b| b.0)
     })
 }
-pub fn view(settings: &Settings) -> View {
-    DATA.with_borrow(|data| {
+pub fn change(a: Action) {
+    DATA.with_borrow_mut(|data| {
+        if let Some((_, s)) = data {
+            s.change(a);
+            s.notice.clear();
+        }
+    });
+}
+/// Moves the keyboard focus from visible card `at`; returns the card that has it now.
+pub fn step(at: usize, delta: isize) -> usize {
+    DATA.with_borrow_mut(|data| {
+        let Some((m, s)) = data else { return at };
+        let hits = s.hits.get_or_insert_with(|| s.grid.matches(&m.entries));
+        s.grid.editing = false;
+        s.grid.step(at, delta, hits.len())
+    })
+}
+/// Leaving the library page closes the large view and the search box.
+pub fn close() {
+    DATA.with_borrow_mut(|data| {
+        if let Some((_, s)) = data {
+            s.cancel();
+            s.selected = None;
+            s.grid.editing = false;
+        }
+    });
+    // files may have come back or gone meanwhile: check them again
+    CACHE.set(None);
+}
+pub fn view(settings: &Settings, full: bool) -> View {
+    DATA.with_borrow_mut(|data| {
         let Some((m, s)) = data else {
             return View {
                 notice: settings
@@ -98,34 +134,52 @@ pub fn view(settings: &Settings) -> View {
         let mut v = View {
             page: s.page,
             count: m.entries.len(),
+            total: m.entries.len(),
             selected: s.selected,
             draft: s.draft.is_some(),
             notice: s.notice.clone(),
             ..Default::default()
         };
-        if let Some(p) = s.preview(m) {
-            v.missing = !available(p);
-            v.preview = media(p).unwrap_or_default()
-        }
+        let indices = if full {
+            let hits = s.hits.get_or_insert_with(|| s.grid.matches(&m.entries));
+            v.count = hits.len();
+            let range = s.grid.range(hits.len());
+            v.grid = s.grid.clone();
+            let visible = hits[range].to_vec();
+            if let Some(p) = s.preview(m) {
+                v.missing = !available(p);
+                v.preview = media(p).unwrap_or_default();
+                v.grid.position = s
+                    .hits
+                    .as_ref()
+                    .and_then(|h| h.iter().position(|i| Some(*i) == s.selected))
+                    .unwrap_or(0);
+            }
+            visible
+        } else {
+            let start = s.page * 6;
+            (start..(start + 6).min(m.entries.len())).collect()
+        };
         CACHE.with_borrow_mut(|slot| {
             let c = slot.get_or_insert_with(Cache::new);
-            let start = s.page * 6;
-            let visible = &m.entries[start.min(m.entries.len())..(start + 6).min(m.entries.len())];
-            c.images.retain(|p, _| visible.contains(p));
-            while let Ok((path, bmp)) = c.rx.try_recv() {
+            while let Ok((path, bmp, missing)) = c.rx.try_recv() {
                 if let Some(b) = c.images.get_mut(&path) {
-                    *b = Some(bmp)
+                    *b = Some(bmp);
+                    if missing {
+                        c.missing.insert(path);
+                    }
                 }
             }
-            for (i, p) in visible.iter().enumerate() {
-                let missing = !available(p);
-                if missing {
-                    c.images.remove(p);
-                } else if !c.images.contains_key(p) && c.tx.try_send(p.clone()).is_ok() {
+            let visible = |p: &String| indices.iter().any(|&i| m.entries[i] == *p);
+            c.images.retain(|p, b| b.is_none() || visible(p));
+            c.missing.retain(visible);
+            for i in indices {
+                let p = &m.entries[i];
+                if !c.images.contains_key(p) && c.tx.try_send(p.clone()).is_ok() {
                     c.images.insert(p.clone(), None);
                 }
                 v.cards
-                    .push((start + i, p.clone(), missing, bitmap_ready(c, p)));
+                    .push((i, p.clone(), c.missing.contains(p), bitmap_ready(c, p)));
             }
         });
         v
@@ -139,7 +193,14 @@ fn bitmap_ready(c: &Cache, p: &str) -> bool {
 }
 /// The media of a library card, for dropping it onto a display.
 pub fn media_at(index: usize) -> Option<winapril::settings::Background> {
-    DATA.with_borrow(|d| d.as_ref()?.0.entries.get(index).filter(|p| plausible(p)).and_then(|p| media(p)))
+    DATA.with_borrow(|d| {
+        d.as_ref()?
+            .0
+            .entries
+            .get(index)
+            .filter(|p| plausible(p))
+            .and_then(|p| media(p))
+    })
 }
 thread_local! {static POSTERS:RefCell<HashMap<String,Bitmap>>=RefCell::new(HashMap::new());}
 /// A video's still picture as the shell knows it, read once; 0 when it has none.
@@ -148,7 +209,9 @@ pub fn poster(path: &str) -> isize {
         if p.len() > 16 {
             p.clear();
         }
-        p.entry(path.to_string()).or_insert_with(|| thumbnail(path).unwrap_or(Bitmap(0))).0
+        p.entry(path.to_string())
+            .or_insert_with(|| thumbnail(path).unwrap_or(Bitmap(0)))
+            .0
     })
 }
 fn note(text: &str) {
@@ -168,13 +231,21 @@ fn add_all(files: &[String], l: winapril::text::Lang) {
         let mut next = m.clone();
         let batch = next.add_all(files);
         if batch.added > 0 && write(&file(STORE), &next).is_err() {
-            s.notice = l.pick("Không lưu được thư viện", "Cannot save library").into();
+            s.notice = l
+                .pick("Không lưu được thư viện", "Cannot save library")
+                .into();
             return;
         }
         if batch.added > 0 {
             s.page = m.entries.len() / 6;
+            s.grid = Grid {
+                row: m.entries.len() / s.grid.columns(),
+                density: s.grid.density,
+                ..Default::default()
+            };
             s.selected = None;
         }
+        s.hits = None;
         *m = next;
         s.notice = batch.message(l);
     });
@@ -184,6 +255,24 @@ fn add_all(files: &[String], l: winapril::text::Lang) {
 pub fn action(a: Action, settings: &Settings) {
     use Action::*;
     let l = settings.language;
+    if a == Remove {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let prompt = sys::wide(l.pick(
+            "Gỡ khỏi thư viện? Tệp gốc và hình nền đang dùng sẽ được giữ lại.",
+            "Remove from library? The original file and active wallpapers will be kept.",
+        ));
+        if unsafe {
+            MessageBoxW(
+                panel::owner(),
+                prompt.as_ptr(),
+                sys::wide("WinApril").as_ptr(),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+            )
+        } != IDYES
+        {
+            return;
+        }
+    }
     let mut picked = None;
     const MEDIA: &str = "Media|*.jpg;*.jpeg;*.png;*.bmp;*.mp4;*.webm;*.mkv;*.mov;*.avi;*.gif";
     if matches!(a, Add | Locate) {
@@ -191,15 +280,24 @@ pub fn action(a: Action, settings: &Settings) {
         let files = if a == Add {
             match sys::pick_files(panel::owner(), title, MEDIA) {
                 Ok(files) => files,
-                Err(()) => return note(l.pick("Chọn quá nhiều tệp, hãy chia nhỏ", "Too many files, add them in parts")),
+                Err(()) => {
+                    return note(l.pick(
+                        "Chọn quá nhiều tệp, hãy chia nhỏ",
+                        "Too many files, add them in parts",
+                    ));
+                }
             }
         } else {
-            sys::pick_file(panel::owner(), title, MEDIA).into_iter().collect()
+            sys::pick_file(panel::owner(), title, MEDIA)
+                .into_iter()
+                .collect()
         };
         if files.len() > 1 {
             return add_all(&files, l);
         }
-        let Some(p) = files.into_iter().next() else { return };
+        let Some(p) = files.into_iter().next() else {
+            return;
+        };
         if !plausible(&p) {
             note(l.pick("Tệp hỏng hoặc không hỗ trợ", "Invalid or unsupported file"));
             return;
@@ -210,7 +308,18 @@ pub fn action(a: Action, settings: &Settings) {
     DATA.with_borrow_mut(|data| {
         let Some((m, s)) = data else { return };
         s.notice.clear();
+        s.grid.editing = false;
         match a {
+            Search | Clear | Type(_) | Filter(_) | Density(_) | Scroll(_) | Seek(_) => {
+                s.change(a)
+            }
+            // the lists are menus of the window: their choice comes back as Filter or Density
+            Filters | Densities => {}
+            Back => {
+                s.cancel();
+                s.selected = None;
+            }
+            Browse(delta) => s.browse(m, delta),
             Add | Locate => {
                 s.draft = picked;
                 s.replacing = a == Locate
@@ -250,9 +359,18 @@ pub fn action(a: Action, settings: &Settings) {
                         .into();
                     return;
                 }
+                s.hits = None;
                 *m = next;
                 s.cancel();
                 s.selected = selection;
+                CACHE.set(None);
+                if let Some(i) = selection {
+                    s.grid = Grid {
+                        row: i / s.grid.columns(),
+                        density: s.grid.density,
+                        ..Default::default()
+                    };
+                }
                 s.page =
                     selection.map_or(s.page.min(m.entries.len().saturating_sub(1) / 6), |i| i / 6);
                 s.notice = if a == Save {
@@ -281,4 +399,11 @@ pub fn action(a: Action, settings: &Settings) {
     } else {
         super::refresh()
     }
+}
+
+pub fn pending() -> bool {
+    CACHE.with_borrow(|c| {
+        c.as_ref()
+            .is_some_and(|c| c.images.values().any(Option::is_none))
+    })
 }

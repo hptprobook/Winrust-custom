@@ -2,12 +2,6 @@ use super::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-type FitAttempt = (isize, [i32; 4], [i32; 4], [i32; 4]);
-
-thread_local! {
-    static LAST_FIT_ATTEMPT: Cell<Option<FitAttempt>> = const { Cell::new(None) };
-}
-
 pub(crate) fn frame_overhang(style: u32, r: RECT, old: RECT, sys_fx: i32, sys_fy: i32) -> (i32, i32) {
     if style & WS_THICKFRAME == 0 {
         return (0, 0);
@@ -47,7 +41,7 @@ pub(crate) fn trim_reserved_edges(outer: [i32; 4], visible: [i32; 4], screen: [i
 
 /// If `fg` is already zoomed, check it directly; otherwise (e.g. while an always-on-top overlay holds focus),
 /// find the frontmost visible, non-topmost, non-cloaked maximized window underneath.
-unsafe fn frontmost_zoomed(fg: HWND) -> HWND {
+pub(crate) unsafe fn frontmost_zoomed(fg: HWND) -> HWND {
     if !fg.is_null() && IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 && IsZoomed(fg) != 0 {
         return fg;
     }
@@ -66,57 +60,60 @@ unsafe fn frontmost_zoomed(fg: HWND) -> HWND {
     null_mut()
 }
 
+/// How `w` reaches into the strip a bar reserved on its monitor: the work area, and the bounds that would clear it.
+pub(crate) unsafe fn strip_overlap(w: HWND) -> Option<([i32; 4], [i32; 4])> {
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+        return None;
+    }
+    let rect = |r: RECT| [r.left, r.top, r.right, r.bottom];
+    let screen = rect(mi.rcMonitor);
+    let work = if screen == BAR_SCREEN.get() {
+        let (l, t, r, b) = BAR_WORK.get();
+        [l, t, r, b]
+    } else {
+        second::reserved_work_area(screen)?
+    };
+    if work == screen || work[0] >= work[2] || work[1] >= work[3] {
+        return None;
+    }
+    let mut outer: RECT = zeroed();
+    if GetWindowRect(w, &mut outer) == 0 {
+        return None;
+    }
+    let style = GetWindowLongW(w, GWL_STYLE) as u32;
+    if bare(style) && covers_monitor(outer, mi.rcMonitor, false, true, || None) {
+        return None;
+    }
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(w, 14, &mut cloaked as *mut _ as _, 4);
+    let mut visible: RECT = zeroed();
+    if cloaked != 0 || DwmGetWindowAttribute(w, 9, &mut visible as *mut _ as _, size_of::<RECT>() as u32) != 0 {
+        return None;
+    }
+    let (outer, visible) = (rect(outer), rect(visible));
+    let next = trim_reserved_edges(outer, visible, screen, work);
+    if next == outer || next[0] >= next[2] || next[1] >= next[3] || IsHungAppWindow(w) != 0 {
+        return None;
+    }
+    Some((work, next))
+}
+
 /// Some apps maximize themselves using cached monitor bounds even after the correct work area was published.
 /// Check the foreground window (or the frontmost maximized window beneath an overlay) on the existing timer.
+/// Each window is shrunk once: one that grows back (a game) is left alone, and the bar hides over it.
 pub(crate) unsafe fn keep_maximized_clear_of_bar(w: HWND) {
+    if crate::fullscreen::game_on_screen() {
+        return; // never resize anything under a game
+    }
     let w = frontmost_zoomed(w);
-    let candidate = || {
-        if w.is_null() {
-            return None;
-        }
-        let mut mi: MONITORINFO = zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
-            return None;
-        }
-        let rect = |r: RECT| [r.left, r.top, r.right, r.bottom];
-        let screen = rect(mi.rcMonitor);
-        let work = if screen == BAR_SCREEN.get() {
-            let (l, t, r, b) = BAR_WORK.get();
-            [l, t, r, b]
-        } else {
-            second::reserved_work_area(screen)?
-        };
-        if work == screen || work[0] >= work[2] || work[1] >= work[3] {
-            return None;
-        }
-        let mut outer: RECT = zeroed();
-        if GetWindowRect(w, &mut outer) == 0 {
-            return None;
-        }
-        let style = GetWindowLongW(w, GWL_STYLE) as u32;
-        if bare(style) && covers_monitor(outer, mi.rcMonitor, false, true, || None) {
-            return None;
-        }
-        let mut cloaked = 0u32;
-        DwmGetWindowAttribute(w, 14, &mut cloaked as *mut _ as _, 4);
-        let mut visible: RECT = zeroed();
-        if cloaked != 0 || DwmGetWindowAttribute(w, 9, &mut visible as *mut _ as _, size_of::<RECT>() as u32) != 0 {
-            return None;
-        }
-        let (outer, visible) = (rect(outer), rect(visible));
-        let next = trim_reserved_edges(outer, visible, screen, work);
-        if next == outer || next[0] >= next[2] || next[1] >= next[3] || IsHungAppWindow(w) != 0 {
-            return None;
-        }
-        Some(((w as isize, outer, visible, work), next))
-    };
-    if let Some((attempt, [l, t, r, b])) = candidate() {
-        if LAST_FIT_ATTEMPT.replace(Some(attempt)) != Some(attempt) {
-            SetWindowPos(w, null_mut(), l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-        }
-    } else {
-        LAST_FIT_ATTEMPT.set(None);
+    if w.is_null() {
+        return;
+    }
+    let Some((work, [l, t, r, b])) = strip_overlap(w) else { return };
+    if crate::fullscreen::reaching(w, work) == crate::fullscreen::Reach::Shrink {
+        SetWindowPos(w, null_mut(), l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
 }
 
@@ -127,6 +124,9 @@ pub(super) unsafe extern "system" fn fit_maximized(h: HWND, lp: isize) -> i32 {
     // the work area belongs to one monitor: a window maximized on another one would be cut to a sliver
     if IsWindowVisible(h) == 0 || IsZoomed(h) == 0 || IsHungAppWindow(h) != 0 || MonitorFromWindow(h, MONITOR_DEFAULTTONULL) != wf.mon {
         return 1;
+    }
+    if crate::fullscreen::game_on_screen() || crate::fullscreen::grows_back(h) {
+        return 1; // no window is resized under a game, and one that grew back is not fought
     }
     let mut r: RECT = zeroed();
     if GetWindowRect(h, &mut r) == 0 {
@@ -141,6 +141,9 @@ pub(super) unsafe extern "system" fn fit_maximized(h: HWND, lp: isize) -> i32 {
     let n = maximized_rect(r, wf.old, wf.want, fx, fy, wf.refit_all);
     if (n.left, n.top, n.right, n.bottom) != (r.left, r.top, r.right, r.bottom) && n.right > n.left && n.bottom > n.top {
         SetWindowPos(h, null_mut(), n.left, n.top, n.right - n.left, n.bottom - n.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        if n.left > r.left || n.top > r.top || n.right < r.right || n.bottom < r.bottom {
+            crate::fullscreen::note_shrunk(h, [wf.want.left, wf.want.top, wf.want.right, wf.want.bottom]);
+        }
     }
     fit_normal(h);
     1

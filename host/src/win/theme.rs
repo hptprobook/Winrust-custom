@@ -17,6 +17,8 @@ use windows_sys::Win32::{
 pub struct Power {
     pub on_battery: bool,
     pub saver: bool,
+    /// The computer's own battery: percent and whether it charges.
+    pub battery: Option<(u8, bool)>,
 }
 
 pub fn power() -> Power {
@@ -25,7 +27,10 @@ pub fn power() -> Power {
         if GetSystemPowerStatus(&mut status) == 0 {
             return Power::default();
         }
-        Power { on_battery: status.ACLineStatus == 0, saver: status.SystemStatusFlag == 1 }
+        // 128 = there is no battery, 255 = the level is not known
+        let battery = (status.BatteryFlag & 128 == 0 && status.BatteryLifePercent <= 100)
+            .then_some((status.BatteryLifePercent, status.BatteryFlag & 8 != 0));
+        Power { on_battery: status.ACLineStatus == 0, saver: status.SystemStatusFlag == 1, battery }
     }
 }
 

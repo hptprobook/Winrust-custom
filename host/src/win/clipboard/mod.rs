@@ -27,6 +27,8 @@ use winapril::{
 
 /// Posted to the host when the history changed.
 pub const CHANGED: u32 = WM_APP + 45;
+
+pub(super) use listen::copied_text;
 const EXPIRE_EVERY: Duration = Duration::from_secs(3600);
 
 #[derive(Clone)]

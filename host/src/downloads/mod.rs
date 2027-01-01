@@ -1,8 +1,11 @@
-//! A single desktop worker owns transfers. Native messaging can only enqueue.
+//! A single desktop worker owns transfers. Native messaging only edits the queue and starts the app.
 pub mod bar;
+pub mod bridge;
 mod media;
+pub mod names;
 pub mod native;
 mod odm;
+pub mod seen;
 mod timeline;
 mod transfer;
 use serde::{Deserialize, Serialize};
@@ -78,6 +81,8 @@ pub enum Status {
     Unsupported,
     Muxer,
     Choose,
+    /// Taken from the browser but not yet confirmed that the browser stopped its own copy.
+    Held,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
@@ -89,6 +94,31 @@ pub struct Job {
     pub qualities: Vec<String>,
     pub choice: usize,
     pub selected: bool,
+    /// Where the file goes; empty = WinApril's private folder, as in 0.6.0.
+    #[serde(default)]
+    pub dir: String,
+    /// The name came from the browser or was typed, not guessed from the link.
+    #[serde(default)]
+    named: bool,
+    #[serde(default)]
+    browser: bool,
+    /// Why it failed, as a short code.
+    #[serde(default)]
+    pub error: String,
+}
+impl Job {
+    fn probe() -> Job {
+        let mut q = Queue::default();
+        let _ = q.add_with("https://example.invalid/v.mpd", "", Add::default());
+        q.jobs.remove(0)
+    }
+}
+#[derive(Default, Clone, Copy)]
+struct Add<'a> {
+    destination: Option<&'a Path>,
+    name: Option<&'a str>,
+    browser: bool,
+    held: bool,
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Queue {
@@ -96,7 +126,28 @@ pub struct Queue {
     pub limit: u32,
 }
 impl Queue {
+    /// A link asked for inside WinApril.
     fn add(&mut self, s: &str, request: &str) -> Result<u64> {
+        let destination = default_destination();
+        self.add_with(
+            s,
+            request,
+            Add {
+                destination: destination.as_deref(),
+                ..Add::default()
+            },
+        )
+    }
+    fn find(&self, request: &str) -> Option<&Job> {
+        self.jobs.iter().find(|j| j.request == request)
+    }
+    fn pending(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|j| !matches!(j.status, Status::Done | Status::Cancelled))
+            .count()
+    }
+    fn add_with(&mut self, s: &str, request: &str, options: Add) -> Result<u64> {
         let u = valid(s)?;
         if !request.is_empty()
             && let Some(j) = self.jobs.iter().find(|j| j.request == request)
@@ -111,8 +162,8 @@ impl Queue {
         // Avoid a second transfer after a lost native reply followed by manual paste.
         if let Some(j) = self.jobs.iter().find(|j| {
             j.url == u.as_str()
-                && matches!(j.status, Status::Queued | Status::Running)
-                && request.is_empty()
+                && matches!(j.status, Status::Queued | Status::Running | Status::Held)
+                && (request.is_empty() || options.browser)
         }) {
             return Ok(j.id);
         }
@@ -122,16 +173,44 @@ impl Queue {
             .map_or(0, |j| j.id)
             .checked_add(1)
             .ok_or_else(bad)?;
-        let name = format!("{id}-{}", safe_name(&u));
+        let dir = options
+            .destination
+            .and_then(Path::to_str)
+            .unwrap_or_default()
+            .to_owned();
+        let name = if dir.is_empty() {
+            format!("{id}-{}", safe_name(&u))
+        } else {
+            let hint = options
+                .name
+                .map_or_else(|| names::from_url(&u), str::to_owned);
+            let mut name = names::sanitize(&hint);
+            if matches!(extension(&u).as_str(), "m3u8" | "mpd") {
+                let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
+                name = format!("{stem}.mkv");
+            } else if names::dangerous(&name) {
+                // saved, but not as something Windows would run
+                name.push_str(".bin");
+            }
+            name
+        };
         self.jobs.push(Job {
             id,
             request: request.into(),
             url: u.into(),
             name,
-            status: Status::Queued,
+            status: if options.held {
+                Status::Held
+            } else {
+                Status::Queued
+            },
             qualities: vec![],
             choice: 0,
             selected: false,
+            dir,
+            named: options.name.is_some(),
+            browser: options.browser,
+            error: String::new(),
         });
         Ok(id)
     }
@@ -166,6 +245,28 @@ fn extension(u: &Url) -> String {
 }
 pub fn root() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(bad)?).join("WinApril/Downloads"))
+}
+/// `Downloads\WinApril` of the signed-in user. `None` off Windows or when Windows cannot say.
+pub fn default_destination() -> Option<PathBuf> {
+    #[cfg(windows)]
+    // SAFETY: the returned string is read to its NUL and released once
+    unsafe {
+        use windows_sys::Win32::{
+            System::Com::CoTaskMemFree,
+            UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath},
+        };
+        let mut raw = std::ptr::null_mut();
+        let done = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut raw);
+        let mut path = None;
+        if done >= 0 && !raw.is_null() {
+            let len = (0..32768).take_while(|&i| *raw.add(i) != 0).count();
+            path = String::from_utf16(std::slice::from_raw_parts(raw, len)).ok();
+        }
+        CoTaskMemFree(raw.cast());
+        path.map(|p| PathBuf::from(p).join("WinApril"))
+    }
+    #[cfg(not(windows))]
+    None
 }
 fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(path.parent().ok_or_else(bad)?)?;
@@ -212,10 +313,27 @@ pub struct View {
     pub total: u64,
     pub speed: u64,
     pub error: bool,
+    /// `Some` while the page shows the browser integration instead of the queue.
+    pub browser: Option<BrowserView>,
+}
+#[derive(Default, Clone)]
+pub struct BrowserView {
+    pub states: [bridge::State; 2],
+    pub seen: [Option<seen::Seen>; 2],
+    /// Result of the last "check connection" press.
+    pub check: Option<bool>,
+    /// The folder to pick in "Load unpacked".
+    pub folder: String,
+    /// The folder path has just been copied.
+    pub copied: bool,
 }
 static VIEW: LazyLock<Mutex<View>> = LazyLock::new(Default::default);
 pub fn view() -> View {
     VIEW.lock().unwrap().clone()
+}
+/// What the browser tab shows now; `None` returns to the queue.
+pub fn set_browser(view: Option<BrowserView>) {
+    VIEW.lock().unwrap().browser = view;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -226,6 +344,15 @@ pub enum Action {
     Toggle(u64),
     Cancel(u64),
     Quality(u64),
+    /// Show the browser integration (`true`) or the queue.
+    Browser(bool),
+    Connect(bridge::Browser),
+    Disconnect(bridge::Browser),
+    Check,
+    ExtensionFolder,
+    CopyPath,
+    /// The folder of files saved by 0.6.0.
+    OldFolder,
 }
 struct Progress {
     stop: AtomicBool,
@@ -251,6 +378,10 @@ impl Progress {
     }
 }
 static ACTIVE: Mutex<Option<(u64, Arc<Progress>)>> = Mutex::new(None);
+/// For the actions the window does itself.
+pub fn set_error(error: bool) {
+    VIEW.lock().unwrap().error = error;
+}
 pub fn action(a: Action, input: Option<String>) {
     let result = root().and_then(|dir| apply(&dir, a, input));
     VIEW.lock().unwrap().error = result.is_err();
@@ -276,10 +407,19 @@ fn apply(dir: &Path, a: Action, input: Option<String>) -> Result<()> {
         use Status::*;
         match a {
             Paste => {
-                q.add(input.as_deref().ok_or_else(bad)?.trim(), "")?;
+                let text = input.as_deref().ok_or_else(bad)?;
+                let links = names::links(text);
+                if links.is_empty() {
+                    return Err(bad());
+                }
+                for link in links {
+                    q.add(&link, "")?;
+                }
                 VIEW.lock().unwrap().offset = 0
             }
-            Folder => {}
+            // handled by the window host
+            Folder | Browser(_) | Connect(_) | Disconnect(_) | Check | ExtensionFolder | CopyPath
+            | OldFolder => {}
             Limit => {
                 q.limit = match q.limit {
                     0 => 256,
@@ -328,6 +468,7 @@ fn apply(dir: &Path, a: Action, input: Option<String>) -> Result<()> {
                     j.status = Paused
                 } else {
                     j.selected = j.status == Choose;
+                    j.error.clear();
                     j.status = Queued
                 }
                 if j.status == Status::Cancelled {
@@ -373,13 +514,18 @@ pub fn start() {
                     for j in &mut q.jobs {
                         if j.status == Status::Running {
                             let part = dir.join(format!("part-{}", j.id));
-                            if !j.name.contains(['/', '\\', ':'])
-                                && same_file::is_same_file(
-                                    part.join("result.mkv"),
-                                    dir.join("files").join(&j.name),
-                                )
-                                .unwrap_or(false)
-                            {
+                            let out = part.join("result.mkv");
+                            let found = if j.name.contains(['/', '\\', ':']) {
+                                None
+                            } else if j.dir.is_empty() {
+                                same_file::is_same_file(&out, dir.join("files").join(&j.name))
+                                    .unwrap_or(false)
+                                    .then(|| j.name.clone())
+                            } else {
+                                transfer::published(&out, Path::new(&j.dir), &j.name)
+                            };
+                            if let Some(name) = found {
+                                j.name = name;
                                 j.status = Status::Done;
                                 discard_url(j);
                             } else {
@@ -471,9 +617,14 @@ pub fn tick() -> bool {
     } else {
         *last = None
     }
-    static OLD: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+    static OLD: Mutex<Option<(usize, usize, usize)>> = Mutex::new(None);
     let key = (
         v.queue.jobs.len(),
+        v.queue
+            .jobs
+            .iter()
+            .filter(|j| j.status == Status::Held)
+            .count(),
         v.queue
             .jobs
             .iter()
@@ -489,3 +640,5 @@ pub fn tick() -> bool {
 }
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v2_tests;

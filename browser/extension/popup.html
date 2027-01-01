@@ -1,4 +1,18 @@
-<!doctype html><meta charset="utf-8"><style>
-body{width:260px;margin:16px;font:14px/1.5 system-ui;color-scheme:light dark;background:Canvas;color:CanvasText}
-button{padding:10px;border-radius:6px;cursor:pointer;font:inherit}
-</style><strong>WinApril Downloads</strong><p></p><button disabled>…</button><script src="popup.js"></script>
+<!doctype html><meta charset="utf-8"><title>WinApril Downloads</title><style>
+body{width:320px;margin:16px;font:14px/1.5 system-ui;color-scheme:light dark;background:Canvas;color:CanvasText}
+button{display:block;width:100%;margin-top:8px;padding:9px;border-radius:6px;cursor:pointer;font:inherit}
+button:focus-visible{outline:2px solid Highlight;outline-offset:2px}
+button:disabled{cursor:default;opacity:.6}
+p{margin:8px 0}
+ul{padding-left:18px;margin:8px 0}
+</style><strong>WinApril Downloads</strong>
+<p id="state" role="status">…</p>
+<p id="site"></p>
+<button id="toggle" hidden></button>
+<button id="frames" hidden></button>
+<button id="collect" hidden></button>
+<button id="send" hidden></button>
+<button id="bypass" hidden></button>
+<button id="options"></button>
+<ul id="recent"></ul>
+<script src="rules.js"></script><script src="popup.js"></script>

@@ -70,7 +70,7 @@ python3 "$root/scripts/release-notices.py" "$dist/licenses"
 revision=${SOURCE_REVISION:-$(git -C "$root" rev-parse HEAD)}
 [[ $revision =~ ^[0-9a-f]{40}$ ]]
 cat > "$dist/licenses/SOURCES.txt" <<EOF
-WinApril 0.6.0 source and build instructions
+WinApril 0.6.1 source and build instructions
 https://github.com/hptprobook/Winrust-custom/tree/$revision
 https://github.com/hptprobook/Winrust-custom/archive/$revision.zip
 See BUILD.md, scripts/build-cross.sh and installer/build-installer.sh.

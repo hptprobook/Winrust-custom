@@ -6,7 +6,7 @@ use crate::{
 };
 
 /// Words found on each page besides its name, both languages.
-const WORDS: [(Page, &str); 15] = [
+const WORDS: [(Page, &str); 16] = [
     (Page::Overview, "xem desktop show desktop"),
     (Page::Wallpaper, "hình nền màn hình video âm lượng trong suốt đồng bộ trải dài nhận diện wallpaper display volume transparency span identify"),
     (Page::Library, "thêm ảnh video thư viện add picture library"),
@@ -20,8 +20,9 @@ const WORDS: [(Page, &str); 15] = [
     (Page::Toolbar, "nút công cụ chụp toolbar buttons tools"),
     (Page::Update, "cập nhật phiên bản update version"),
     (Page::Devices, "pin thiết bị không dây chuột bàn phím tai nghe tay cầm wireless device battery mouse keyboard headset"),
-    (Page::Downloads, "tải xuống hàng đợi video lịch sử downloads queue history bandwidth"),
+    (Page::Downloads, "tải xuống hàng đợi video lịch sử downloads queue history bandwidth chrome edge trình duyệt tiện ích mở rộng browser extension"),
     (Page::Clipboard, "lịch sử sao chép dán ghim ứng dụng loại trừ clipboard history copy paste pin exclude win+v"),
+    (Page::Canvas, "canvas màn hình phụ thứ hai tiện ích widget bảng đồng hồ nhạc âm lượng ghi chú việc pomodoro second screen monitor widgets dashboard clock music notes"),
 ];
 
 /// Lower case without Vietnamese marks.

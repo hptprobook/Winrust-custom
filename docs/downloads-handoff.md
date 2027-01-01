@@ -1,19 +1,78 @@
-# WinApril Downloads 0.5.0 and 0.5.1
-
-Included in 0.6.0.
-
-The 0.5.x notes below describe the feature. Test counts are from that work.
+# WinApril Downloads (0.6.1)
 
 ## Use
 
-- Open **Tải xuống / Downloads** in WinApril. Copy an authorized HTTP(S) URL and select the first button. The second button cycles through unlimited, 256, 1024 and 4096 KiB/s. The third opens the output folder. The list shows six entries per page, newest first. The worker processes queued jobs in insertion order. Click the WinApril tray icon for progress and speed. Its hover text updates during transfers.
-- Chrome and Edge integration is optional. Select the bridge task in the per-user installer. In the browser extensions page, enable developer mode and load the installed `extension` folder unpacked. Both browsers must show ID `jmcapeanjndnhoahhcdgknkklhlgedoo`. The public key pins this ID for unpacked use. No signing key or store identity is included. A store build needs its own verified exact ID and matching manifest, host and tests.
-- Use the toolbar action to grant or revoke access for one site. For a supported video, click the in-player button and confirm permission. Acknowledgment means the local queue was saved. Start WinApril if closed. No automatic takeover. A missing or mismatched reply offers a manual link and retry with the same request ID. Check the queue before manual paste. The host retains the request ID for replay. It rejects reuse for another URL. No cookie, auth header, referrer or URL is returned in the acknowledgment.
-- The unchecked installer task writes the Chrome and Edge HKCU NativeMessagingHosts keys for `org.winapril.downloads`. Both point to the installed `native.json`. Its executable path is relative to the manifest on Windows. Uninstall removes these registrations. Remove the unpacked extension in each browser. Downloads and local history stay on disk.
-- Save user files under `%LOCALAPPDATA%\WinApril\Downloads\files`. The parent contains queue.json, locks and private transfer parts. Queue URLs, including query strings, are needed in clear text until completion or cancellation. Do not share this directory. Finished rows keep a URL digest. User files are never launched. Filenames use a numeric prefix, a short ASCII stem and a safe suffix. Other direct types use .bin. Publication requires hard links on the same volume.
-- Four byte ranges require a strong ETag, a known length and byte-range support. The worker validates 206, ETag and exact Content-Range. A changed validator discards old pieces. Without a usable probe the worker performs one GET and restarts from zero after pause. It rejects redirects and does not use proxy settings. A pending socket read can delay cancellation. Interrupted jobs return to the queue on startup.
-- The 0.5.1 path accepts same-origin, unencrypted VOD. HLS supports finite playlists, initialization maps, master variants and a separate audio playlist. DASH supports a single static period, BaseURL, SegmentList and bounded SegmentTemplate with explicit SegmentTimeline. Select a variant in WinApril when available. The first matching audio track is used. Media retries restart from the manifest. The extension recognizes top-level HTML video sources ending in .mp4, .webm, .m3u8 or .mpd. Blob/MSE extraction, protected players, live playback, cross-origin segments, HLS byte ranges and discontinuities, open repeats and DRM are outside this implementation.
-- Supply a trusted optional `ffmpeg.exe` beside WinApril.exe for separate audio and video. The worker passes local tracks to FFmpeg with a file-only protocol list and copies streams to MKV. It can keep one recognized TS, MP4 or WebM track without FFmpeg. No FFmpeg executable is bundled for this feature.
+- **Queue** (Downloads page): "Download copied links" adds every HTTP(S) link on the clipboard (up
+  to 100). New files go to `Downloads\WinApril`; jobs made by 0.6.0 stay in
+  `%LOCALAPPDATA%\WinApril\Downloads\files` ("Older files"). An existing file is never
+  overwritten: the new one gets ` (1)`. Saved files carry the Windows "from the Internet" mark and
+  are never opened by WinApril.
+- **Copied links** (Downloads > Browsers, off by default): when a single link to a known file type
+  is copied, a notice appears. Only a click on it queues the link. What was copied before the switch
+  was turned on, private clipboard content and excluded programs are not read.
+- **Connect a browser** (Downloads > Browsers): Connect writes the per-user
+  `NativeMessagingHosts\org.winapril.downloads` key for Chrome or Edge; Disconnect removes it
+  (another copy's registration is left alone). "Check the bridge" runs `WinAprilNative.exe` and
+  expects an answer. The line under each browser shows when its extension last reached the host.
+  Edge can also use Chrome's registration. Nothing is registered without this button or the
+  installer's box; a silent in-app update does not register again.
+- **Install the extension**: `chrome://extensions` or `edge://extensions`, Developer mode, Load
+  unpacked, the `extension` folder (the folder picker shows no files: press Select Folder). After a
+  WinApril update, press reload on the extension card. ID `jmcapeanjndnhoahhcdgknkklhlgedoo`.
+  Not published in a store. Extension and app must be the same version.
+- A closed WinApril is started in the background when the extension sends an accepted link.
+- **Right-click** a link, image, video or audio > "Tải bằng WinApril".
+- **Popup**: connection state, last failures, video buttons per site (and for embedded frames),
+  find file links on the page, skip the next automatic download.
+- **Settings page**: automatic takeover (asks for the downloads and request permissions on all
+  sites), all or selected sites, excluded sites and file types, up to 100 pasted links.
+- **Video buttons**: direct MP4/WebM and finished HLS/DASH the page has loaded. Several sources ask
+  which one; several qualities ask which quality. Separate audio needs `ffmpeg.exe` beside
+  WinApril.exe.
+
+## Automatic takeover
+
+No size limit. Taken over only when all hold: allowed by you, not incognito, not started by an
+extension, Chrome rates it safe, HTTP(S) without user name, the request was seen to be a GET (a
+form post, also one that redirects, stays), not a page, not a runnable or playlist type, site and
+type filters pass. The app must then fetch the link without cookies or headers and get the same
+size; otherwise the browser keeps it.
+
+Order: journal (no link) > pause > `prepare` (job held) > cancel in browser > verify cancelled >
+`commit`. A held job never starts by itself. Refusal or no answer: abort and resume the browser.
+A lost commit answer is retried and finished at the next worker start; a job WinApril no longer has
+is downloaded again by the browser.
+
+## Protocol
+
+One JSON message per native process, at most 256 KiB. v2 operations: `ping`, `add`, `prepare`,
+`commit`, `abort`, `status`, `probe`. The 0.6.0 form `{id,url}` is still accepted for media. Replies
+carry `ok`, `id`, `version` and an error code, never a link.
+
+## Limits
+
+- Public links only: sign-in, cookie, POST, expiring single-use and header-protected downloads stay
+  in the browser. A server that gives a different file of the same size without cookies cannot be
+  told apart.
+- No DRM, encrypted or live streams, MSE capture, cross-origin media segments, HLS byte ranges or
+  discontinuities, or protected music. A blob player works only when its playlist is an ordinary
+  open file seen in that frame.
+- Up to five redirects; none from HTTPS to HTTP or from a public address to a local one (by literal
+  address; a public name resolving to a private address is not detected). No proxy support.
+- The browser's safety verdict can still change after the takeover decision. Runnable types are
+  refused by both sides.
+- A cancel by the user in the instant between the last check and the extension's cancel cannot be
+  told from the extension's own.
+- Direct downloads resume with four ranges only with a strong ETag and known length.
+- The queue keeps full links (with query strings) in clear text until a job completes or is
+  cancelled, under `%LOCALAPPDATA%\WinApril\Downloads`.
+- Uninstall removes registrations that point at the installed folder. Remove the unpacked
+  extension in each browser yourself.
+
+## Checks (0.6.1)
+
+Rust library tests with synthetic loopback servers and fake registry; Node tests with fake browser
+APIs; Windows x64 cross build. No browser, Windows, real registry or real clipboard test yet.
 
 ## Taskbar widget
 

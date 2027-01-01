@@ -1,6 +1,7 @@
 //! Platform-independent rules of the WinApril host, unit-tested on any OS.
 
 pub mod battery;
+pub mod canvas;
 pub mod capture;
 pub mod clipboard;
 pub mod displays;

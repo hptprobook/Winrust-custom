@@ -1,5 +1,6 @@
 //! The host window: tray icon, shortcuts, timer, and what the WinApril windows ask for.
 mod battery;
+mod canvas;
 pub(crate) mod apps;
 mod clipboard;
 mod tools;
@@ -32,7 +33,7 @@ use sys::wide;
 use windows_sys::Win32::{
     Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint},
-    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    System::{DataExchange::GetClipboardSequenceNumber, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
@@ -60,6 +61,10 @@ thread_local! {
     static HOST: Cell<isize> = const { Cell::new(0) };
     /// The last balloon was about an update: clicking it opens that page.
     static UPDATE_BALLOON: Cell<bool> = const { Cell::new(false) };
+    /// The clipboard's sequence number last looked at for a link; 0 while the switch is off.
+    static LINK_SEEN: Cell<u32> = const { Cell::new(0) };
+    /// The link the notice on screen offers.
+    static LINK: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The tray icon's tooltip: the name and the battery of each shown device.
     static TIP: RefCell<String> = RefCell::new("WinApril".into());
 }
@@ -113,10 +118,15 @@ pub fn run() {
         }
         _ => {}
     }
+    // started by the browser bridge for a download: never show a window
+    let background = args.first().map(String::as_str) == Some("--background");
     unsafe {
         let mutex = wide(r"Local\WinApril");
         CreateMutexW(std::ptr::null(), 0, mutex.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if background {
+                return;
+            }
             // an autostart must stay quiet; a start by hand has no other window to show
             let host = sys::find_window(CLASS, None);
             if !host.is_null() {
@@ -151,7 +161,7 @@ pub fn run() {
         tray(hwnd, NIM_ADD, None);
         let problems = with(|s| s.apply(hwnd)).unwrap_or_default();
         report(hwnd, &problems);
-        if first {
+        if first && !background {
             open_panel(None);
         }
         check_updates();
@@ -214,6 +224,7 @@ fn update_news(hwnd: HWND) {
             update::News::Nothing => {}
             update::News::Found(version) => {
                 let text = format!("{} {version}. {}", lang.pick("Đã có WinApril", "WinApril"), lang.pick("Nhấn để xem và cập nhật.", "is available. Click to see it."));
+                LINK.set(None);
                 UPDATE_BALLOON.set(true);
                 unsafe { tray(hwnd, NIM_MODIFY, Some(&text)) };
             }
@@ -226,8 +237,41 @@ fn update_news(hwnd: HWND) {
     refresh();
 }
 
+/// When switched on: offers a copied file link. Nothing is queued unless the notice is clicked.
+fn watch_links(hwnd: HWND) {
+    let Some((on, excluded, lang)) = with(|s| (s.settings.download_clipboard, s.settings.clipboard_excluded.clone(), s.settings.language)) else {
+        return;
+    };
+    if !on {
+        LINK_SEEN.set(0);
+        LINK.set(None);
+        return;
+    }
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    let seen = LINK_SEEN.replace(sequence);
+    // what was copied before the switch was turned on stays unread
+    if seen == 0 || seen == sequence {
+        return;
+    }
+    let Some(link) = clipboard::copied_text(hwnd, &excluded).and_then(|text| winapril::downloads::names::offered_link(&text)) else {
+        return;
+    };
+    let name = url_name(&link);
+    let text = format!("{}: {name}", lang.pick("Nhấn để tải liên kết vừa sao chép", "Click to download the copied link"));
+    LINK.set(Some(link));
+    UPDATE_BALLOON.set(false);
+    unsafe { tray(hwnd, NIM_MODIFY, Some(&text)) };
+}
+
+/// Only the file's name: a link can carry private parameters.
+fn url_name(link: &str) -> String {
+    let path = link.split(['?', '#']).next().unwrap_or_default();
+    winapril::downloads::names::sanitize(path.rsplit('/').next().unwrap_or_default())
+}
+
 fn report(hwnd: HWND, problems: &[String]) {
     if !problems.is_empty() {
+        LINK.set(None);
         UPDATE_BALLOON.set(false);
         unsafe { tray(hwnd, NIM_MODIFY, Some(&problems.join("\n"))) };
     }
@@ -260,6 +304,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             TRAY => match lp as u32 {
                 WM_LBUTTONUP => capture(hwnd, false),
                 BALLOON_CLICK if UPDATE_BALLOON.get() => open_panel(Some(Page::Update)),
+                BALLOON_CLICK => {
+                    if let Some(link) = LINK.take() {
+                        winapril::downloads::action(winapril::downloads::Action::Paste, Some(link));
+                        open_panel(Some(Page::Downloads));
+                        refresh();
+                    }
+                }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     if let Some(state) = state() {
                         panel::open_tray(state);
@@ -270,6 +321,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             UPDATE => update_news(hwnd),
             WM_DISPLAYCHANGE => {
                 with(|s| s.refresh_monitors());
+                sync_canvas();
                 refresh();
             }
             BAR_DOWNLOAD => match wp {
@@ -283,6 +335,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     refresh();
                 }
                 clipboard::tick();
+                watch_links(hwnd);
                 if update::owed() {
                     check_updates();
                 }
@@ -305,15 +358,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     s.supervise()
                 });
                 report(hwnd, &problems.unwrap_or_default());
+                sync_canvas();
                 refresh();
             }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
             }
             WM_ENDSESSION if wp != 0 => {
+                canvas::close();
                 with(Suite::shutdown);
             }
             WM_DESTROY => {
+                canvas::close();
                 with(Suite::shutdown);
                 tray(hwnd, NIM_DELETE, None);
                 PostQuitMessage(0);
@@ -362,6 +418,7 @@ fn battery_news(hwnd: HWND) {
     battery_show(hwnd);
     if !notices.is_empty() {
         let text: Vec<String> = notices.iter().map(|n| winapril::battery::notice_text(n, lang)).collect();
+        LINK.set(None);
         UPDATE_BALLOON.set(false);
         unsafe { tray(hwnd, NIM_MODIFY, Some(&text.join("\n"))) };
     }
@@ -434,6 +491,7 @@ fn state() -> Option<panel::State> {
                 saver: theme::power().saver,
                 devices: s.battery.devices.clone(),
                 solid_when_maximized: shared("topbar-opaque-maximized.txt"),
+                canvas: canvas_page(s),
             },
             colors: theme::current(&s.settings),
             see_through: s.monitors.iter().map(|m| (m.device.clone(), winapril::theme::opacity(s.displays.transparency(&s.settings, &m.key).panel, theme::power().saver))).collect(),
@@ -441,6 +499,40 @@ fn state() -> Option<panel::State> {
             mpv: s.paths.engine.with_file_name("libmpv-2.dll"),
         }
     })
+}
+
+/// The Canvas page: the board and the displays it can be on.
+fn canvas_page(s: &Suite) -> winapril::canvas::Status {
+    let mut page = canvas::status();
+    let chosen = winapril::canvas::choose(&s.monitors, &s.settings.canvas_display);
+    for (i, m) in s.monitors.iter().filter(|m| winapril::canvas::secondary(m)).enumerate() {
+        if chosen.is_some_and(|c| c.key == m.key) {
+            page.chosen = i;
+        }
+        let number = m.device.trim_start_matches(|c: char| !c.is_ascii_digit());
+        let name = s.settings.language.pick("Màn", "Display");
+        page.displays.push(format!("{name} {number} · {}×{}", m.width, m.height));
+    }
+    page
+}
+
+/// Shows, moves or closes the Canvas board as the settings and the displays now say.
+fn sync_canvas() {
+    let Some(config) = with(|s| {
+        let mut batteries: Vec<_> = theme::power().battery.map(|(pct, charging)| (s.settings.language.pick("Máy tính", "This computer").to_string(), Some(pct), charging)).into_iter().collect();
+        batteries.extend(s.battery.devices.iter().filter(|d| !s.settings.battery_hidden.contains(&d.name)).map(|d| (d.name.clone(), d.pct, d.charging)));
+        canvas::Config {
+            enabled: s.settings.canvas,
+            chosen: s.settings.canvas_display.clone(),
+            monitors: s.monitors.clone(),
+            lang: s.settings.language,
+            folder: s.paths.data.clone(),
+            batteries,
+        }
+    }) else {
+        return;
+    };
+    canvas::sync(config);
 }
 
 fn refresh() {
@@ -463,6 +555,7 @@ fn change(f: impl FnOnce(&mut Settings)) {
         s.apply(host())
     });
     report(host(), &problems.unwrap_or_default());
+    sync_canvas();
     refresh();
 }
 
@@ -559,6 +652,16 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
     };
     match cmd {
         Cmd::Library(a)=>library::action(a,&state.view.settings),
+        Cmd::Canvas(winapril::canvas::Action::Monitor(index)) => {
+            let key = with(|s| s.monitors.iter().filter(|m| winapril::canvas::secondary(m)).nth(usize::from(index)).map(|m| m.key.clone()));
+            if let Some(Some(key)) = key {
+                change(|s| s.canvas_display = key);
+            }
+        }
+        Cmd::Canvas(action) => {
+            canvas::action(panel::owner(), action, value.unwrap_or(0), lang);
+            refresh();
+        }
         Cmd::Accent(accent) => change(|s| s.accent = accent),
         Cmd::Mode => change(|s| s.mode = s.mode.next()),
         Cmd::Language => change(|s| s.language = if s.language == Lang::Vi { Lang::En } else { Lang::Vi }),
@@ -619,8 +722,10 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             }),
             Switch::PauseBattery => change(|s| s.pause_battery = !s.pause_battery),
             Switch::PauseSaver => change(|s| s.pause_saver = !s.pause_saver),
+            Switch::Canvas => change(|s| s.canvas = !s.canvas),
             Switch::Clipboard => change(|s| s.clipboard = !s.clipboard),
             Switch::ClipboardSecrets => change(|s| s.clipboard_skip_secrets = !s.clipboard_skip_secrets),
+            Switch::DownloadClipboard => change(|s| s.download_clipboard = !s.download_clipboard),
             Switch::Floating => {
                 bar_option("floating.txt", !state.view.floating);
                 refresh();

@@ -2,6 +2,7 @@
 //! What they show comes from `ui`; what a click does is `super::command`.
 
 use super::{paint, sys, video::Player};
+use winapril::canvas::Action as CanvasAction;
 use winapril::{
     hotkey,
     library::{self, Action},
@@ -44,6 +45,9 @@ struct Window {
     scale: f32,
     hover: Option<usize>,
     focus: Option<usize>,
+    library_origin: Option<usize>,
+    wheel: i32,
+    scroll_track: Option<Rect>,
     editing: Option<(usize, hotkey::Recorder)>,
     /// A slider being dragged, and its value so far.
     drag: Option<(Cmd, Rect, u8, u8)>,
@@ -191,7 +195,7 @@ fn create(slot: &'static Slot, state: State, tray: bool, page: Page) {
         let mut animate = 0i32;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut animate).cast(), 0);
         let opacity = if animate != 0 && state.colors.effects { 40 } else { 255 };
-        slot.set(Some(Window { hwnd, tray, page, items: Vec::new(), height, scale, hover: None, focus: None, editing: None, drag: None, preview_pending: false, glass: false, carry: None, opacity, drawn: String::new(), video: None, popup: Popup::None, layer: Target::Windows, pick: None, swallow: false, state }));
+        slot.set(Some(Window { hwnd, tray, page, items: Vec::new(), height, scale, hover: None, focus: None, library_origin: None, wheel: 0, scroll_track: None, editing: None, drag: None, preview_pending: false, glass: false, carry: None, opacity, drawn: String::new(), video: None, popup: Popup::None, layer: Target::Windows, pick: None, swallow: false, state }));
         on(hwnd, Window::refresh);
         if !tray {
             DragAcceptFiles(hwnd, 1);
@@ -211,6 +215,9 @@ impl Window {
     }
 
     fn go(&mut self, page: Page) {
+        if self.page == Page::Library && page != Page::Library {
+            super::library::close();
+        }
         if shows_library(self.page) && !shows_library(page) {
             super::library::leave();
         }
@@ -237,6 +244,17 @@ impl Window {
                     view.settings.volume = value;
                 }
                 Cmd::Thickness => view.settings.pen_thickness = value.max(1),
+                Cmd::Canvas(action) => {
+                    let selected = view.canvas.selected;
+                    if let Some(item) = selected.and_then(|i| view.canvas.layout.items_mut().get_mut(i)) {
+                        match action {
+                            CanvasAction::Size => item.size = (f32::from(value) + 50.0) / 100.0,
+                            CanvasAction::Background => item.background = value,
+                            CanvasAction::Corner => item.corner = value,
+                            _ => {}
+                        }
+                    }
+                }
                 Cmd::Transparency(surface) => {
                     if let Some(tile) = view.wall.monitors.get_mut(view.wall.selected) {
                         tile.transparency.set(surface, value);
@@ -247,9 +265,16 @@ impl Window {
             }
         }
         if shows_library(self.page) {
-            view.library=super::library::view(&view.settings);
+            view.library=super::library::view(&view.settings,self.page==Page::Library);
             if self.state.view.library.preview!=view.library.preview {paint::clear_previews();}
             self.state.view.library=view.library.clone();
+        }
+        if !self.tray {
+            unsafe {
+                if !view.library.cards.is_empty() && super::library::pending() {
+                    SetTimer(self.hwnd,4,80,None);
+                } else { KillTimer(self.hwnd,4); }
+            }
         }
         // a mark on a file that is gone is dropped
         if let Some((index, path)) = &self.pick
@@ -359,9 +384,9 @@ impl Window {
         }
     }
 
-    /// Where the open popup's items start; 0 without one.
+    /// Where the topmost popup's items start; 0 without one.
     fn layer_start(&self) -> usize {
-        self.items.iter().position(|i| i.kind == Kind::Popup).unwrap_or(0)
+        self.items.iter().rposition(|i| i.kind == Kind::Popup).unwrap_or(0)
     }
 
     /// A press that leaves the popup: closes it and does nothing else.
@@ -385,8 +410,23 @@ impl Window {
         }
     }
 
-    /// A character typed into the search box.
+    /// Scrolls to the place of the pointer while the library's scrollbar is held.
+    fn seek(&mut self, y:i32) {
+        if let Some(r)=self.scroll_track {
+            let ratio=((y-r.y-19) as f64/(r.h-38) as f64).clamp(0.,1.);
+            super::library::change(Action::Seek((ratio*self.state.view.library.grid.last as f64).round() as usize));
+        }
+    }
+
+    /// A character typed into a search box.
     fn typed(&mut self, c: char) {
+        if self.page==Page::Library && self.popup==Popup::None && self.state.view.library.grid.editing {
+            if !c.is_control() || c=='\u{8}' {
+                super::library::change(Action::Type(c));
+                self.refresh();
+            }
+            return;
+        }
         let Popup::Search(query) = &mut self.popup else { return };
         match c {
             '\u{8}' => {
@@ -426,8 +466,54 @@ impl Window {
         }
     }
 
+    /// Arrows, paging, Home and End on a focused library card move the focus among all matches.
+    fn move_card(&mut self, vk: u16) -> bool {
+        let Some(focus) = self.focus else { return false };
+        if !matches!(self.items.get(focus).map(|i| i.kind), Some(Kind::Card { .. })) {
+            return false;
+        }
+        let Some(first) = self.items.iter().position(|i| matches!(i.kind, Kind::Card { .. })) else { return false };
+        let lib = &self.state.view.library;
+        let (cols, rows) = (lib.grid.columns() as isize, lib.grid.rows() as isize);
+        let from = (lib.grid.row * lib.grid.columns() + focus - first) as isize;
+        let delta = match vk {
+            VK_LEFT => -1,
+            VK_RIGHT => 1,
+            VK_UP => -cols,
+            VK_DOWN => cols,
+            VK_PRIOR => -cols * rows,
+            VK_NEXT => cols * rows,
+            VK_HOME => -from,
+            VK_END => lib.count as isize - 1 - from,
+            _ => return false,
+        };
+        let card = super::library::step(focus - first, delta);
+        // the cards keep their places in the list of items after a scroll
+        self.focus = Some(first + card);
+        self.refresh();
+        true
+    }
+
     /// Keys that only move within the window. Returns a command to run.
     fn key(&mut self, vk: u16) -> Option<(Cmd, Option<u8>)> {
+        if self.page == Page::Canvas && self.popup == Popup::None {
+            let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k as i32) } < 0;
+            let control = down(VK_CONTROL);
+            let action = match vk {
+                VK_LEFT if control => Some(CanvasAction::Nudge(-1, 0)),
+                VK_RIGHT if control => Some(CanvasAction::Nudge(1, 0)),
+                VK_UP if control => Some(CanvasAction::Nudge(0, -1)),
+                VK_DOWN if control => Some(CanvasAction::Nudge(0, 1)),
+                VK_DELETE => Some(CanvasAction::Delete),
+                _ if control && vk == u16::from(b'Z') && down(VK_SHIFT) => Some(CanvasAction::Redo),
+                _ if control && vk == u16::from(b'Z') => Some(CanvasAction::Undo),
+                _ if control && vk == u16::from(b'Y') => Some(CanvasAction::Redo),
+                _ => None,
+            };
+            if let Some(action) = action {
+                return Some((Cmd::Canvas(action), None));
+            }
+        }
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
         let targets: Vec<usize> = (self.layer_start()..self.items.len()).filter(|&i| self.items[i].cmd.is_some()).collect();
         let now = self.focus.and_then(|f| targets.iter().position(|&i| i == f));
@@ -442,6 +528,34 @@ impl Window {
                 _ => {}
             }
         }
+        if self.page==Page::Library && self.popup==Popup::None {
+            use Action::*;
+            let lib=&self.state.view.library;
+            let detail=lib.selected.is_some() || lib.draft;
+            if !detail && self.move_card(vk) {
+                return None;
+            }
+            let lib=&self.state.view.library;
+            // Up and Down scroll unless a button or a sidebar row has the focus
+            let scrolls=self.focus.and_then(|f|self.items.get(f)).is_none_or(|i|matches!(i.kind,Kind::LibraryScroll{..}));
+            let a=match vk {
+                VK_ESCAPE if detail=>Back,
+                VK_LEFT|VK_RIGHT if detail && !lib.draft=>Browse(if vk==VK_LEFT{-1}else{1}),
+                VK_ESCAPE|VK_RETURN if lib.grid.editing=>Scroll(0),
+                VK_SPACE if lib.grid.editing=>return None,
+                VK_HOME if !detail && !lib.grid.editing=>Seek(0),
+                VK_END if !detail && !lib.grid.editing=>Seek(lib.grid.last),
+                VK_UP if !detail && scrolls=>Scroll(-1),
+                VK_DOWN if !detail && scrolls=>Scroll(1),
+                VK_PRIOR if !detail=>Scroll(-(lib.grid.rows() as i32)),
+                VK_NEXT if !detail=>Scroll(lib.grid.rows() as i32),
+                _=> { return self.standard_key(vk,shift,targets,now); }
+            };
+            return Some((Cmd::Library(a),None));
+        }
+        self.standard_key(vk,shift,targets,now)
+    }
+    fn standard_key(&mut self,vk:u16,shift:bool,targets:Vec<usize>,now:Option<usize>)->Option<(Cmd,Option<u8>)>{
         match vk {
             VK_ESCAPE if self.popup != Popup::None => {
                 (self.popup, self.focus) = (Popup::None, None);
@@ -449,6 +563,7 @@ impl Window {
             }
             VK_ESCAPE => return Some((Cmd::Close, None)),
             VK_TAB | VK_UP | VK_DOWN if !targets.is_empty() => {
+                if self.page==Page::Library && self.state.view.library.grid.editing {super::library::change(Action::Scroll(0));}
                 let back = vk == VK_UP || (vk == VK_TAB && shift);
                 let next = match (now, back) {
                     (None, false) => 0,
@@ -531,6 +646,36 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
         });
     }
     match cmd {
+        Cmd::Library(Action::Select(i)) => {
+            on(hwnd,|w| {w.library_origin=Some(i);w.focus=None;});
+            super::command(cmd,None);
+        }
+        Cmd::Library(Action::Add) => {
+            // the new file has no card to go back to
+            on(hwnd,|w| {w.library_origin=None;w.focus=None;});
+            super::command(cmd,None);
+        }
+        Cmd::Library(list @ (Action::Filters|Action::Densities)) => {
+            if let Some(lang) = on(hwnd, |w| w.state.view.settings.language) {
+                let filters = list == Action::Filters;
+                let labels = if filters { [0, 1, 2].map(|f| ui::filter_name(f, lang)) } else { ui::DENSITIES.map(|d| ui::density_name(d, lang)) };
+                if let Some(choice) = sys::menu(hwnd, &labels) {
+                    let action = if filters { Action::Filter(choice) } else { Action::Density(ui::DENSITIES[choice]) };
+                    super::command(Cmd::Library(action), None);
+                }
+            }
+        }
+        Cmd::Library(Action::Back|Action::Remove|Action::Cancel) => {
+            super::command(cmd,None);
+            on(hwnd,|w| {
+                if w.state.view.library.selected.is_none() && !w.state.view.library.draft {
+                    let origin=w.library_origin.take();
+                    w.focus=w.items.iter().position(|it|it.cmd==Some(Cmd::Library(origin.map_or(Action::Add,Action::Select))))
+                        .or_else(||w.items.iter().position(|it|matches!(it.cmd,Some(Cmd::Library(Action::Select(_)|Action::Add)))));
+                    w.refresh();
+                }
+            });
+        }
         Cmd::Go(page) => {
             on(hwnd, |w| {
                 w.go(page);
@@ -669,11 +814,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 });
                 return if caption == Some(true) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT };
             }
+            WM_TIMER if wp==4 => {on(hwnd,Window::refresh);}
+            WM_MOUSEWHEEL => {
+                on(hwnd,|w| {
+                    let l=&w.state.view.library;
+                    if w.page==Page::Library && w.popup==Popup::None && !l.draft && l.selected.is_none() {
+                        w.wheel-=(wp>>16) as i16 as i32;
+                        let steps=w.wheel/120;
+                        w.wheel%=120;
+                        if steps!=0 {super::library::change(Action::Scroll(steps));w.refresh();}
+                    }
+                });
+            }
             WM_MOUSEMOVE => {
                 on(hwnd, |w| {
                     let (x, y) = point(lp, w.scale);
                     let mut leave = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                     TrackMouseEvent(&mut leave);
+                    w.seek(y);
                     w.slide(x);
                     w.hover = w.at(x, y);
                     w.refresh();
@@ -696,6 +854,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             // the drag was taken away (Alt+Tab, a system dialog): back to what is saved
             WM_CAPTURECHANGED => {
                 let dropped = on(hwnd, |w| {
+                    w.scroll_track=None;
                     let dragged = w.drag.take().is_some();
                     if dragged {
                         w.refresh();
@@ -720,6 +879,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         return;
                     }
                     w.focus = None;
+                    if let Some(item)=w.at(x,y).map(|i|&w.items[i]) && matches!(item.kind,Kind::LibraryScroll{..}) {
+                        w.scroll_track=Some(item.rect);
+                        SetCapture(hwnd);
+                        w.seek(y);
+                        w.refresh();
+                        return;
+                    }
                     w.carry = w.at(x, y).and_then(|i| w.items[i].cmd).filter(|c| matches!(c, Cmd::Pick(_) | Cmd::Library(Action::Select(_)))).map(|c| (c, x, y));
                     if w.carry.is_some() {
                         SetCapture(hwnd);
@@ -759,6 +925,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 }
                 let done = on(hwnd, |w| {
                     let (x, y) = point(lp, w.scale);
+                    if w.scroll_track.take().is_some(){return None;}
                     match w.drag.take() {
                         Some((cmd, _, value, _)) => Some((cmd, Some(value))),
                         None => w.at(x, y).and_then(|i| w.items[i].cmd).map(|c| (c, None)),
