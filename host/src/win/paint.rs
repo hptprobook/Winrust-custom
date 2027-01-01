@@ -241,8 +241,8 @@ pub struct Scene<'a> {
 /// Draws into `bits` (top-down premultiplied BGRA of `pixels` size).
 pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
     let c = theme::panel(scene.colors);
-    let surface = (c.alpha as u32 * 255 / 100) as u8;
-    let panel = ((c.alpha as u32 + 100) * 255 / 200) as u8;
+    // never fully clear: a layered window lets the pointer through where its alpha is 0
+    let surface = ((c.alpha as u32 * 255 / 100) as u8).max(1);
     let (width, height) = scene.size;
     unsafe {
         let (mut bitmap, mut g) = (null_mut(), null_mut());
@@ -256,22 +256,36 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
         let canvas = Canvas(g);
 
         let whole = Rect { x: 0, y: 0, w: width, h: height };
-        canvas.fill(whole, 19, argb(c.bg, surface));
+        // the background is painted solid and made see-through as one, so that its layers do not add up
+        canvas.fill(whole, 19, argb(c.bg, 255));
         // frosted glass: the WinRust picture, blurred by shrinking it far down, under a wash
         if let Some(path) = &scene.backdrop
             && c.effects
             && c.alpha < 100
             && canvas.picture(path, 64, whole, 19)
         {
-            canvas.fill(whole, 19, argb(c.bg, (surface as u32 * 4 / 5) as u8));
+            canvas.fill(whole, 19, argb(c.bg, 204));
         }
         if !scene.popup {
             let side = Rect { x: 0, y: 0, w: SIDE, h: height };
             let clip = Canvas::path(side, 1);
             GdipSetClipPath(g, clip, CombineModeReplace);
-            canvas.fill(whole, 19, argb(c.side, surface));
+            canvas.fill(whole, 19, argb(c.side, 255));
             GdipResetClip(g);
             GdipDeletePath(clip);
+        }
+        if surface < 255 {
+            GdipFlush(g, FlushIntentionSync);
+            let all = std::slice::from_raw_parts_mut(bits, (pixels.0 * pixels.1 * 4) as usize);
+            for p in all.as_chunks_mut::<4>().0 {
+                if p[3] > 0 {
+                    // premultiplied: the colours go down with the alpha
+                    *p = p.map(|v| (u16::from(v) * u16::from(surface) / 255) as u8);
+                    p[3] = p[3].max(1);
+                }
+            }
+        }
+        if !scene.popup {
             canvas.fill(Rect { x: SIDE - 1, y: 0, w: 1, h: height }, 1, argb(c.line, 255));
         }
         canvas.stroke(Rect { x: 0, y: 0, w: width - 1, h: height - 1 }, 19, argb(c.line, 255), 1.0);
@@ -282,11 +296,11 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
             let inner = |x: i32, y: i32, w: i32, h: i32| Rect { x: r.x + x, y: r.y + y, w, h };
             let text = argb(c.text, 255);
             let dim = argb(c.dim, 255);
-            let card = argb(if hovered { c.hover } else { c.card }, panel);
+            let card = argb(if hovered { c.hover } else { c.card }, surface);
             match item.kind {
                 Kind::Nav { on } => {
                     if on || hovered {
-                        canvas.fill(r, 9, argb(if on { c.active } else { c.hover }, panel));
+                        canvas.fill(r, 9, argb(if on { c.active } else { c.hover }, surface));
                     }
                     if on {
                         canvas.fill(inner(0, 10, 3, r.h - 20), 1, argb(c.accent, 255));
@@ -309,7 +323,7 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                 }
                 Kind::Side { on, page } => {
                     if on || hovered {
-                        canvas.fill(r, 9, argb(if on { c.active } else { c.hover }, panel));
+                        canvas.fill(r, 9, argb(if on { c.active } else { c.hover }, surface));
                     }
                     if on {
                         canvas.fill(inner(0, 10, 4, r.h - 20), 2, argb(c.accent, 255));
@@ -317,6 +331,18 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                     let ink = if on { argb(c.accent, 255) } else { text };
                     canvas.icon(page, r.x + 14, r.y + 10, 19.5, ink);
                     canvas.text(inner(44, 0, r.w - 44, r.h), &item.text, 13.5, on, false, ink);
+                }
+                Kind::Clip { on, mark } => {
+                    canvas.fill(r, 9, argb(if on { c.active } else if hovered { c.hover } else { c.card }, surface));
+                    if on {
+                        canvas.fill(inner(0, 10, 3, r.h - 20), 1, argb(c.accent, 255));
+                    }
+                    let slot = winapril::clipboard::popup::SLOT;
+                    let slot = inner(slot.x, slot.y, slot.w, slot.h);
+                    canvas.fill(slot, 7, argb(c.line, 120));
+                    canvas.text(slot, mark, 13.0, true, true, dim);
+                    canvas.text(inner(76, 5, r.w - 86, 22), &item.text, 13.5, false, false, text);
+                    canvas.text(inner(76, 27, r.w - 86, 18), &item.sub, 12.0, false, false, dim);
                 }
                 Kind::Group => canvas.text(r, &item.text, 11.0, true, false, dim),
                 Kind::Brand => canvas.text(r, &item.text, 21.0, true, false, text),
@@ -340,7 +366,7 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                 }
                 Kind::Quiet => {
                     if hovered {
-                        canvas.fill(r, 8, argb(c.hover, panel));
+                        canvas.fill(r, 8, argb(c.hover, surface));
                     }
                     let left = item.sub == "left";
                     let size = if item.text.chars().count() == 1 { 20.0 } else { 14.0 };
@@ -348,12 +374,12 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                 }
                 Kind::Field => canvas.text(r, &item.text, 13.5, true, false, dim),
                 Kind::Key => {
-                    canvas.fill(r, 7, argb(c.card, panel));
+                    canvas.fill(r, 7, argb(c.card, surface));
                     canvas.stroke(r, 7, argb(c.line, 255), 1.0);
                     canvas.text(r, &item.text, 13.5, true, true, text);
                 }
                 Kind::Divider => canvas.fill(r, 1, argb(c.line, 150)),
-                Kind::Panel => canvas.fill(r, 12, argb(c.card, panel)),
+                Kind::Panel => canvas.fill(r, 12, argb(c.card, surface)),
                 Kind::Popup => {
                     canvas.fill(r, 12, argb(c.bg, 255));
                     canvas.stroke(r, 12, argb(c.line, 255), 1.0);
@@ -372,7 +398,7 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                 Kind::Slider { value, max } => {
                     let pad = ui::slider_pad(r);
                     if r.h >= 70 {
-                        canvas.fill(r, 12, argb(c.card, panel));
+                        canvas.fill(r, 12, argb(c.card, surface));
                     }
                     let label = if r.h >= 70 { inner(pad, 8, r.w - 2 * pad, 24) } else { inner(0, 0, r.w, 24) };
                     canvas.text(label, &item.text, 13.5, r.h < 70, false, text);
@@ -433,7 +459,7 @@ pub fn draw(scene: &Scene, bits: *mut u8, pixels: (i32, i32), scale: f32) {
                 }
                 Kind::Link => {
                     if hovered {
-                        canvas.fill(r, 8, argb(c.hover, panel));
+                        canvas.fill(r, 8, argb(c.hover, surface));
                     }
                     canvas.text(r, &item.text, 13.5, true, true, argb(c.accent, 255));
                 }

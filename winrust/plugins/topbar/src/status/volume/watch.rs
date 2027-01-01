@@ -241,7 +241,21 @@ pub(super) fn spawn_watcher(initial_vol: (i32, bool), initial_name: String) -> O
         {
             let mut watcher = AudioWatcher::new(tx_worker, rebind_needed.clone());
             watcher.refresh(TURN.load(Acquire));
-            while let Ok(cmd) = rx.recv() {
+            loop {
+                // The audio service can disappear before delivering its final notification.
+                let cmd = if watcher.bound.is_some() {
+                    let Ok(cmd) = rx.recv() else { break };
+                    cmd
+                } else {
+                    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                        Ok(cmd) => cmd,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            watcher.drop_enumerator();
+                            AudioCmd::Rebind
+                        }
+                        Err(_) => break,
+                    }
+                };
                 let rebind = rebind_needed.swap(false, AcqRel);
                 match cmd {
                     AudioCmd::Poll(turn) => watcher.refresh(if rebind { TURN.load(Acquire) } else { turn }),

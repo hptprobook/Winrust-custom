@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(encode_island_opacity(None), 0);
         assert_eq!(resolve_island_opacity(100, 0, false), 100);
         assert_eq!(resolve_island_opacity(70, 0, false), 70);
-        assert_eq!(resolve_island_opacity(0, 0, false), 40);
+        assert_eq!(resolve_island_opacity(0, 0, false), 0);
         assert_eq!(resolve_island_opacity(0, 0, true), 100);
 
         // Explicit 0% works even if the taskbar is 100% solid, including in Oxid/macOS.

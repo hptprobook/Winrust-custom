@@ -87,7 +87,7 @@ fn rows(mut list: Vec<Endpoint>, route: bool, selected: Option<&str>) -> Vec<End
 fn read(page: Page, app: Option<&MixerApp>) -> Option<Snapshot> {
     let _com = audio::ComGuard::enter();
     let devices = core_audio::endpoints(page == Page::Input)?;
-    let selected = if page.route() { app_out::chosen(*live_pids(app?).first()?) } else { None };
+    let selected = if page.route() { app_out::query(*live_pids(app?).first()?)? } else { None };
     Some(Snapshot { rows: rows(devices, page.route(), selected.as_deref()), failed: false })
 }
 

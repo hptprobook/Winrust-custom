@@ -504,3 +504,5 @@ mod tests {
         assert!(super::load_system_dll("no_such_winrust_dll_4106.dll").is_null());
     }
 }
+pub mod zones;
+pub mod icon_theme;

@@ -8,7 +8,8 @@ pub(super) fn texture_key() -> Option<u16> {
 }
 
 fn transparency() -> u8 {
-    if let Some(d) = i18n::style::winapril::current() { return 100 - d.alpha; }
+    // WinApril fades backgrounds only (`bar_opacity`, `see`): never a whole window, text stays solid
+    if i18n::style::winapril::current().is_some() { return 0; }
     if atmos::current().is_some() { atmos::config().transparency } else { 0 }
 }
 
@@ -19,9 +20,7 @@ fn alpha(opacity: u8, through: u8) -> u8 {
 }
 
 pub(super) fn bar_alpha() -> u8 {
-    // the WinApril theme's opacity is already what `bar_opacity` returns
-    let through = if i18n::style::winapril::current().is_some() { 0 } else { transparency() };
-    alpha(i18n::style::bar_opacity(), through)
+    alpha(i18n::style::bar_opacity(), transparency())
 }
 
 fn effective_bar_alpha(base_alpha: u8, opaque_when_maximized: bool, has_maximized: bool) -> u8 {

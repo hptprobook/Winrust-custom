@@ -30,7 +30,7 @@ fn subtitle(b: &mut Builder, vi: &str, en: &str) {
 /// The shortcut `i` in a row: the key (press to change) and "off".
 fn key_row(b: &mut Builder, v: &View, i: usize, y: i32, h: i32, vi: &str, en: &str) {
     let s = &v.settings;
-    let key = [&s.capture_key, &s.screen_key, &s.pause_key, &s.panel_key, &s.gaming_key, &s.restore_key][i];
+    let key = [&s.capture_key, &s.screen_key, &s.pause_key, &s.panel_key, &s.clipboard_key, &s.mic_key][i];
     row(b, y, h, b.t(vi, en), String::new());
     let text = match key.as_str() {
         _ if v.editing_key == Some(i) => b.t("Nhấn phím… (Esc: huỷ)", "Press keys… (Esc: cancel)"),
@@ -97,15 +97,15 @@ pub(super) fn page(b: &mut Builder, v: &View, page: Page) {
                 ("Chụp toàn màn hình", "Capture full screen"),
                 ("Tạm dừng hình nền", "Pause wallpaper"),
                 ("Mở bảng điều khiển", "Open the control panel"),
-                ("Áp dụng màn hình game", "Apply display preset"),
-                ("Khôi phục màn hình", "Restore display"),
+                ("Lịch sử bộ nhớ tạm", "Clipboard history"),
+                ("Bật/tắt mic mặc định", "Toggle default microphone"),
             ];
             for (i, (vi, en)) in names.into_iter().enumerate() {
-                key_row(b, v, i, 169 + i as i32 * 66, 60, vi, en);
+                key_row(b, v, i, 164 + i as i32 * 54, 50, vi, en);
             }
-            b.button(LEFT, 572, 260, b.t("Khôi phục cấu hình mẫu", "Restore the default keys"), false, Cmd::ResetKeys);
+            b.button(LEFT, 505, 260, b.t("Khôi phục cấu hình mẫu", "Restore the default keys"), false, Cmd::ResetKeys);
             for (i, (kind, line)) in key_lines(v).into_iter().take(4).enumerate() {
-                b.label(LEFT, 620 + i as i32 * 23, BODY, kind, line);
+                b.label(LEFT, 553 + i as i32 * 23, BODY, kind, line);
             }
         }
         Page::Performance => {
@@ -137,6 +137,8 @@ pub(super) fn page(b: &mut Builder, v: &View, page: Page) {
             for (i, status) in v.status.iter().take(4).enumerate() {
                 b.label(LEFT, 414 + i as i32 * 26, BODY, Kind::Text, status.clone());
             }
+            b.button(LEFT, 578, 260, b.t("Cửa sổ và biểu tượng", "Windows and icons"), true, Cmd::Tools);
+            b.button(LEFT + 422, 530, 230, b.t("Quản lý ứng dụng", "Manage apps"), true, Cmd::ManageApps);
             b.button(LEFT, 530, 220, b.t("Khởi động lại thành phần", "Restart the parts"), false, Cmd::RestartParts);
             b.button(LEFT + 232, 530, 180, b.t("Mở tệp cài đặt", "Open settings file"), false, Cmd::SettingsFile);
         }
@@ -151,8 +153,29 @@ pub(super) fn page(b: &mut Builder, v: &View, page: Page) {
             b.button(LEFT + 404, 200, 300, b.t("Trở về và tắt tự khởi động", "Restore, no autostart"), true, Cmd::Restore(true));
         }
         Page::Update => update(b, &v.update),
-        Page::Overview | Page::Gaming | Page::Wallpaper | Page::Library => {}
+        Page::Devices => devices(b, v),
+        Page::Downloads | Page::Overview | Page::Wallpaper | Page::Library | Page::Clipboard => {}
     }
+}
+
+fn devices(b: &mut Builder, v: &View) {
+    subtitle(b, "Pin chuột, bàn phím, tai nghe và tay cầm không dây. Đọc mỗi 60 giây và khi kết nối lại.", "Batteries of wireless mice, keyboards, headsets and pads. Read every 60 s and on reconnect.");
+    if v.devices.is_empty() {
+        b.label(LEFT, 169, BODY, Kind::Text, b.t("Chưa thấy thiết bị nào cho biết pin.", "No device with a readable battery yet."));
+    }
+    for (i, d) in v.devices.iter().take(6).enumerate() {
+        let shown = !v.settings.battery_hidden.contains(&d.name);
+        let state = if d.charging {
+            b.t(" · đang sạc", " · charging")
+        } else if !d.fresh {
+            b.t(" · không đọc được lúc này", " · not readable now")
+        } else {
+            String::new()
+        };
+        b.push(LEFT, 169 + i as i32 * 76, BODY, 70, Kind::Toggle { on: shown }, d.name.clone(), format!("{}{state}", d.level()), Some(Cmd::DeviceShow(i)));
+    }
+    b.label(LEFT, 636, BODY, Kind::Text, b.t("Báo khi còn 20%, 10% và 5%. Tắt một thiết bị để ẩn pin và cảnh báo của nó.", "Notices at 20%, 10% and 5%. Turn a device off to hide its level and notices."));
+    b.label(LEFT, 660, BODY, Kind::Text, b.t("L30 Pro: chỉ qua Bluetooth, chưa đọc được qua 2,4 GHz. RAWM V4 GT chưa hỗ trợ.", "L30 Pro: Bluetooth only, 2.4 GHz is not supported. RAWM V4 GT is not supported."));
 }
 
 fn update(b: &mut Builder, u: &UpdateView) {

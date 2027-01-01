@@ -272,7 +272,9 @@ pub fn context_menu(x: i32) {
             Some(B::Opacity) => {
                 let steps = i18n::style::OPACITIES;
                 let next = steps.iter().position(|&v| v == op).map_or(0, |k| (k + 1) % steps.len());
-                i18n::style::set_bar_opacity(steps[next]);
+                if !crate::host_opacity(steps[next]) {
+                    i18n::style::set_bar_opacity(steps[next]);
+                }
                 crate::settings::relook(false);
             }
             Some(B::Oxid) => {

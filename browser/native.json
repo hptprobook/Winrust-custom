@@ -1,0 +1,9 @@
+{
+  "name": "org.winapril.downloads",
+  "description": "WinApril Downloads",
+  "path": "WinAprilNative.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://jmcapeanjndnhoahhcdgknkklhlgedoo/"
+  ]
+}

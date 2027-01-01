@@ -196,12 +196,25 @@ unsafe fn buffer_is_current(dc: HDC, bits: *mut u32, w: i32, h: i32) -> bool {
 }
 
 /// One premultiplied pixel: the background fades to `a`, whatever was drawn over it stays solid. GDI leaves alpha 0
-/// on what it draws, so a pixel counts as drawn when its colour differs from the background's.
+/// on what it draws, so a pixel counts as drawn when its colour differs from the background's. An antialiased edge is
+/// part background: that part fades with it, or a see-through bar shows a halo of the old colour around its text. A
+/// pixel half way or further from the background is solid; at `a` = 255 every pixel stays exactly as drawn.
 pub(crate) fn composite_pixel(bg: u32, fg: u32, a: u8) -> u32 {
     let (rgb, fa, a) = (fg & 0x00FF_FFFF, fg >> 24, a as u32);
     if fa == 0 {
         if rgb != bg {
-            return 0xFF00_0000 | rgb;
+            // how much of the pixel cannot be the background, doubled so that strokes and icons stay solid
+            let cover = |s: u32| {
+                let (f, b) = ((rgb >> s) & 255, (bg >> s) & 255);
+                if f > b { (f - b) * 255 / (255 - b) } else if f < b { (b - f) * 255 / b } else { 0 }
+            };
+            let own = (2 * cover(16).max(cover(8)).max(cover(0))).clamp(1, 255);
+            let out = own + a * (255 - own) / 255;
+            let ch = |s: u32| {
+                let (f, under) = ((rgb >> s) & 255, ((bg >> s) & 255) * (255 - own) / 255);
+                (f.saturating_sub(under) + under * a / 255).min(out) << s
+            };
+            return (out << 24) | ch(16) | ch(8) | ch(0);
         }
         let ch = |s: u32| (((bg >> s) & 255) * a / 255) << s;
         return (a << 24) | ch(16) | ch(8) | ch(0);

@@ -22,8 +22,86 @@ pub enum Mode {
     System,
 }
 
-/// How far the surfaces may be made see-through, percent.
-pub const MAX_TRANSPARENCY: u8 = 40;
+/// How far a background may be made see-through, percent. Text and icons stay solid.
+pub const MAX_TRANSPARENCY: u8 = 100;
+pub const DEFAULT_TRANSPARENCY: u8 = 7;
+
+/// The backgrounds that are made see-through on their own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Surface {
+    Taskbar,
+    /// Start and the flyouts of the bar.
+    Start,
+    /// The control panel and the tray popup.
+    Panel,
+}
+
+pub const SURFACES: [Surface; 3] = [Surface::Taskbar, Surface::Start, Surface::Panel];
+
+/// How see-through each of them is, percent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(from = "Stored")]
+pub struct Glass {
+    pub taskbar: u8,
+    pub start: u8,
+    pub panel: u8,
+}
+
+/// One number for all three is what 0.2 wrote.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    One(u8),
+    Each { taskbar: u8, start: u8, panel: u8 },
+}
+
+impl From<Stored> for Glass {
+    fn from(stored: Stored) -> Glass {
+        match stored {
+            Stored::One(all) => Glass::all(all),
+            Stored::Each { taskbar, start, panel } => {
+                let mut g = Glass::all(0);
+                for (surface, value) in SURFACES.into_iter().zip([taskbar, start, panel]) {
+                    g.set(surface, value);
+                }
+                g
+            }
+        }
+    }
+}
+
+impl Default for Glass {
+    fn default() -> Glass {
+        Glass::all(DEFAULT_TRANSPARENCY)
+    }
+}
+
+impl Glass {
+    pub fn all(value: u8) -> Glass {
+        let value = value.min(MAX_TRANSPARENCY);
+        Glass { taskbar: value, start: value, panel: value }
+    }
+    pub fn get(self, surface: Surface) -> u8 {
+        match surface {
+            Surface::Taskbar => self.taskbar,
+            Surface::Start => self.start,
+            Surface::Panel => self.panel,
+        }
+    }
+    pub fn set(&mut self, surface: Surface, value: u8) {
+        let value = value.min(MAX_TRANSPARENCY);
+        match surface {
+            Surface::Taskbar => self.taskbar = value,
+            Surface::Start => self.start = value,
+            Surface::Panel => self.panel = value,
+        }
+    }
+}
+
+/// The opacity of a background, percent; battery saver keeps it solid.
+pub fn opacity(transparency: u8, battery_saver: bool) -> u8 {
+    if battery_saver { 100 } else { 100 - transparency.min(MAX_TRANSPARENCY) }
+}
 
 impl Accent {
     pub fn code(self) -> &'static str {
@@ -138,7 +216,7 @@ pub fn colors(accent: Accent, light: bool, transparency: u8, battery_saver: bool
         on_accent: if light { 0xFFFFFF } else { 0x151225 },
         text: if light { 0x221C39 } else { 0xF9F8FF },
         dim: if light { 0x353044 } else { 0xEBE9FA },
-        alpha: if battery_saver { 100 } else { 100 - transparency.min(MAX_TRANSPARENCY) },
+        alpha: opacity(transparency, battery_saver),
         effects: !battery_saver,
     }
 }
@@ -235,7 +313,7 @@ mod tests {
 
     #[test]
     fn battery_saver_removes_the_effects_and_system_mode_follows_windows() {
-        assert_eq!((colors(Accent::Blue, false, 20, false).alpha, colors(Accent::Blue, false, 90, false).alpha), (80, 60));
+        assert_eq!((colors(Accent::Blue, false, 20, false).alpha, colors(Accent::Blue, false, 100, false).alpha), (80, 0));
         let saver = colors(Accent::Blue, false, 20, true);
         assert!(saver.alpha == 100 && !saver.effects);
         assert!(Mode::System.light(true) && !Mode::System.light(false) && !Mode::Dark.light(true));

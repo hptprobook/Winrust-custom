@@ -56,6 +56,7 @@ fn drag_snap_off() -> bool {
 }
 
 unsafe fn hover_target(w: HWND) -> Option<(Edge, RECT)> {
+    if RESIZABLE.get() && let Some(z) = super::zones::target(w) && window_can_snap_now(w, true) { return Some(z); }
     if drag_snap_off() || !RESIZABLE.get() {
         return None;
     }
@@ -70,6 +71,7 @@ unsafe fn hover_target(w: HWND) -> Option<(Edge, RECT)> {
 
 /// Where a drop of window `w` now would put it, in physical pixels (None: no snap).
 pub(crate) unsafe fn edge_target(w: HWND) -> Option<(Edge, RECT)> {
+    if RESIZABLE.get() && let Some(z) = super::zones::target(w) && window_can_snap_now(w, true) && winrust_common::zones::ordinary(w) { return Some(z); }
     if drag_snap_off() {
         return None;
     }
@@ -113,7 +115,8 @@ pub(crate) unsafe fn start(w: HWND) {
     DWELL.set(Dwell::default());
     let resizable = GetWindowLongW(w, GWL_STYLE) as u32 & WS_THICKFRAME != 0;
     RESIZABLE.set(resizable);
-    let drag_snap = !drag_snap_off() && resizable;
+    let zones = super::zones::begin(w);
+    let drag_snap = (zones || !drag_snap_off()) && resizable;
     {
         let _pm = Pmv2::enter();
         let mut r: RECT = zeroed();

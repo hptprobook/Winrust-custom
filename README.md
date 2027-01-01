@@ -2,16 +2,28 @@
 
 One Windows desktop app: WinRust taskbar and Start menu, frame-rust live wallpapers and
 Flameshot capture, run by one host with one tray icon. Vietnamese (default) and English.
-Version 0.2.2 (pre-release). Status: tested under Wine only; **0.2.2 is not yet checked on Windows**.
+Version 0.6.0 (pre-release). Status: **0.6.0 is not yet checked on Windows or on any battery
+device**.
 
 Run `WinApril.exe` from the assembled folder (see `BUILD.md`). Explorer stays the
 Windows shell. Autostart is off.
 
 - Settings: tray right-click > Control panel, or start the app a second time; file
   `%APPDATA%\WinApril\settings.ini`. Left-click on the tray icon captures a region.
-- Theme: purple (default), blue, teal, orange, pink; light, dark or follow Windows; transparency
-  slider; effects are reduced in battery saver. The host writes
+- Theme: purple (default), blue, teal, orange, pink; light, dark or follow Windows. The host writes
   `%ProgramData%\WinRust\winapril-theme.txt`, read by WinRust and Flameshot.
+- Transparency (Wallpapers page, under its own heading): three sliders from 0 to 100% for the
+  WinApril taskbar, Start and flyouts, and the control panel. They are kept per display, with
+  "apply to all". A fresh install starts at 7%; an upgrade copies the old value to all three.
+  The bar previews while you drag and saves on release; its settings chips and right-click menu
+  change the same value. Only backgrounds turn clear: text, icons and clicks stay. Battery saver
+  forces everything opaque and the page says so.
+- Device battery (Devices page): the host reads once a minute and after a device is connected.
+  RAWM Leviathan V4 (receiver 1915:2346, cable 1915:234A), Bluetooth devices that report a battery
+  level to Windows (the only way for the ATTACK SHARK L30 Pro; its 2.4 GHz receiver is not
+  supported), DualSense, Logitech HID++ and Arctis Nova 7. RAWM V4 GT is not supported. A value
+  that can no longer be read shows grey with its time, or "—". Notices at 20%, 10% and 5%, once
+  each per discharge. Each device can be hidden. Nothing on a device is changed.
 - Wallpapers: two independent choices per display, each a picture or a video (MP4). "Windows
   background" is the desktop itself, also while WinApril draws the desktop icons. "WinApril
   background" is drawn behind the taskbar, Start and the other bar panels only (640x360, silent);
@@ -20,13 +32,27 @@ Windows shell. Autostart is off.
   library, or drag a preview, a library card or a file onto a display. Choices follow a display
   when it is unplugged and connected again (`%APPDATA%\WinApril\wallpapers-displays.json`).
   Videos stop on a full screen app on their display and follow the battery rules.
-  Volume, transparency and "pause while gaming" are set per display in "Each display"; "Same on all"
+  Volume and "pause while gaming" are set per display in "Each display"; "Same on all"
   and "Span" share one value, taken from the selected display, and every display gets its own back
   afterwards. Span is one picture, so a full screen or maximized window on any display holds all of
   it. The same video on several displays is heard once, at the loudest volume.
   When the desktop picture cannot be decoded, WinApril
   uses Windows' own copy, then the last good picture, then the system colour, and logs it. The
   wallpaper engine writes `%APPDATA%\WinApril\engine.log`.
+- Clipboard history (Clipboard page, off by default): text, pictures and file paths, encrypted on
+  this computer, opened with Alt+Shift+V. Details and limits: `docs/clipboard.md`.
+- Downloads (Downloads page): a queue for copied HTTP(S) links and unencrypted HLS/DASH video,
+  with pause, resume, a speed limit and a pill on the WinApril taskbar. The optional Chrome/Edge
+  extension queues a video link. A link in the clipboard history can be sent here from its row
+  menu. Details and limits: `docs/downloads-handoff.md`.
+- Audio mixer (taskbar speaker flyout): device and per-app controls. The default device changes for
+  apps and media only; the calls device stays as it is. A microphone mute shortcut is available and off by default.
+- Window zones (Components, "Windows and icons"): off by default. Hold Shift while dragging a window;
+  saved app positions are restored by hand. Elevated windows are skipped.
+- Icon themes (same dialog): change icons inside WinApril only. Changing a Windows shortcut or folder
+  asks for confirmation each time and can be undone.
+- Manage apps (Components page or tray): removes desktop and current-user Store apps through
+  their own uninstaller, in a separate window. Details and limits: `docs/rid-integration.md`.
 - Keys: also Ctrl+Shift+P (pause wallpaper) and Ctrl+Shift+D (open the panel). Configurable.
 - Capture keys: Print Screen (region), Ctrl+Print Screen (full screen to clipboard). Configurable.
 - Recording a key: Print Screen, F1-F24, Insert, Home, End, Page Up, Page Down, Pause and Scroll
@@ -37,19 +63,12 @@ Windows shell. Autostart is off.
 - Recovery: `WinApril.exe --restore` gives back the Windows taskbar and wallpaper;
   `--quit` stops the running app. A part that fails 3 times in 2 minutes is left off.
 
-## Gaming Display
+## Upgrading from 0.2.x
 
-Select an extended or primary display, a driver-listed resolution and refresh rate, then save
-one of three slots. The tray and optional shortcuts apply the selected saved slot or restore
-the previous mode. A switch is temporary. Confirm within 15 seconds or the guard reverts it.
-Restore before starting another session. The guard also watches the host when using the
-Windows taskbar. A later manual change or different display topology can prevent restoration.
-Cloned displays and unsupported combinations are skipped. No custom timings are created.
-
-Choose the game executable or the VALORANT shortcut and enable Auto for that slot if wanted.
-Detection uses the executable filename, independent of focus. Leave Auto off for ambiguous
-names. A game can override the desktop mode. GPU scaling stays in the vendor control panel.
-The game determines field of view and character proportions.
+Gaming Display and True Stretch are gone: WinApril no longer changes resolution. `gaming.json`
+stays on disk unused. If a temporary resolution from 0.2.x is still on screen at the first start
+(`display-session.json`), WinApril puts Windows' saved configuration back, only while every
+display still shows that temporary mode, and removes the file.
 
 ## Wallpaper library
 
@@ -58,8 +77,7 @@ keeps a reference without applying it. Select a saved item and choose Windows or
 Removing it leaves the file and both backgrounds intact. Use Locate file to reconnect a
 missing item. The existing picker still handles web and project backgrounds.
 
-The host keeps `gaming.json`, `display-session.json` (during a switch) and
-`wallpapers-v1.json` under `%APPDATA%\WinApril`. The thumbnail cache is in memory.
+The host keeps `wallpapers-v1.json` under `%APPDATA%\WinApril`. The thumbnail cache is in memory.
 Windows thumbnail providers determine which video previews have a still image.
 
 ## Capture settings

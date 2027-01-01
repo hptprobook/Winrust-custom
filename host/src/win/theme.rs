@@ -4,7 +4,7 @@ use super::sys::wide;
 use winapril::{
     displays::Panel,
     settings::{Background, Settings},
-    theme::{Colors, colors},
+    theme::{Colors, Glass, colors, opacity},
 };
 use std::path::PathBuf;
 use windows_sys::Win32::{
@@ -40,12 +40,14 @@ fn system_light() -> bool {
 }
 
 pub fn current(s: &Settings) -> Colors {
-    colors(s.accent, s.mode.light(system_light()), s.transparency, power().saver)
+    colors(s.accent, s.mode.light(system_light()), s.transparency.panel, power().saver)
 }
 
-/// The surfaces' opacity at `transparency`.
-pub fn alpha(s: &Settings, transparency: u8) -> u8 {
-    current(&Settings { transparency, ..s.clone() }).alpha
+/// The `alpha` lines of the bar and its flyouts; `display` is "" for every display without its own.
+fn alphas(text: &mut String, glass: Glass, saver: bool, display: &str) {
+    for (surface, value) in [("taskbar", glass.taskbar), ("start", glass.start)] {
+        text.push_str(&format!("alpha.{surface}{display}={}\n", opacity(value, saver)));
+    }
 }
 
 /// Writes the theme file when it differs and tells the running parts. False when it cannot be written.
@@ -56,7 +58,7 @@ pub fn busy() -> bool {
 }
 
 /// `own`: the displays whose panels differ from the shared background.
-pub fn publish(s: &Settings, own: &[(String, Panel)], see_through: &[(String, u8)]) -> bool {
+pub fn publish(s: &Settings, own: &[(String, Panel)], see_through: &[(String, Glass)]) -> bool {
     let Some(root) = std::env::var_os("ProgramData") else { return false };
     let dir = PathBuf::from(root).join("WinRust");
     // the picture behind the WinRust panels; a video reaches them as frames (frames.rs)
@@ -64,7 +66,10 @@ pub fn publish(s: &Settings, own: &[(String, Panel)], see_through: &[(String, u8
         Background::Image(path) => path.as_str(),
         _ => "",
     };
-    let mut text = current(s).file(backdrop);
+    let saver = power().saver;
+    // `alpha=` alone is what a part that does not tell its surfaces apart reads
+    let mut text = Colors { alpha: opacity(s.transparency.taskbar, saver), ..current(s) }.file(backdrop);
+    alphas(&mut text, s.transparency, saver, "");
     for (key, panel) in own {
         let value = match panel {
             Panel::None => "none".into(),
@@ -73,8 +78,8 @@ pub fn publish(s: &Settings, own: &[(String, Panel)], see_through: &[(String, u8
         };
         text.push_str(&format!("on.{key}={value}\n"));
     }
-    for (key, transparency) in see_through {
-        text.push_str(&format!("alpha.{key}={}\n", alpha(s, *transparency)));
+    for (key, glass) in see_through {
+        alphas(&mut text, *glass, saver, &format!(".{key}"));
     }
     let target = dir.join("winapril-theme.txt");
     if std::fs::read_to_string(&target).is_ok_and(|old| old == text) {

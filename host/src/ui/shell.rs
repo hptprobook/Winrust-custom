@@ -4,11 +4,11 @@ use super::*;
 
 /// Sidebar groups: heading (none for the first) and pages.
 const GROUPS: [(&str, &str, &[Page]); 5] = [
-    ("", "", &[Page::Overview]),
-    ("MÀN HÌNH", "DISPLAY", &[Page::Gaming, Page::Wallpaper, Page::Library]),
-    ("CHỤP VÀ PHÍM TẮT", "CAPTURE AND KEYS", &[Page::Capture, Page::Toolbar, Page::Shortcuts]),
+    ("", "", &[Page::Overview, Page::Downloads]),
+    ("MÀN HÌNH", "DISPLAY", &[Page::Wallpaper, Page::Library]),
+    ("CHỤP VÀ PHÍM TẮT", "CAPTURE AND KEYS", &[Page::Capture, Page::Toolbar, Page::Shortcuts, Page::Clipboard]),
     ("WINDOWS", "WINDOWS", &[Page::Taskbar, Page::Explorer, Page::Components]),
-    ("HỆ THỐNG", "SYSTEM", &[Page::Performance, Page::Recovery, Page::Update]),
+    ("HỆ THỐNG", "SYSTEM", &[Page::Performance, Page::Devices, Page::Recovery, Page::Update]),
 ];
 
 pub fn name(page: Page, lang: Lang) -> &'static str {
@@ -22,13 +22,13 @@ pub(super) fn frame(b: &mut Builder, v: &View, page: Page) {
     let mut y = 69;
     for (vi, en, pages) in GROUPS {
         if !vi.is_empty() {
-            b.push(25, y + 9, 200, 18, Kind::Group, b.t(vi, en), String::new(), None);
-            y += 31;
+            b.push(25, y + 2, 200, 18, Kind::Group, b.t(vi, en), String::new(), None);
+            y += 21;
         }
         for &p in pages {
             let text = name(p, b.lang).to_string();
-            b.push(12, y, 208, 40, Kind::Side { on: p == page, page: p }, text, String::new(), Some(Cmd::Go(p)));
-            y += 40;
+            b.push(12, y, 208, 37, Kind::Side { on: p == page, page: p }, text, String::new(), Some(Cmd::Go(p)));
+            y += 37;
         }
     }
 

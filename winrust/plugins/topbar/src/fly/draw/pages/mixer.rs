@@ -237,7 +237,7 @@ pub(in crate::fly::draw) unsafe fn paint_mixer(
         g(la, lr, pal().bg, mix(pal().bg, pal().text, 0.05), sc(10));
         SelectObject(dc, f_txt);
         let failed = devices::failed();
-        let label = if failed { labels::error() } else if devices::busy() { "…" } else { sound_settings_label() };
+        let label = if !failed && devices::busy() { "…" } else { sound_settings_label() };
         text(dc, label, RECT { left: lr.left + sc(8), right: lr.right - sc(34), ..lr }, if failed { BAD } else { pal().accent }, DT_LEFT | DT_END_ELLIPSIS);
         SelectObject(dc, f_gs);
         crate::status::themes::control(dc, "\u{E76C}", RECT { left: lr.right - sc(34), ..lr }, pal().dim, DT_CENTER);

@@ -71,12 +71,19 @@ pub(crate) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             let mut r: RECT = zeroed();
             GetClientRect(hwnd, &mut r);
             // drawn off screen first: painting every animation frame straight to the window flickered (#199)
-            let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, r.right, r.bottom));
+            let alpha = crate::see::alpha();
+            let see = alpha < 255;
+            let dc = CreateCompatibleDC(wdc);
+            let (bmp, bits) = if see { crate::mac::dib(wdc, r.right, r.bottom) } else { (CreateCompatibleBitmap(wdc, r.right, r.bottom), null_mut()) };
             let screen_bmp = SelectObject(dc, bmp);
             fill(dc, r, pal().line, fly_px(12));
             let inner = RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 };
             fill(dc, inner, pal().bg, fly_px(12));
             crate::paint::atmosphere::paper(dc, inner, fly_px(12));
+            let mut background = Vec::new();
+            if see {
+                crate::paint::background(bits, r.right, r.bottom, &mut background);
+            }
             let over = over_idx();
             let cols = fly_cols(over.len());
             let f = hint_font(fly_px(12));
@@ -108,7 +115,12 @@ pub(crate) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             winrust_common::dwrite::draw_text(dc, tip, tr, pal().dim, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK);
             SelectObject(dc, of);
             DeleteObject(f);
-            BitBlt(wdc, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
+            if see {
+                crate::see::present(hwnd, dc, bits, &background, (r.right, r.bottom), alpha);
+            } else {
+                crate::see::opaque(hwnd);
+                BitBlt(wdc, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
+            }
             SelectObject(dc, screen_bmp);
             DeleteObject(bmp);
             DeleteDC(dc);
@@ -189,7 +201,7 @@ pub(crate) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
         WM_TIMER => {
             let (_, x, y) = TF_ANIM.get();
             let e = tf_progress(0);
-            SetLayeredWindowAttributes(hwnd, 0, crate::paint::atmosphere::fade(e), LWA_ALPHA);
+            crate::see::set_fade(hwnd, crate::paint::atmosphere::fade(e));
             SetWindowPos(hwnd, null_mut(), x, y + tf_slide(e), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             InvalidateRect(hwnd, null(), 0);
             if e >= 1.0 {

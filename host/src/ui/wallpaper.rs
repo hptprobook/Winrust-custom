@@ -13,7 +13,7 @@ pub struct Tile {
     pub windows: Background,
     pub winapril: Background,
     pub volume: u8,
-    pub transparency: u8,
+    pub transparency: Glass,
     pub pause: bool,
 }
 
@@ -106,6 +106,10 @@ pub(super) fn page(b: &mut Builder, v: &View) {
         b.label(LEFT, 190, BODY, Kind::Text, b.t("Chưa đọc được màn hình nào.", "No display reported yet."));
     }
 
+    if v.glass {
+        return glass(b, v, &tile);
+    }
+
     b.label(LEFT, 305, 350, Kind::Field, b.t("Chế độ", "Layout"));
     b.push(LEFT, 331, 350, 42, Kind::Dropdown, layout_name(wall.layout, s.language).into(), String::new(), Some(Cmd::LayoutMenu));
     b.label(638, 305, 350, Kind::Field, b.t("Lớp hình nền", "Wallpaper layer"));
@@ -131,8 +135,7 @@ pub(super) fn page(b: &mut Builder, v: &View) {
 
     let text = format!("{}: {}%", b.t("Âm lượng video", "Video volume"), tile.volume);
     b.push(LEFT, 528, 170, 62, Kind::Slider { value: tile.volume, max: 100 }, text, String::new(), Some(Cmd::Volume));
-    let text = format!("{}: {}%", b.t("Độ trong suốt", "Transparency"), tile.transparency);
-    b.push(453, 528, 170, 62, Kind::Slider { value: tile.transparency, max: MAX_TRANSPARENCY }, text, String::new(), Some(Cmd::Transparency));
+    b.push(453, 543, 170, 32, Kind::Link, b.t("Độ trong suốt ›", "Transparency ›"), String::new(), Some(Cmd::GlassView(true)));
     b.push(638, 544, 350, 32, Kind::Switch { on: tile.pause }, b.t("Tạm dừng video khi chơi game", "Pause video while gaming"), String::new(), Some(Cmd::Flip(Switch::PauseDisplay)));
     b.push(LEFT, 610, BODY, 1, Kind::Divider, String::new(), String::new(), None);
 
@@ -152,4 +155,36 @@ pub(super) fn page(b: &mut Builder, v: &View) {
     let chosen = picked.is_some();
     b.push(698, 641, 100, 41, Kind::Button { primary: false }, b.t("Hủy", "Cancel"), String::new(), chosen.then_some(Cmd::CancelPick));
     b.push(818, 641, 170, 41, Kind::Button { primary: true }, b.t("Áp dụng", "Apply"), String::new(), chosen.then_some(Cmd::ApplyPick));
+}
+
+/// The transparency part: the displays above choose whose values these are.
+fn glass(b: &mut Builder, v: &View, tile: &Tile) {
+    b.push(LEFT, 310, 450, 30, Kind::Heading, b.t("Độ trong suốt thanh và menu", "Bar and menu transparency"), String::new(), None);
+    b.push(848, 310, 140, 30, Kind::Link, b.t("‹ Hình nền", "‹ Wallpaper"), String::new(), Some(Cmd::GlassView(false)));
+    let own = v.wall.layout == Layout::Each && v.wall.monitors.len() > 1;
+    let whose = match own {
+        true => format!("{} {}", b.t("Đang chỉnh màn hình", "Changing display"), tile.number),
+        false => b.t("Dùng chung cho mọi màn hình", "Shared by all displays"),
+    };
+    b.label(LEFT, 344, BODY, Kind::Text, whose);
+    let names = [("Thanh tác vụ", "Taskbar"), ("Start và menu bật lên", "Start and flyouts"), ("Bảng điều khiển", "Control panel")];
+    for (i, (surface, (vi, en))) in SURFACES.into_iter().zip(names).enumerate() {
+        let value = tile.transparency.get(surface);
+        let text = format!("{}: {value}%", b.t(vi, en));
+        b.push(LEFT, 378 + i as i32 * 72, BODY, 62, Kind::Slider { value, max: MAX_TRANSPARENCY }, text, String::new(), Some(Cmd::Transparency(surface)));
+    }
+    if own {
+        b.button(LEFT, 598, 300, b.t("Áp dụng cho mọi màn hình", "Apply to all displays"), false, Cmd::TransparencyAll);
+    }
+    let note = if v.saver {
+        Some((Kind::Warning, b.t("Đang tiết kiệm pin: mọi nền tạm thời đặc.", "Battery saver is on: every background is solid for now.")))
+    } else if v.solid_when_maximized {
+        Some((Kind::Text, b.t("Khi có cửa sổ phóng to, thanh tác vụ đặc (tắt trong Cài đặt thanh).", "Under a maximized window the taskbar is solid (turn off in bar settings).")))
+    } else {
+        None
+    };
+    if let Some((kind, text)) = note {
+        b.label(LEFT, 652, BODY, kind, text);
+    }
+    b.label(LEFT, 680, BODY, Kind::Text, b.t("Chữ và biểu tượng luôn rõ. Thanh tác vụ và Start của Windows không đổi.", "Text and icons stay solid. Windows' own taskbar and Start are untouched."));
 }

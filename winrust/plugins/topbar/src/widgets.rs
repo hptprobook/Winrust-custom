@@ -53,6 +53,7 @@ fn file() -> Option<PathBuf> {
 }
 
 static OWN: Mutex<Vec<String>> = Mutex::new(Vec::new()); // the built-in ones, left of the mods'
+static HAS_DOWNLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // then the last of OWN
 static TIMES: Mutex<(u64, u64)> = Mutex::new((0, 0)); // (idle, total) processor time at the last look
 
 /// Percent busy between two (idle, total) readings.
@@ -161,6 +162,9 @@ fn own() -> (Vec<String>, bool) {
     if net_mode != 0 {
         v.push(net_text(net_mode));
     }
+    let download = crate::downloads::pill();
+    HAS_DOWNLOAD.store(download.is_some(), std::sync::atomic::Ordering::Relaxed);
+    v.extend(download);
     (v, changed)
 }
 
@@ -221,11 +225,15 @@ fn latched(all: &mut Latched, cell: i32, n: usize) -> &mut Vec<i32> {
 /// that gains or loses a digit (or a mod that rewrites its text) cannot resize anything on the bar.
 fn slots(dc: HDC, f: HFONT, t: &[String]) -> Vec<i32> {
     let cell = unsafe { text_size(dc, f, "0").0.max(1) };
+    let last_own = OWN.lock().unwrap().len().checked_sub(1);
+    let pill = last_own.filter(|_| HAS_DOWNLOAD.load(std::sync::atomic::Ordering::Relaxed));
     let mut all = SLOTS.lock().unwrap();
     let widths = latched(&mut all, cell, t.len());
     for (i, s) in t.iter().enumerate() {
         let sam = sample(s);
-        let want = if let Some(p) = winrust_common::mods::parts::decode(s) {
+        let want = if pill == Some(i) {
+            (unsafe { text_size(dc, f, crate::downloads::WIDEST).0 }) + 2 * sc(PAD)
+        } else if let Some(p) = winrust_common::mods::parts::decode(s) {
             (unsafe { draw::content_width(dc, f, &p) }) + 2 * sc(PAD)
         } else if sam.contains('\n') {
             sam.lines().map(|l| unsafe { text_size(dc, f, l).0 }).max().unwrap_or(0) + 2 * sc(PAD)
@@ -251,6 +259,24 @@ pub(crate) fn width() -> i32 {
         DeleteDC(dc);
         w + meter_width()
     }
+}
+
+/// Where the download pill is, from the widgets' left edge: (start, width).
+pub(crate) fn download_span() -> Option<(i32, i32)> {
+    if !HAS_DOWNLOAD.load(std::sync::atomic::Ordering::Relaxed) || vert() || second::hides().widgets {
+        return None;
+    }
+    let at = OWN.lock().unwrap().len().checked_sub(1)?;
+    let t = texts();
+    let widths = unsafe {
+        let [_, f_small, _, _] = bar_fonts();
+        let dc = CreateCompatibleDC(null_mut());
+        let widths = slots(dc, f_small, &t);
+        DeleteDC(dc);
+        widths
+    };
+    let start = meter_width() + sc(GAP) + widths.get(..at)?.iter().map(|w| w + sc(GAP)).sum::<i32>();
+    Some((start, *widths.get(at)?))
 }
 
 pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32, alpha: u8) {

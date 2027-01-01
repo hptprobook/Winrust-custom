@@ -8,7 +8,7 @@ use windows::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
         Media::Audio::{
             AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-            IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eAll, eCapture, eCommunications, eConsole, eMultimedia, eRender,
+            IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eAll, eCapture, eConsole, eMultimedia, eRender,
         },
         System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ},
     },
@@ -195,11 +195,18 @@ unsafe trait IPolicyConfig: windows::core::IUnknown {
 
 const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
-/// Makes `id` (from `devices`) the default for every role (apps, media, calls).
+/// Makes `id` (from `devices`) the default for apps and media only. Preserve the communications role.
 pub fn set_default(id: &str) -> bool {
     unsafe {
         let Ok(pc) = CoCreateInstance::<_, IPolicyConfig>(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) else { return false };
         let w: Vec<u16> = id.encode_utf16().chain([0]).collect();
-        [eConsole, eMultimedia, eCommunications].iter().all(|r| pc.SetDefaultEndpoint(PCWSTR(w.as_ptr()), r.0).is_ok())
+        let Some(en) = enumerator() else { return false };
+        let Ok(device) = en.GetDevice(PCWSTR(w.as_ptr())) else { return false };
+        let Ok(endpoint) = windows::core::Interface::cast::<windows::Win32::Media::Audio::IMMEndpoint>(&device) else { return false };
+        let Ok(flow) = endpoint.GetDataFlow() else { return false };
+        [eConsole, eMultimedia].iter().all(|r| {
+            pc.SetDefaultEndpoint(PCWSTR(w.as_ptr()), r.0).is_ok()
+                && en.GetDefaultAudioEndpoint(flow, *r).ok().and_then(|d| dev_id(&d)).as_deref() == Some(id)
+        })
     }
 }

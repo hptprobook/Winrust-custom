@@ -14,15 +14,11 @@ fn check(items: &[Item], width: i32, height: i32, what: &str) {
 }
 
 #[test]
-fn library_and_display_confirmation_states() {
-    use crate::{library::Action, profiles::Action as Display};
+fn library_states() {
+    use crate::library::Action;
     for language in [Lang::Vi, Lang::En] {
         let mut view=View::default();
         view.settings.language=language;
-        view.display.seconds=Some(15);
-        let items=page_items(&view,Page::Gaming);
-        check(&items,WIDTH,HEIGHT,"confirmation");
-        for a in [Display::Keep,Display::Undo] {assert!(items.iter().any(|i|i.cmd==Some(Cmd::Display(a))))}
         view.library.count=18;
         view.library.page=1;
         view.library.cards=(6..12).map(|i|(i,format!("D:/Ảnh/{i}.mp4"),false,true)).collect();
@@ -49,7 +45,6 @@ fn every_page_fits_in_both_languages() {
         view.settings.windows_background = Background::Live("b.mp4".into());
         view.problems = vec!["x".into(); 9];
         view.wall = Wall { monitors: (1..=4).map(|n| Tile { number: n, ..Tile::default() }).collect(), ..Wall::default() };
-        view.display.presets = Default::default();
         view.status = vec!["x".into(); 9];
         view.settings.pen_color = 0x123456;
         view.settings.save_folder = r"C:\a".into();
@@ -106,7 +101,7 @@ fn every_destination_is_a_full_sidebar_row() {
     assert_eq!(rows.len(), PAGES.len());
     for (page, ..) in PAGES {
         let row = rows.iter().find(|i| i.cmd == Some(Cmd::Go(page))).unwrap();
-        assert_eq!((row.rect.w, row.rect.h), (208, 40));
+        assert_eq!((row.rect.w, row.rect.h), (208, 37));
     }
 }
 
@@ -136,4 +131,19 @@ fn popups_lie_over_the_page_and_stay_inside_the_window() {
         let at = items.iter().position(|i| i.kind == Kind::Popup).unwrap();
         check(&items[at..], WIDTH, HEIGHT, "popup");
     }
+}
+
+#[test]
+fn tools_are_reachable_and_mic_is_opt_in() {
+    let mut v=View::default();
+    assert_eq!(v.settings.mic_key,"none");
+    for lang in [Lang::Vi,Lang::En] {
+        v.settings.language=lang;
+        assert!(page_items(&v,Page::Shortcuts).iter().any(|i|i.cmd==Some(Cmd::EditKey(5))));
+        assert!(page_items(&v,Page::Components).iter().any(|i|i.cmd==Some(Cmd::Tools)));
+    }
+    v.settings.mic_key="Ctrl+Alt+M".into();
+    assert_eq!(Settings::parse(&v.settings.text()).mic_key,"Ctrl+Alt+M");
+    let keys=["PrintScreen","Ctrl+PrintScreen","none","Ctrl+Shift+D","Alt+Shift+V","none"];
+    assert!(crate::hotkey::check(5,"Ctrl+Shift+D",&keys,None).is_err());
 }

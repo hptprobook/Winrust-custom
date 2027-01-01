@@ -201,8 +201,8 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 bolt(dc, RECT { left: right, top: y, right: tb.left + slot.pct, bottom: y + st.wifi.1 });
             }
             SelectObject(dc, f_small);
-            let color = battery_color(d.pct.into(), d.charging, false, ink);
-            text(dc, &format!("{}%", d.pct), RECT { left: tb.left + slot.pct, top, right: tb.right + sc(40), bottom: bot }, color, DT_LEFT | DT_NOCLIP);
+            let color = d.color(ink, pal().dim);
+            text(dc, &d.level(), RECT { left: tb.left + slot.pct, top, right: tb.right + sc(40), bottom: bot }, color, DT_LEFT | DT_NOCLIP);
         }
     }
     // the bell: lit in the accent with their number when notifications wait

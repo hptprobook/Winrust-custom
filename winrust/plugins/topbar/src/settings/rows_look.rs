@@ -59,7 +59,9 @@ pub(super) unsafe fn theme_rows() -> Vec<Row> {
     v.push(head(t!("Прозрачность", "Transparency", vi: "Độ trong suốt", ar: "الشفافية", ja: "透明度", pt: "Transparência", zh: "透明度", es: "Transparencia", de: "Transparenz", fr: "Transparence", tr: "Saydamlık", tw: "透明度", ko: "투명도", uk: "Прозорість", pl: "Przezroczystość")));
     let opts: Vec<_> = st::OPACITIES.into_iter().map(|v| (v, pct(v))).collect();
     v.push(choice(t!("Непрозрачность панели", "Bar opacity", vi: "Độ đục của thanh", ar: "عتامة الشريط", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", es: "Opacidad de la barra", de: "Deckkraft der Leiste", fr: "Opacité de la barre", tr: "Çubuk opaklığı", tw: "工作列不透明度", ko: "작업 표시줄 불투명도", uk: "Непрозорість панелі", pl: "Krycie paska"), &opts, st::bar_opacity(), |v| {
-        st::set_bar_opacity(v);
+        if !crate::host_opacity(v) {
+            st::set_bar_opacity(v);
+        }
         relook(false);
     }));
     v.push(toggle(st::click_through_label(), opt(Opt::ClickThroughGaps) != 0, || {

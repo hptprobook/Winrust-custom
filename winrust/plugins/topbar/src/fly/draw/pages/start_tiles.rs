@@ -3,6 +3,10 @@
 use super::*;
 
 pub(in crate::fly::draw) unsafe fn cached_icon(wpath: &[u16], px: i32) -> HICON {
+    if winrust_common::icon_theme::enabled() {
+        let path = String::from_utf16_lossy(wpath);
+        if let Some(ic) = winrust_common::icon_theme::icon(path.trim_end_matches(char::from(0)), "", px) { return ic; }
+    }
     let load_px = px.max(sc(48));
     ICONS.with_borrow_mut(|m| {
         if let Some(&ic) = m.get(wpath) {

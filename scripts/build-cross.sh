@@ -37,6 +37,9 @@ cmake --build "$build/flameshot"
 rm -rf "$dist"
 mkdir -p "$dist"/{shell,engine,licenses} "$dist"/capture/{translations,platforms,styles,iconengines,imageformats}
 cp "$build/host/$triple/release/WinApril.exe" "$dist/"
+cp "$build/host/$triple/release/WinAprilNative.exe" "$dist/"
+cp "$root/browser/DEPENDENCIES.txt" "$dist/licenses/WinApril-dependencies.txt"
+cp -R "$root/browser/extension" "$root/browser/native.json" "$root/browser/ODM-LICENSE.txt" "$dist/"
 cp "$build/winrust/$triple/release/"{topbar,rust-explorer}.exe "$dist/shell/"
 cp "$build/engine/$triple/release/frame-tools.exe" "$dist/engine/"
 cp "$LIBMPV_DLL" "$dist/engine/libmpv-2.dll"
@@ -53,6 +56,8 @@ cp "$LLVM_MINGW/x86_64-w64-mingw32/bin/"{libc++,libunwind}.dll "$dist/capture/"
 cp "$build/flameshot/src/"Internationalization_{vi,en}.qm "$dist/capture/translations/"
 
 cp "$root/LICENSE" "$root/NOTICE.md" "$dist/"
+cp "$root/rid/LICENSE" "$dist/licenses/RID-MIT.txt"
+cp "$root/host/assets/tools/LICENSE.txt" "$dist/licenses/Fluent-System-Icons-MIT.txt"
 cp "$root/winrust/LICENSE-MIT" "$dist/licenses/WinRust-MIT.txt"
 cp "$root/winrust/LICENSE-APACHE" "$dist/licenses/WinRust-Apache-2.0.txt"
 cp "$root/engine/THIRD_PARTY_NOTICES.txt" "$dist/licenses/frame-rust-THIRD_PARTY_NOTICES.txt"
@@ -65,7 +70,7 @@ python3 "$root/scripts/release-notices.py" "$dist/licenses"
 revision=${SOURCE_REVISION:-$(git -C "$root" rev-parse HEAD)}
 [[ $revision =~ ^[0-9a-f]{40}$ ]]
 cat > "$dist/licenses/SOURCES.txt" <<EOF
-WinApril 0.2.2 source and build instructions
+WinApril 0.6.0 source and build instructions
 https://github.com/hptprobook/Winrust-custom/tree/$revision
 https://github.com/hptprobook/Winrust-custom/archive/$revision.zip
 See BUILD.md, scripts/build-cross.sh and installer/build-installer.sh.

@@ -1,6 +1,6 @@
 //! The library owns references only. Drafts and target choices are never serialized here.
 use crate::{
-    profiles::write,
+    files::write,
     settings::{Background, Settings},
     ui::Target,
 };

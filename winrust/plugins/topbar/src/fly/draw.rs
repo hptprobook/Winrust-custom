@@ -112,29 +112,38 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
     if k == Kind::Start { icons_new_paint(); }
     // Keep the many antialiased GDI+ writes in a CPU-accessible DIB.
     let glass = fly_glass(k);
-    let needs_dib = matches!(k, Kind::Start | Kind::Menu | Kind::Quick | Kind::Volume | Kind::Mixer | Kind::Brightness) || glass;
+    // see-through: the background alone fades, so the frame is composed like the bar's
+    let alpha = if glass || menus::desktop::current(k).is_some() { 255 } else { crate::see::alpha() };
+    let see = alpha < 255;
+    let needs_dib = matches!(k, Kind::Start | Kind::Menu | Kind::Quick | Kind::Volume | Kind::Mixer | Kind::Brightness) || glass || see;
     let mut canvas = CANVAS.take();
     if !canvas.resize(wdc, cr.right, cr.bottom, needs_dib) { EndPaint(hw, &ps); return; }
     let (dc, bits) = (canvas.dc, canvas.bits);
     let clean = SaveDC(dc); // a painter may leave a clip or colours behind
-    if k == Kind::Start && !glass {
+    if k == Kind::Start && !glass && !see {
         // only what is out of date is drawn: under a moving pointer, a few rows (glass is presented as a whole)
         IntersectClipRect(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
     }
     PatBlt(dc, 0, 0, cr.right, cr.bottom, BLACKNESS); // the smooth corners blend with what is under them
     let _frame = (glass || matches!(k, Kind::Quick | Kind::Volume)).then(|| crate::liquid::frame(dc, bits, cr.right, cr.bottom));
+    let mut background = Vec::new();
     if let Some(look) = menus::desktop::current(k) {
         look.paint(&mut canvas, cr);
     } else {
-        paint_panel(hw, k, &mut canvas, cr, glass);
+        paint_panel(hw, k, &mut canvas, cr, glass, see.then_some(&mut background));
     }
     panel_keys::ring(dc, k);
     if glass {
         crate::liquid::present(hw, dc, bits, cr.right, cr.bottom);
+        RestoreDC(dc, clean);
+    } else if see {
+        RestoreDC(dc, clean);
+        crate::see::present(hw, dc, bits, &background, (cr.right, cr.bottom), alpha);
     } else {
+        crate::see::opaque(hw);
         BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+        RestoreDC(dc, clean);
     }
-    RestoreDC(dc, clean);
     CANVAS.set(canvas);
     if wants_frame() {
         winrust_common::frames::next(hw, 2); // next animation frame
@@ -144,7 +153,7 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
     EndPaint(hw, &ps);
 }
 
-unsafe fn paint_panel(hw: HWND, k: Kind, canvas: &mut crate::surface::Surface, cr: RECT, glass: bool) {
+unsafe fn paint_panel(hw: HWND, k: Kind, canvas: &mut crate::surface::Surface, cr: RECT, glass: bool, background: Option<&mut Vec<u32>>) {
     let (dc, bits) = (canvas.dc, canvas.bits);
     let win7_start = k == Kind::Start && crate::start_win7();
     let _pb = crate::liquid::Span::new("  p-base");
@@ -155,6 +164,9 @@ unsafe fn paint_panel(hw: HWND, k: Kind, canvas: &mut crate::surface::Surface, c
         fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, d);
         fill(dc, inset(cr, 1), pal().bg, d);
         crate::paint::atmosphere::flyout_background(dc, inset(cr, 1), win7_start);
+        if let Some(out) = background {
+            crate::paint::background(bits, cr.right, cr.bottom, out);
+        }
     }
     drop(_pb);
     let _pc = crate::liquid::Span::new("  p-content");

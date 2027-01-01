@@ -73,13 +73,17 @@ pub(super) unsafe fn tip_text(h: i32) -> String {
             Link::Offline => t!("Нет подключения к сети", "Not connected", vi: "Chưa kết nối", ar: "غير متصل", ja: "未接続", pt: "Não conectado", zh: "未连接", es: "No conectado", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線", uk: "Немає підключення до мережі", pl: "Nie połączono").into(),
         },
         CPU_METER => widgets::cpu_tip(),
+        DL_PILL => crate::downloads::tip(),
         VOL_I => vol_tip(),
         DEV_I => {
             let mut s = String::new();
             for d in crate::devbat::list() {
                 use std::fmt::Write;
                 if !s.is_empty() { s.push_str("  ·  "); }
-                let _ = write!(s, "{} {}%", d.name, d.pct);
+                let _ = write!(s, "{} {}", d.name, d.level());
+                if !d.fresh && d.pct.is_some() {
+                    let _ = write!(s, " ({})", d.at);
+                }
                 if d.charging {
                     s.push_str(" · ");
                     s.push_str(t!("Заряжается", "Charging", vi: "Đang sạc", ar: "جارٍ الشحن", ja: "充電中", pt: "Carregando", zh: "正在充电", cs: "Nabíjení", es: "Cargando", de: "Wird geladen", fr: "En charge", tr: "Şarj oluyor", tw: "充電中", ko: "충전 중", uk: "Заряджається", pl: "Ładowanie"));

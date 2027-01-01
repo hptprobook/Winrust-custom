@@ -36,6 +36,7 @@ pub(crate) const POW_R: i32 = -15; // Restart button next to the clock (#173)
 pub(crate) const POW_S: i32 = -16; // Shut down button
 pub(crate) const POW_H: i32 = -19; // Hibernate button, next to them where the PC can hibernate
 pub(crate) const CPU_METER: i32 = -18;
+pub(crate) const DL_PILL: i32 = -43; // WinApril's downloads among the widgets
 pub(crate) const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
 pub(crate) const DEV_I: i32 = -31; // the connected devices' batteries, at the end of the system pill
 pub(crate) const BELL: i32 = -30; // the macOS style's notification bell, left of the clock (clear of WinRust's own ids, which grow downwards)
@@ -97,6 +98,22 @@ pub(crate) fn host_capture(wp: usize) {
             PostMessageW(host, WM_APP + 40, wp, 0);
         }
     }
+}
+/// Under WinApril the host owns the taskbar's transparency: tells it what was chosen on the bar (`opacity` percent),
+/// for the display under the pointer. False when the bar runs on its own.
+pub(crate) fn host_opacity(opacity: u8) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+    if winrust_common::style::winapril::current().is_none() {
+        return false;
+    }
+    let class: Vec<u16> = "WinAprilHost\0".encode_utf16().collect();
+    unsafe {
+        let host = FindWindowW(class.as_ptr(), std::ptr::null());
+        if !host.is_null() {
+            PostMessageW(host, WM_APP + 43, usize::from(100 - opacity.min(100)), 0);
+        }
+    }
+    true
 }
 pub(crate) static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
 pub(crate) static RTASKMGR_INSTALLED: AtomicBool = AtomicBool::new(false); // refreshed off the keyboard hook thread (#4474)

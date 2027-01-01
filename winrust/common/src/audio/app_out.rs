@@ -41,13 +41,20 @@ fn short_id(long: &str) -> Option<&str> {
 }
 
 /// The device chosen for this process's program; None: it follows the default one.
-pub fn chosen(pid: u32) -> Option<String> {
+pub fn chosen(pid: u32) -> Option<String> { query(pid).flatten() }
+
+/// Outer None means that this build cannot report routing. Never display it as "default".
+pub fn query(pid: u32) -> Option<Option<String>> {
+    query_role(pid, eMultimedia.0)
+}
+
+fn query_role(pid: u32, role: i32) -> Option<Option<String>> {
     let p = policy()?;
     let mut raw = std::ptr::null_mut();
-    let got = unsafe { method::<Get>(&p, GET)(p.as_raw(), pid, eRender.0, eMultimedia.0, &mut raw) };
+    let got = unsafe { method::<Get>(&p, GET)(p.as_raw(), pid, eRender.0, role, &mut raw) };
     got.ok().ok()?;
     let id: HSTRING = unsafe { transmute(raw) }; // ours to free once the call worked; null is the empty string
-    short_id(&id.to_string()).map(str::to_string)
+    if id.is_empty() { Some(None) } else { short_id(&id.to_string()).map(|s| Some(s.to_owned())) }
 }
 
 /// Persist a playback override for this program, or follow the system default with None.
@@ -57,6 +64,7 @@ pub fn set(pid: u32, id: Option<&str>) -> bool {
     let dev = id.map(|id| HSTRING::from(long_id(id))).unwrap_or_default();
     // the string is only lent for the calls
     [eConsole, eMultimedia].iter().all(|role| unsafe { method::<Set>(&p, SET)(p.as_raw(), pid, eRender.0, role.0, transmute_copy(&dev)).is_ok() })
+        && [eConsole, eMultimedia].iter().all(|role| query_role(pid, role.0).as_ref().map(|s| s.as_deref()) == Some(id))
 }
 
 #[cfg(test)]

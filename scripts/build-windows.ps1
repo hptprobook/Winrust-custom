@@ -39,6 +39,9 @@ foreach ($d in "shell", "engine", "capture\translations", "licenses") {
     New-Item -ItemType Directory -Force -Path (Join-Path $dist $d) | Out-Null
 }
 Copy-Item "$build\host\$triple\release\WinApril.exe" $dist
+Copy-Item "$build\host\$triple\release\WinAprilNative.exe" $dist
+Copy-Item "$root\browser\DEPENDENCIES.txt" "$dist\licenses\WinApril-dependencies.txt"
+Copy-Item "$root\browser\extension", "$root\browser\native.json", "$root\browser\ODM-LICENSE.txt" $dist -Recurse -Force
 Copy-Item "$build\winrust\$triple\release\topbar.exe", "$build\winrust\$triple\release\rust-explorer.exe" "$dist\shell"
 Copy-Item "$build\engine\$triple\release\frame-tools.exe" "$dist\engine"
 Copy-Item $LibMpvDll "$dist\engine\libmpv-2.dll"
@@ -61,6 +64,8 @@ foreach ($lang in "vi", "en") {
 }
 
 Copy-Item "$root\LICENSE", "$root\NOTICE.md" $dist
+Copy-Item "$root\rid\LICENSE" "$dist\licenses\RID-MIT.txt"
+Copy-Item "$root\host\assets\tools\LICENSE.txt" "$dist\licenses\Fluent-System-Icons-MIT.txt"
 Copy-Item "$root\winrust\LICENSE-MIT" "$dist\licenses\WinRust-MIT.txt"
 Copy-Item "$root\winrust\LICENSE-APACHE" "$dist\licenses\WinRust-Apache-2.0.txt"
 Copy-Item "$root\engine\THIRD_PARTY_NOTICES.txt" "$dist\licenses\frame-rust-THIRD_PARTY_NOTICES.txt"

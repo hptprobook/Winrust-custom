@@ -6,20 +6,22 @@ use crate::{
 };
 
 /// Words found on each page besides its name, both languages.
-const WORDS: [(Page, &str); 13] = [
+const WORDS: [(Page, &str); 15] = [
     (Page::Overview, "xem desktop show desktop"),
     (Page::Wallpaper, "hình nền màn hình video âm lượng trong suốt đồng bộ trải dài nhận diện wallpaper display volume transparency span identify"),
-    (Page::Gaming, "độ phân giải tần số quét cấu hình valorant kéo giãn resolution refresh rate profile stretch gpu"),
     (Page::Library, "thêm ảnh video thư viện add picture library"),
     (Page::Capture, "chụp vùng toàn màn hình bút màu độ dày thư mục lưu capture pen color thickness save folder"),
     (Page::Shortcuts, "phím tắt hotkey keyboard shortcut"),
     (Page::Performance, "pin tiết kiệm toàn màn hình tạm dừng battery saver full screen pause"),
     (Page::Taskbar, "thanh tác vụ start nổi căn trái taskbar floating aligned left"),
-    (Page::Components, "biểu tượng khởi động cùng windows icons autostart restart settings file"),
+    (Page::Components, "biểu tượng khởi động cùng windows icons autostart restart settings file quản lý gỡ ứng dụng apps uninstall"),
     (Page::Explorer, "quản lý tệp file manager"),
     (Page::Recovery, "khôi phục trở về windows restore recovery"),
     (Page::Toolbar, "nút công cụ chụp toolbar buttons tools"),
     (Page::Update, "cập nhật phiên bản update version"),
+    (Page::Devices, "pin thiết bị không dây chuột bàn phím tai nghe tay cầm wireless device battery mouse keyboard headset"),
+    (Page::Downloads, "tải xuống hàng đợi video lịch sử downloads queue history bandwidth"),
+    (Page::Clipboard, "lịch sử sao chép dán ghim ứng dụng loại trừ clipboard history copy paste pin exclude win+v"),
 ];
 
 /// Lower case without Vietnamese marks.
@@ -68,7 +70,6 @@ mod tests {
     #[test]
     fn finds_pages_without_marks_and_by_setting_name() {
         assert_eq!(find(Lang::Vi, "hinh nen")[0], (Page::Wallpaper, "Hình nền"));
-        assert_eq!(find(Lang::Vi, "do phan giai")[0].0, Page::Gaming);
         assert_eq!(find(Lang::En, "volume")[0], (Page::Wallpaper, "Wallpaper"));
         assert!(find(Lang::Vi, "").is_empty() && find(Lang::Vi, "zzz").is_empty());
     }

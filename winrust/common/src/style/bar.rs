@@ -200,9 +200,11 @@ pub fn bar_opacity() -> u8 {
 }
 
 /// What decides the opacity on any display: for change detection, which has no window.
-pub fn bar_opacity_key() -> (u8, &'static [(&'static str, u8)]) {
-    super::winapril::current().map_or_else(|| (bar_opacity(), &[][..]), |d| (d.alpha, d.see))
+pub fn bar_opacity_key() -> OpacityKey {
+    super::winapril::current().map_or_else(|| (bar_opacity(), 100, &[][..], &[][..]), |d| (d.alpha, d.start, d.see, d.see_start))
 }
+
+pub type OpacityKey = (u8, u8, &'static [(&'static str, u8)], &'static [(&'static str, u8)]);
 
 pub fn try_set_bar_opacity(v: u8) -> io::Result<()> {
     let v = v.min(100);

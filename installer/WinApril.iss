@@ -1,7 +1,7 @@
 ; WinApril installer (Inno Setup 6.7.4). Packs a finished dist folder; it does not build.
 ; Windows:  ISCC.exe /DPayload=C:\path\WinApril installer\WinApril.iss
 ; Linux:    installer/build-installer.sh <portable.zip>
-#define AppVersion "0.2.2"
+#define AppVersion "0.6.0"
 #ifndef Payload
   #define Payload "..\dist\WinApril"
 #endif
@@ -42,13 +42,21 @@ en.AutostartTask=Start WinApril with Windows
 vi.StillRunning=Không đóng được WinApril đang chạy. Hãy chọn Thoát ở biểu tượng khay hệ thống (hoặc chạy WinApril.exe --restore) rồi thử lại.
 en.StillRunning=WinApril is still running and could not be closed. Choose Exit from its tray icon (or run WinApril.exe --restore), then try again.
 
+vi.Bridge=Cho phép tiện ích WinApril gửi liên kết từ Chrome và Edge
+en.Bridge=Allow the WinApril extension to queue links from Chrome and Edge
+
 [Tasks]
+Name: "bridge"; Description: "{cm:Bridge}"; Flags: unchecked
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 ; offered only before the app has settings: later, its own switch decides
 Name: "autostart"; Description: "{cm:AutostartTask}"; Flags: unchecked; Check: FreshSettings
 
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Registry]
+Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\org.winapril.downloads"; ValueType: string; ValueName: ""; ValueData: "{app}\native.json"; Flags: uninsdeletekey; Tasks: bridge
+Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\org.winapril.downloads"; ValueType: string; ValueName: ""; ValueData: "{app}\native.json"; Flags: uninsdeletekey; Tasks: bridge
 
 [Icons]
 Name: "{group}\WinApril"; Filename: "{app}\WinApril.exe"
@@ -150,7 +158,7 @@ begin
         Name := Lowercase(ExtractFileName(Path));
         if (Pos(Root, Lowercase(Path)) = 1) and
           ((Name = 'winapril.exe') or (Name = 'topbar.exe') or (Name = 'rust-explorer.exe') or
-           (Name = 'frame-tools.exe') or (Name = 'flameshot.exe')) then
+           (Name = 'frame-tools.exe') or (Name = 'flameshot.exe') or (Name = 'winaprilnative.exe')) then
         begin
           Log('WinApril: ending ' + Path);
           Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /PID ' + IntToStr(Item.ProcessId), '',

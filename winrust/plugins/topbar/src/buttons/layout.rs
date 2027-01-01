@@ -241,6 +241,9 @@ pub(crate) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         return system_hit(d);
     }
     if x >= l.wid.0 {
+        if widgets::download_span().is_some_and(|(at, w)| (at..at + w).contains(&(x - l.wid.0))) {
+            return DL_PILL;
+        }
         return if x < l.wid.0 + widgets::meter_width() { CPU_METER } else { NONE };
     }
     if x >= l.apps.0 {

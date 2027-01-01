@@ -1,8 +1,10 @@
 //! The running state: what is on, what crashed, and how Windows gets back to normal.
 
 use super::{
-    desktop, display,
+    clipboard,
+    desktop,
     frames::Stream,
+    screens,
     sys::{self, Job},
     theme,
 };
@@ -10,7 +12,7 @@ use winapril::{
     capture::{self, Pen},
     displays::{self, Desktop, Displays, Monitor},
     original::Original,
-    profiles,
+    files,
     hotkey::{self, Conflict},
     plan::{EngineGate, Gate, Plan, Restarts, plan},
     settings::{Settings, Taskbar},
@@ -239,6 +241,7 @@ pub struct Suite {
     pub conflicts: Vec<String>,
     /// Why the key just pressed was not taken.
     pub key_notice: String,
+    pub battery: winapril::battery::Store,
 }
 
 impl Suite {
@@ -252,6 +255,7 @@ impl Suite {
             settings.pen_color = color.unwrap_or(settings.pen_color);
             settings.pen_thickness = thickness.unwrap_or(settings.pen_thickness);
         }
+        let said = std::fs::read_to_string(paths.data.join(super::NOTICES)).unwrap_or_default();
         let mut suite = Suite {
             paths,
             settings,
@@ -269,7 +273,9 @@ impl Suite {
             frames: Vec::new(),
             conflicts: Vec::new(),
             key_notice: String::new(),
+            battery: Default::default(),
         };
+        suite.battery.load_said(&said);
         // 0.2.0 kept a sign-in client ID: writing the file again drops it and keeps every choice
         if text.as_deref().is_none_or(|t| t.contains("github_client_id=")) {
             suite.save();
@@ -294,14 +300,14 @@ impl Suite {
     }
 
     pub fn save_displays(&self) {
-        if let Err(e) = profiles::write(&self.paths.data.join(displays::FILE), &self.displays) {
+        if let Err(e) = files::write(&self.paths.data.join(displays::FILE), &self.displays) {
             log_line(&self.paths.data.join("engine.log"), &format!("per-display choices not saved: {e}"));
         }
     }
 
     /// An empty answer (a mode change in progress) keeps the displays already known.
     pub fn refresh_monitors(&mut self) {
-        let found = displays::monitors(&display::screens());
+        let found = displays::monitors(&screens::list());
         if !found.is_empty() {
             self.monitors = found;
         }
@@ -374,6 +380,11 @@ impl Suite {
         let told = self.register_hotkeys(hwnd);
         let mut problems = self.supervise();
         problems.extend(told);
+        if clipboard::apply(&self.settings, hwnd) {
+            self.settings.clipboard_imported = true;
+            self.save();
+        }
+        problems.extend(clipboard::news());
         if !published {
             problems.push(self.settings.language.pick("Không ghi được tệp màu chủ đề", "Cannot write the theme file").into());
         }
@@ -391,7 +402,16 @@ impl Suite {
 
     fn keys(&self) -> [&str; 6] {
         let s = &self.settings;
-        [&s.capture_key, &s.screen_key, &s.pause_key, &s.panel_key,&s.gaming_key,&s.restore_key]
+        [&s.capture_key, &s.screen_key, &s.pause_key, &s.panel_key, &s.clipboard_key, &s.mic_key]
+    }
+
+    /// The keys to take from Windows: the clipboard's only while its history is on.
+    fn wanted_keys(&self) -> [&str; 6] {
+        let mut keys = self.keys();
+        if !self.settings.clipboard {
+            keys[4] = "none";
+        }
+        keys
     }
 
     pub fn unregister_hotkeys(hwnd: HWND) {
@@ -434,14 +454,14 @@ impl Suite {
             unsafe { UnregisterHotKey(hwnd, id) };
         }
         let s = &mut self.settings;
-        if let Some(slot) = [&mut s.capture_key, &mut s.screen_key, &mut s.pause_key, &mut s.panel_key,&mut s.gaming_key,&mut s.restore_key].into_iter().nth(index) {
+        if let Some(slot) = [&mut s.capture_key, &mut s.screen_key, &mut s.pause_key, &mut s.panel_key, &mut s.clipboard_key, &mut s.mic_key].into_iter().nth(index) {
             *slot = text.into();
         }
         Ok(())
     }
 
     pub fn register_hotkeys(&mut self, hwnd: HWND) -> Vec<String> {
-        let (keys, conflicts) = hotkey::resolve(self.keys(), self.winrust_shortcuts().as_deref());
+        let (keys, conflicts) = hotkey::resolve(self.wanted_keys(), self.winrust_shortcuts().as_deref());
         let mut told: Vec<String> = conflicts.into_iter().map(|c| self.explain(c)).collect();
         Self::unregister_hotkeys(hwnd);
         for (i, key) in keys.iter().enumerate() {
@@ -536,7 +556,7 @@ impl Suite {
             Err(_) => {
                 let original = desktop::capture();
                 // without the way back, nothing is changed
-                if profiles::write(&backup, &original).is_err() {
+                if files::write(&backup, &original).is_err() {
                     return log_line(&self.paths.data.join("engine.log"), "wallpaper not changed: the previous one cannot be saved");
                 }
                 original
@@ -642,6 +662,7 @@ impl Suite {
     }
 
     pub fn shutdown(&mut self) {
+        clipboard::shutdown();
         self.frames.clear();
         self.engines.iter_mut().for_each(|e| e.part.stop());
         self.desktop.stop();

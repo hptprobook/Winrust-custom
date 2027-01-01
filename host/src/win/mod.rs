@@ -1,6 +1,10 @@
 //! The host window: tray icon, shortcuts, timer, and what the WinApril windows ask for.
+mod battery;
+pub(crate) mod apps;
+mod clipboard;
+mod tools;
 mod desktop;
-mod display;
+mod downloads;
 mod identify;
 mod library;
 
@@ -8,8 +12,8 @@ mod frames;
 mod http;
 mod paint;
 mod panel;
+mod screens;
 mod suite;
-mod switch;
 mod sys;
 mod theme;
 mod update;
@@ -19,13 +23,15 @@ use winapril::{
     hotkey::Press,
     settings::{Background, Settings, Taskbar},
     text::Lang,
+    theme::Surface,
     ui::{Cmd, Page, Switch, Target, View, Wall},
 };
 use std::{cell::Cell, cell::RefCell, process::Command, ptr::null_mut};
 use suite::{Paths, State, Suite};
 use sys::wide;
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint},
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
@@ -38,6 +44,14 @@ const CAPTURE: u32 = WM_APP + 40;
 const SHOW: u32 = WM_APP + 41;
 /// An update job has news.
 const UPDATE: u32 = WM_APP + 42;
+/// The taskbar's transparency (`wp`, percent) was chosen on the bar itself.
+const BAR_TRANSPARENCY: u32 = WM_APP + 43;
+/// The battery reader has a new look.
+const BATTERY: u32 = WM_APP + 44;
+/// The battery levels already announced, in the data folder.
+const NOTICES: &str = "battery-notices.txt";
+/// From the WinRust taskbar: wp 0 opens Downloads, wp 1 pauses or resumes the job in lp.
+const BAR_DOWNLOAD: u32 = WM_APP + 46;
 const BALLOON_CLICK: u32 = WM_USER + 5;
 
 thread_local! {
@@ -46,6 +60,8 @@ thread_local! {
     static HOST: Cell<isize> = const { Cell::new(0) };
     /// The last balloon was about an update: clicking it opens that page.
     static UPDATE_BALLOON: Cell<bool> = const { Cell::new(false) };
+    /// The tray icon's tooltip: the name and the battery of each shown device.
+    static TIP: RefCell<String> = RefCell::new("WinApril".into());
 }
 
 /// Runs `f` unless the suite is busy further up the stack (a modal loop re-entered us).
@@ -65,9 +81,6 @@ fn quit_old_name() {
 
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|x| x == "--display-guard") {
-        return display::guard(&args);
-    }
     if args.first().map(String::as_str) != Some("--guard") {
         quit_old_name();
     }
@@ -93,7 +106,7 @@ pub fn run() {
         // the way out when something is stuck: end the host, then give Windows back
         Some("--restore") => {
             sys::kill_window_owner(sys::find_window(CLASS, None));
-            let _ = display::restore();
+            screens::recover_old_switch();
             suite::restore_shell(&paths);
             suite::restore_wallpaper(&paths);
             return;
@@ -113,9 +126,8 @@ pub fn run() {
             return;
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // left over from a host and guard that both died
-        let _ = display::restore();
-        display::init();
+        // a temporary resolution an older version did not put back
+        screens::recover_old_switch();
         if paths.shell_marker().exists() {
             suite::restore_shell(&paths);
         }
@@ -133,6 +145,8 @@ pub fn run() {
         let first = !paths.settings().exists();
         update::start(&paths.data, hwnd, UPDATE);
         SUITE.set(Some(Suite::new(paths)));
+        battery::start(hwnd, BATTERY);
+        winapril::downloads::start();
         with(|s|library::init(&s.settings));
         tray(hwnd, NIM_ADD, None);
         let problems = with(|s| s.apply(hwnd)).unwrap_or_default();
@@ -159,7 +173,12 @@ unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, balloon: Option<&str>) {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = TRAY;
         data.hIcon = sys::app_icon(SM_CXSMICON);
-        fill(&mut data.szTip, "WinApril");
+        let downloads = winapril::downloads::view();
+        if downloads.queue.jobs.iter().any(|j| j.status == winapril::downloads::Status::Running) {
+            fill(&mut data.szTip, &format!("WinApril  {}", winapril::ui::download_summary(&downloads, Lang::En)));
+        } else {
+            TIP.with_borrow(|tip| fill(&mut data.szTip, tip));
+        }
         if let Some(text) = balloon {
             data.uFlags |= NIF_INFO;
             fill(&mut data.szInfoTitle, "WinApril");
@@ -219,13 +238,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         match message {
             WM_HOTKEY => match wp {
                 1 | 2 => capture(hwnd, wp == 2),
-                5=>command(Cmd::Display(winapril::profiles::Action::Apply),None),
-                6=>command(Cmd::Display(winapril::profiles::Action::Undo),None),
                 3 => command(Cmd::Pause(Target::Windows), None),
+                5 => command(Cmd::ClipboardOpen, None),
+                6 => tools::microphone(hwnd),
                 _ => open_panel(None),
             },
             SHOW => open_panel(None),
             CAPTURE => capture(hwnd, wp == 1),
+            BAR_TRANSPARENCY => bar_transparency(wp.min(100) as u8),
+            BATTERY => battery_news(hwnd),
+            clipboard::CHANGED => {
+                clipboard::popup::refresh();
+                if let Some(problem) = clipboard::news() {
+                    report(hwnd, &[problem]);
+                }
+            }
+            WM_DEVICECHANGE => {
+                battery::wake();
+                return DefWindowProcW(hwnd, message, wp, lp);
+            }
             TRAY => match lp as u32 {
                 WM_LBUTTONUP => capture(hwnd, false),
                 BALLOON_CLICK if UPDATE_BALLOON.get() => open_panel(Some(Page::Update)),
@@ -238,12 +269,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             },
             UPDATE => update_news(hwnd),
             WM_DISPLAYCHANGE => {
-                display::rescan();
                 with(|s| s.refresh_monitors());
                 refresh();
             }
+            BAR_DOWNLOAD => match wp {
+                0 => command(Cmd::OpenDownloads, None),
+                1 => command(Cmd::Downloads(winapril::downloads::Action::Toggle(lp as u64)), None),
+                _ => {}
+            },
             WM_TIMER => {
-                if let Some(l)=with(|s|s.settings.language){display::tick(l)}
+                if winapril::downloads::tick() {
+                    tray(hwnd, NIM_MODIFY, None);
+                    refresh();
+                }
+                clipboard::tick();
                 if update::owed() {
                     check_updates();
                 }
@@ -289,6 +328,63 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     }
 }
 
+/// Applies to the display under the pointer, where the bar's menu or settings were used.
+fn bar_transparency(value: u8) {
+    let device = unsafe {
+        let mut at = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut at);
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTOPRIMARY), (&raw mut info).cast()) == 0 {
+            return;
+        }
+        let length = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+        String::from_utf16_lossy(&info.szDevice[..length])
+    };
+    change_displays(|s| {
+        let key = s.monitors.iter().find(|m| m.device == device).map_or_else(|| s.selected.clone(), |m| m.key.clone());
+        s.displays.set_transparency(&mut s.settings, &s.monitors, &key, Surface::Taskbar, value);
+    });
+}
+
+fn battery_news(hwnd: HWND) {
+    let Some(readings) = battery::take() else { return };
+    let (now, at) = battery::now();
+    let Some((notices, lang)) = with(|s| {
+        let notices = s.battery.update(readings, &s.settings.battery_hidden, now, &at);
+        if !notices.is_empty() {
+            let _ = std::fs::write(s.paths.data.join(NOTICES), s.battery.said_text());
+        }
+        (notices, s.settings.language)
+    }) else {
+        return;
+    };
+    battery_show(hwnd);
+    if !notices.is_empty() {
+        let text: Vec<String> = notices.iter().map(|n| winapril::battery::notice_text(n, lang)).collect();
+        UPDATE_BALLOON.set(false);
+        unsafe { tray(hwnd, NIM_MODIFY, Some(&text.join("\n"))) };
+    }
+}
+
+/// Gives the bar, the tray icon and an open panel what is known now.
+fn battery_show(hwnd: HWND) {
+    let Some((file, tip)) = with(|s| (s.battery.publish(&s.settings.battery_hidden), s.battery.tooltip(&s.settings.battery_hidden))) else { return };
+    if let Some(root) = std::env::var_os("ProgramData") {
+        let dir = std::path::PathBuf::from(root).join("WinRust");
+        let path = dir.join("winapril-battery.txt");
+        if std::fs::read_to_string(&path).ok().as_ref() != Some(&file) {
+            let temp = dir.join("winapril-battery.tmp");
+            let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&temp, &file)).and_then(|()| std::fs::rename(&temp, &path));
+        }
+    }
+    if TIP.with_borrow(|old| *old != tip) {
+        TIP.set(tip);
+        unsafe { tray(hwnd, NIM_MODIFY, None) };
+    }
+    refresh();
+}
+
 fn capture(hwnd: HWND, whole_screen: bool) {
     if let Some(Err(e)) = with(|s| s.capture(whole_screen)) {
         report(hwnd, &[e]);
@@ -319,7 +415,7 @@ fn state() -> Option<panel::State> {
         };
         panel::State {
             view: View {
-                display:display::view(),
+                downloads:winapril::downloads::view(),
                 library:Default::default(),
                 wall: Wall::new(&s.displays, &s.settings, &s.monitors, &s.selected),
                 update: update::view(lang),
@@ -333,9 +429,14 @@ fn state() -> Option<panel::State> {
                 popup: Default::default(),
                 layer: None,
                 pick: None,
+                clipboard_problem: clipboard::problem(),
+                glass: false,
+                saver: theme::power().saver,
+                devices: s.battery.devices.clone(),
+                solid_when_maximized: shared("topbar-opaque-maximized.txt"),
             },
             colors: theme::current(&s.settings),
-            see_through: s.monitors.iter().map(|m| (m.device.clone(), theme::alpha(&s.settings, s.displays.transparency(&s.settings, &m.key)))).collect(),
+            see_through: s.monitors.iter().map(|m| (m.device.clone(), winapril::theme::opacity(s.displays.transparency(&s.settings, &m.key).panel, theme::power().saver))).collect(),
             wallpaper: s.own_wallpaper(),
             mpv: s.paths.engine.with_file_name("libmpv-2.dll"),
         }
@@ -427,11 +528,16 @@ pub(crate) fn record(index: usize, press: Press) -> bool {
     true
 }
 
+/// Puts the parts back to what is saved, after a preview that was not kept.
+pub(crate) fn republish() {
+    with(|s| s.publish());
+}
+
 /// The colours follow the slider before it is let go; the change is saved then.
-pub(crate) fn preview_transparency(value: u8) {
+pub(crate) fn preview_transparency(surface: Surface, value: u8) {
     with(|s| {
         let (mut settings, mut displays) = (s.settings.clone(), s.displays.clone());
-        displays.set_transparency(&mut settings, &s.monitors, &s.selected, value);
+        displays.set_transparency(&mut settings, &s.monitors, &s.selected, surface, value);
         s.publish_as(&settings, &displays)
     });
 }
@@ -453,18 +559,15 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
     };
     match cmd {
         Cmd::Library(a)=>library::action(a,&state.view.settings),
-        Cmd::Display(a) => {
-            display::action(a, lang);
-            refresh();
-        }
         Cmd::Accent(accent) => change(|s| s.accent = accent),
         Cmd::Mode => change(|s| s.mode = s.mode.next()),
         Cmd::Language => change(|s| s.language = if s.language == Lang::Vi { Lang::En } else { Lang::Vi }),
-        Cmd::Transparency => {
+        Cmd::Transparency(surface) => {
             if let Some(value) = value {
-                change_displays(|s| s.displays.set_transparency(&mut s.settings, &s.monitors, &s.selected, value));
+                change_displays(|s| s.displays.set_transparency(&mut s.settings, &s.monitors, &s.selected, surface, value));
             }
         }
+        Cmd::TransparencyAll => change_displays(|s| s.displays.transparency_to_all(&mut s.settings, &s.selected)),
         Cmd::Volume => {
             if let Some(volume) = value {
                 change_displays(|s| s.displays.set_volume(&mut s.settings, &s.monitors, &s.selected, volume));
@@ -516,6 +619,8 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
             }),
             Switch::PauseBattery => change(|s| s.pause_battery = !s.pause_battery),
             Switch::PauseSaver => change(|s| s.pause_saver = !s.pause_saver),
+            Switch::Clipboard => change(|s| s.clipboard = !s.clipboard),
+            Switch::ClipboardSecrets => change(|s| s.clipboard_skip_secrets = !s.clipboard_skip_secrets),
             Switch::Floating => {
                 bar_option("floating.txt", !state.view.floating);
                 refresh();
@@ -535,10 +640,18 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
         }
         Cmd::ResetKeys => change(|s| {
             let d = Settings::default();
-            s.gaming_key = d.gaming_key;
-            s.restore_key = d.restore_key;
-            (s.capture_key, s.screen_key, s.pause_key, s.panel_key) = (d.capture_key, d.screen_key, d.pause_key, d.panel_key);
+            (s.capture_key, s.screen_key, s.pause_key, s.panel_key, s.clipboard_key) = (d.capture_key, d.screen_key, d.pause_key, d.panel_key, d.clipboard_key);
+            s.mic_key = d.mic_key;
         }),
+        Cmd::ManageApps => {
+            let s = &state.view.settings;
+            let mode = if theme::current(s).light { "light" } else { "dark" };
+            if std::env::current_exe().and_then(|exe| Command::new(exe)
+                .args(["--apps", lang.code(), s.accent.code(), mode]).spawn()).is_err() {
+                report(host(), &[lang.pick("Quản lý ứng dụng", "Manage apps").into()]);
+            }
+        }
+        Cmd::Tools => tools::show(panel::owner(),lang,state.colors.accent),
         Cmd::OpenExplorer => {
             let opened = with(|s| Command::new(&s.paths.explorer).env("WINAPRIL_MANAGED", "1").spawn().is_ok());
             if opened == Some(false) {
@@ -582,6 +695,20 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
         Cmd::ToolShift(position, later) => change(|s| s.toolbar.shift(position, later)),
         Cmd::ToolReset => change(|s| s.toolbar = Default::default()),
         Cmd::OpenUpdate => open_panel(Some(Page::Update)),
+        Cmd::DeviceShow(index) => {
+            let Some(name) = with(|s| s.battery.devices.get(index).map(|d| d.name.clone())).flatten() else { return };
+            change(|s| {
+                match s.battery_hidden.iter().position(|n| *n == name) {
+                    Some(i) => {
+                        s.battery_hidden.remove(i);
+                    }
+                    None => s.battery_hidden.push(name),
+                }
+            });
+            battery_show(host());
+        }
+        Cmd::OpenDownloads => open_panel(Some(Page::Downloads)),
+        Cmd::Downloads(a) => {downloads::apply(a);refresh();},
         Cmd::CheckUpdate => {
             // asked for: a skipped version counts again
             change(|s| s.skipped_version.clear());
@@ -605,12 +732,45 @@ pub(crate) fn command(cmd: Cmd, value: Option<u8>) {
                 sys::open_github(&url);
             }
         }
+        Cmd::ClipboardOpen => {
+            // never switched on and nothing kept: the page that switches it on
+            if clipboard::available() {
+                clipboard::popup::toggle(&state.view.settings);
+            } else {
+                open_panel(Some(Page::Clipboard));
+            }
+        }
+        Cmd::ClipboardPause => change(|s| s.clipboard_paused = !s.clipboard_paused),
+        Cmd::ClipboardClear => {
+            if let Some(all) = clipboard::ask_clear(panel::owner(), lang) {
+                clipboard::clear(all);
+                refresh();
+            }
+        }
+        Cmd::ClipboardAdd => {
+            if let Some(path) = sys::pick_file(panel::owner(), lang.pick("Chọn ứng dụng không lưu bản sao", "Choose a program to leave out"), "*.exe|*.exe") {
+                let name = winapril::clipboard::rules::program_name(&path);
+                change(|s| {
+                    if !s.clipboard_excluded.contains(&name) && s.clipboard_excluded.len() < winapril::ui::EXCLUDED_SHOWN {
+                        s.clipboard_excluded.push(name);
+                    }
+                });
+            }
+        }
+        Cmd::ClipboardRemove(index) => change(|s| {
+            if index < s.clipboard_excluded.len() {
+                s.clipboard_excluded.remove(index);
+            }
+        }),
+        Cmd::ClipboardDefaults => change(|s| s.clipboard_excluded = Settings::default().clipboard_excluded),
+        // handled by the popup itself
+        Cmd::Clip(_) => {}
         Cmd::Exit => unsafe {
             DestroyWindow(host());
         },
         // handled by the window itself
-        Cmd::Go(_) | Cmd::Minimize | Cmd::Close | Cmd::EditKey(_) | Cmd::Search | Cmd::Appearance => {}
-        Cmd::Wallpaper(_) | Cmd::LayerMenu | Cmd::LayoutMenu | Cmd::ProfileMenu | Cmd::Pick(_) | Cmd::ApplyPick | Cmd::CancelPick => {}
+        Cmd::Go(_) | Cmd::Minimize | Cmd::Close | Cmd::EditKey(_) | Cmd::Search | Cmd::Appearance | Cmd::GlassView(_) => {}
+        Cmd::Wallpaper(_) | Cmd::LayerMenu | Cmd::LayoutMenu | Cmd::Pick(_) | Cmd::ApplyPick | Cmd::CancelPick => {}
     }
 }
 

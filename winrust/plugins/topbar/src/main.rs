@@ -41,6 +41,7 @@ mod mac; // the macOS style's dock
 mod liquid; // its Liquid Glass, drawn by rust-glass
 mod fade; // the glass going over from one look to the next, pure
 mod quick;
+mod see; // Start and the flyouts with a see-through background
 mod surface;
 mod tray;
 mod tray_grid; // unified system status icon grid and ink-bound glyph fitting
@@ -116,6 +117,7 @@ mod attention;
 mod frame;
 mod paint;
 mod progress; // an app's progress on its button
+mod downloads; // WinApril's downloads: a pill and its popup
 mod events;
 mod clock;
 mod appmenu;

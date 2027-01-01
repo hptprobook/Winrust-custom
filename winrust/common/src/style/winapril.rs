@@ -23,10 +23,13 @@ pub struct WinApril {
     pub on_accent: u32,
     pub text: u32,
     pub dim: u32,
-    /// How opaque the bar and the panels are, percent.
+    /// How opaque the background of the bar is, percent.
     pub alpha: u8,
+    /// The same for Start and the flyouts.
+    pub start: u8,
     /// Displays with an opacity of their own.
     pub see: &'static [(&'static str, u8)],
+    pub see_start: &'static [(&'static str, u8)],
     /// A picture under the panels' wash.
     pub backdrop: Option<&'static str>,
     /// Displays that show something else, by device interface path in lower case.
@@ -55,9 +58,13 @@ impl WinApril {
 }
 
 impl WinApril {
-    /// How opaque a panel on the display `screen` is.
+    /// How opaque the bar on the display `screen` is.
     pub fn alpha_on(&self, screen: &str) -> u8 {
         self.see.iter().find(|(key, _)| *key == screen).map_or(self.alpha, |(_, alpha)| *alpha)
+    }
+    /// How opaque Start and the flyouts on the display `screen` are.
+    pub fn start_on(&self, screen: &str) -> u8 {
+        self.see_start.iter().find(|(key, _)| *key == screen).map_or(self.start, |(_, alpha)| *alpha)
     }
     pub fn pal(&self) -> Pal {
         Pal { bg: self.bg, line: self.line, hover: self.hover, active: self.active, accent: self.accent, text: self.text, dim: self.dim }
@@ -77,6 +84,9 @@ pub fn parse(text: &str) -> Option<WinApril> {
         let v = u32::from_str_radix(value(key)?, 16).ok().filter(|&v| v <= 0xFF_FFFF)?;
         Some(rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
     };
+    let percent = |v: &str| v.parse::<u8>().ok().map(|v| v.min(100));
+    // a file from a host without separate surfaces has `alpha` and `alpha.<display>` only
+    let shared = percent(value("alpha")?)?;
     Some(WinApril {
         light: value("mode")? == "light",
         bg: color("bg")?,
@@ -88,10 +98,12 @@ pub fn parse(text: &str) -> Option<WinApril> {
         on_accent: color("on_accent")?,
         text: color("text")?,
         dim: color("dim")?,
-        alpha: value("alpha")?.parse::<u8>().ok()?.clamp(40, 100),
+        alpha: value("alpha.taskbar").and_then(percent).unwrap_or(shared),
+        start: value("alpha.start").and_then(percent).unwrap_or(shared),
         backdrop: value("backdrop").filter(|p| !p.is_empty()).map(intern),
         own: intern_list(text.lines().filter_map(own_line).collect()),
-        see: intern_list(text.lines().filter_map(see_line).collect()),
+        see: intern_list(see_lines(text, "taskbar.")),
+        see_start: intern_list(see_lines(text, "start.")),
     })
 }
 
@@ -107,10 +119,21 @@ fn own_line(line: &str) -> Option<(&'static str, Own)> {
     Some((intern(&key.to_lowercase()), own))
 }
 
-/// `alpha.<display>=<percent>`.
-fn see_line(line: &str) -> Option<(&'static str, u8)> {
-    let (key, value) = line.trim().strip_prefix("alpha.")?.split_once('=')?;
-    Some((intern(&key.to_lowercase()), value.parse::<u8>().ok()?.clamp(40, 100)))
+/// `alpha.<surface><display>=<percent>`, then the older `alpha.<display>=<percent>`; the first line of a display counts.
+fn see_lines(text: &str, surface: &'static str) -> Vec<(&'static str, u8)> {
+    let entries = |wanted: &'static str| {
+        text.lines().filter_map(move |line| {
+            let (key, value) = line.trim().strip_prefix("alpha.")?.split_once('=')?;
+            let key = if wanted.is_empty() {
+                // the surfaces' own lines are not displays
+                (!matches!(key, "taskbar" | "start") && !key.starts_with("taskbar.") && !key.starts_with("start.")).then_some(key)?
+            } else {
+                key.strip_prefix(wanted)?
+            };
+            Some((key, value.parse::<u8>().ok()?.min(100)))
+        })
+    };
+    entries(surface).chain(entries("")).map(|(key, value)| (intern(&key.to_lowercase()), value)).collect()
 }
 
 /// One leaked copy per distinct list, so `WinApril` stays `Copy`.
@@ -162,15 +185,20 @@ thread_local! {
 /// Call when painting of `hwnd` starts, so that the backdrop is that of the display it is on.
 pub fn on_window(hwnd: HWND) {
     let screen = match current() {
-        Some(theme) if !theme.own.is_empty() || !theme.see.is_empty() => screen_of(hwnd),
+        Some(theme) if !theme.own.is_empty() || !theme.see.is_empty() || !theme.see_start.is_empty() => screen_of(hwnd),
         _ => String::new(),
     };
     SCREEN.set(screen);
 }
 
-/// The opacity for the window last named to `on_window`.
+/// The bar's opacity for the window last named to `on_window`.
 pub fn opacity() -> Option<u8> {
     current().map(|theme| SCREEN.with_borrow(|screen| theme.alpha_on(screen)))
+}
+
+/// The opacity of Start and the flyouts for the window last named to `on_window`.
+pub fn start_opacity() -> Option<u8> {
+    current().map(|theme| SCREEN.with_borrow(|screen| theme.start_on(screen)))
 }
 
 /// The picture and video frames for the window last named to `on_window`.
@@ -245,7 +273,18 @@ mod tests {
     fn each_display_can_be_see_through_differently() {
         let d = parse(&format!("{TEXT}alpha.\\\\?\\A=60\nalpha.b=5\nalpha.c=junk\n")).unwrap();
         assert_eq!(d.alpha, 93);
-        assert_eq!((d.alpha_on("\\\\?\\a"), d.alpha_on("b"), d.alpha_on("c"), d.alpha_on("")), (60, 40, 93, 93));
+        assert_eq!((d.alpha_on("\\\\?\\a"), d.alpha_on("b"), d.alpha_on("c"), d.alpha_on("")), (60, 5, 93, 93));
+        assert_eq!(d.start_on("b"), 5);
+    }
+
+    #[test]
+    fn the_bar_and_the_flyouts_have_their_own_opacity() {
+        let d = parse(&format!("{TEXT}alpha.taskbar=0\nalpha.start=50\nalpha.taskbar.A=100\nalpha.start.b=0\n")).unwrap();
+        assert_eq!((d.alpha, d.start), (0, 50));
+        assert_eq!((d.alpha_on("a"), d.alpha_on("b"), d.alpha_on("start")), (100, 0, 0));
+        assert_eq!((d.start_on("a"), d.start_on("b"), d.start_on("")), (50, 0, 50));
+        let d = parse(TEXT).unwrap();
+        assert_eq!((d.alpha, d.start), (93, 93));
     }
 
     #[test]

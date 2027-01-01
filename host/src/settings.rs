@@ -1,9 +1,10 @@
 //! `%APPDATA%\WinApril\settings.ini`: one `key=value` per line, shared by the whole suite.
 
 use crate::{
+    clipboard::rules::DEFAULT_EXCLUDED,
     capture::{MAX_THICKNESS, Pen, Toolbar, parse_color},
     text::Lang,
-    theme::{Accent, MAX_TRANSPARENCY, Mode},
+    theme::{Accent, Glass, Mode, Surface},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -35,8 +36,7 @@ pub struct Settings {
     pub screen_key: String,
     pub pause_key: String,
     pub panel_key: String,
-    pub gaming_key: String,
-    pub restore_key: String,
+    pub mic_key: String,
     /// The Windows desktop, with either taskbar. A theme change never touches it.
     pub windows_background: Background,
     /// Behind the WinApril (WinRust) panels only.
@@ -45,7 +45,7 @@ pub struct Settings {
     pub accent: Accent,
     pub mode: Mode,
     /// Percent of the surfaces that is see-through.
-    pub transparency: u8,
+    pub transparency: Glass,
     pub pause_fullscreen: bool,
     pub pause_battery: bool,
     pub pause_saver: bool,
@@ -59,6 +59,18 @@ pub struct Settings {
     pub save_folder: String,
     /// The one version the user does not want to hear about.
     pub skipped_version: String,
+    /// Wireless devices whose battery is not to be shown or announced.
+    pub battery_hidden: Vec<String>,
+    /// Keep a clipboard history. Off until the user turns it on.
+    pub clipboard: bool,
+    pub clipboard_paused: bool,
+    pub clipboard_key: String,
+    /// Leave out texts that look like keys or passwords.
+    pub clipboard_skip_secrets: bool,
+    /// Programs whose copies are never kept, as `name.exe`.
+    pub clipboard_excluded: Vec<String>,
+    /// WinRust's pinned texts have been taken over.
+    pub clipboard_imported: bool,
 }
 
 impl Default for Settings {
@@ -71,15 +83,14 @@ impl Default for Settings {
             capture_key: "PrintScreen".into(),
             screen_key: "Ctrl+PrintScreen".into(),
             pause_key: "Ctrl+Shift+P".into(),
-            gaming_key: "none".into(),
-            restore_key: "none".into(),
             panel_key: "Ctrl+Shift+D".into(),
+            mic_key: "none".into(),
             windows_background: Background::Keep,
             winapril_background: Background::Keep,
             winapril_paused: false,
             accent: Accent::Purple,
             mode: Mode::System,
-            transparency: 7,
+            transparency: Glass::default(),
             pause_fullscreen: true,
             pause_battery: false,
             pause_saver: true,
@@ -91,6 +102,13 @@ impl Default for Settings {
             pen_thickness: 3,
             save_folder: String::new(),
             skipped_version: String::new(),
+            battery_hidden: Vec::new(),
+            clipboard: false,
+            clipboard_paused: false,
+            clipboard_key: "Alt+Shift+V".into(),
+            clipboard_skip_secrets: true,
+            clipboard_excluded: DEFAULT_EXCLUDED.map(Into::into).to_vec(),
+            clipboard_imported: false,
         }
     }
 }
@@ -137,13 +155,23 @@ impl Settings {
                 "capture_key" => s.capture_key = v.into(),
                 "screen_key" => s.screen_key = v.into(),
                 "pause_key" => s.pause_key = v.into(),
-                "gaming_key" => s.gaming_key = v.into(),
-                "restore_key" => s.restore_key = v.into(),
+                "mic_key" => s.mic_key = v.into(),
                 "panel_key" => s.panel_key = v.into(),
                 "winapril_paused" | "dragon_paused" => s.winapril_paused = flag(s.winapril_paused),
                 "accent" => s.accent = Accent::parse(v),
                 "mode" => s.mode = Mode::parse(v),
-                "transparency" => s.transparency = v.parse().map_or(s.transparency, |n: u8| n.min(MAX_TRANSPARENCY)),
+                // 0.2 had one value for everything
+                "transparency" => s.transparency = v.parse().map_or(s.transparency, Glass::all),
+                "transparency_taskbar" | "transparency_start" | "transparency_panel" => {
+                    let surface = match k.trim() {
+                        "transparency_taskbar" => Surface::Taskbar,
+                        "transparency_start" => Surface::Start,
+                        _ => Surface::Panel,
+                    };
+                    if let Ok(value) = v.parse() {
+                        s.transparency.set(surface, value);
+                    }
+                }
                 "pause_fullscreen" => s.pause_fullscreen = flag(s.pause_fullscreen),
                 "pause_battery" => s.pause_battery = flag(s.pause_battery),
                 "pause_saver" => s.pause_saver = flag(s.pause_saver),
@@ -157,6 +185,14 @@ impl Settings {
                 "pen_thickness" => s.pen_thickness = v.parse().map_or(s.pen_thickness, |n: u8| n.clamp(1, MAX_THICKNESS)),
                 "save_folder" => s.save_folder = v.into(),
                 "skipped_version" => s.skipped_version = v.into(),
+                "battery_hidden" => s.battery_hidden = v.split('|').filter(|n| !n.is_empty()).map(Into::into).collect(),
+                "clipboard" => s.clipboard = flag(s.clipboard),
+                "clipboard_paused" => s.clipboard_paused = flag(s.clipboard_paused),
+                "clipboard_key" => s.clipboard_key = v.into(),
+                "clipboard_skip_secrets" => s.clipboard_skip_secrets = flag(s.clipboard_skip_secrets),
+                // an empty value is an emptied list, not the default one
+                "clipboard_excluded" => s.clipboard_excluded = v.split('|').filter(|n| !n.is_empty()).map(Into::into).collect(),
+                "clipboard_imported" => s.clipboard_imported = flag(s.clipboard_imported),
                 _ => {}
             }
         }
@@ -179,23 +215,27 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "# WinApril\naccent={}\nmode={}\ntransparency={}\npause_fullscreen={}\npause_battery={}\n\
-             pause_saver={}\npause_key={}\npanel_key={}\ngaming_key={}\nrestore_key={}\nwinapril_paused={}\nlanguage={}\ntaskbar={}\ndesktop_icons={}\nautostart={}\n\
+            "# WinApril\naccent={}\nmode={}\ntransparency_taskbar={}\ntransparency_start={}\ntransparency_panel={}\npause_fullscreen={}\npause_battery={}\n\
+             pause_saver={}\npause_key={}\npanel_key={}\nmic_key={}\nwinapril_paused={}\nlanguage={}\ntaskbar={}\ndesktop_icons={}\nautostart={}\n\
              # Keys: PrintScreen, Ctrl+Shift+A, F9 ... or none\ncapture_key={}\nscreen_key={}\n\
              # keep, image|<path> or live|<path>\nwindows_background={}\nwinapril_background={}\n\
              volume={}\nfps={}\npaused={}\n\
              # Screenshots: tool order (-name hides it), pen, save folder\ntoolbar={}\npen_color=#{:06X}\npen_thickness={}\nsave_folder={}\n\
-             # Updates\nskipped_version={}\n",
+             # Updates\nskipped_version={}\n\
+             # Wireless devices not shown, names separated by |\nbattery_hidden={}\n\
+             # Clipboard history\nclipboard={}\nclipboard_paused={}\nclipboard_key={}\nclipboard_skip_secrets={}\n\
+             clipboard_excluded={}\nclipboard_imported={}\n",
             self.accent.code(),
             self.mode.code(),
-            self.transparency,
+            self.transparency.taskbar,
+            self.transparency.start,
+            self.transparency.panel,
             self.pause_fullscreen,
             self.pause_battery,
             self.pause_saver,
             self.pause_key,
             self.panel_key,
-            self.gaming_key,
-            self.restore_key,
+            self.mic_key,
             self.winapril_paused,
             self.language.code(),
             if self.taskbar == Taskbar::WinApril { "winapril" } else { "windows" },
@@ -213,6 +253,13 @@ impl Settings {
             self.pen_thickness,
             self.save_folder,
             self.skipped_version,
+            self.battery_hidden.join("|"),
+            self.clipboard,
+            self.clipboard_paused,
+            self.clipboard_key,
+            self.clipboard_skip_secrets,
+            self.clipboard_excluded.join("|"),
+            self.clipboard_imported,
         )
     }
 }
@@ -248,6 +295,21 @@ mod tests {
     }
 
     #[test]
+    fn the_clipboard_is_off_until_chosen_and_its_choices_are_kept() {
+        let s = Settings::parse("");
+        assert!(!s.clipboard && !s.clipboard_paused && s.clipboard_skip_secrets);
+        assert_eq!((s.clipboard_key.as_str(), s.clipboard_excluded.len()), ("Alt+Shift+V", 4));
+        let s = Settings { clipboard: true, clipboard_paused: true, clipboard_excluded: Vec::new(), ..Settings::default() };
+        assert_eq!(Settings::parse(&s.text()), s);
+    }
+
+    #[test]
+    fn hidden_devices_are_kept() {
+        let s = Settings { battery_hidden: vec!["MX Master 3S".into(), "L30 Pro".into()], ..Default::default() };
+        assert_eq!(Settings::parse(&s.text()), s);
+    }
+
+    #[test]
     fn capture_and_update_choices_are_kept() {
         let mut s = Settings { pen_color: 0x00B050, pen_thickness: 12, save_folder: r"D:\Ảnh chụp".into(), skipped_version: "0.3.0".into(), ..Settings::default() };
         s.toolbar.shift(3, true);
@@ -258,9 +320,10 @@ mod tests {
 
     #[test]
     fn theme_choices_are_kept() {
-        let s = Settings { accent: Accent::Teal, mode: Mode::Light, transparency: 25, pause_battery: true, ..Settings::default() };
+        let s = Settings { accent: Accent::Teal, mode: Mode::Light, transparency: Glass { taskbar: 25, start: 40, panel: 0 }, pause_battery: true, ..Settings::default() };
         assert_eq!(Settings::parse(&s.text()), s);
-        assert_eq!(Settings::parse("transparency=99\n").transparency, MAX_TRANSPARENCY);
+        assert_eq!(Settings::parse("transparency=120\n").transparency, Glass::all(100));
+        assert_eq!(Settings::parse("transparency=25\ntransparency_start=60\n").transparency, Glass { taskbar: 25, start: 60, panel: 25 });
     }
 
     #[test]

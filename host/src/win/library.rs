@@ -2,7 +2,7 @@ use super::{panel, sys};
 use std::{cell::RefCell, collections::HashMap, sync::mpsc};
 use winapril::{
     library::*,
-    profiles::{file, write},
+    files::{file, write},
     settings::Settings,
 };
 use windows::Win32::{Foundation::SIZE, System::Com::*, UI::Shell::*};

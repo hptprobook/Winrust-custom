@@ -176,6 +176,10 @@ unsafe fn exe_icon_of(h: HWND) -> HICON {
 
 /// Anchor the attention marker to the icon so it follows hover, press and DPI scaling.
 pub(crate) unsafe fn task_icon(dc: HDC, icon: HICON, x: i32, y: i32, size: i32, attention: bool, wins: &[HWND]) {
+    let replacement = if winrust_common::icon_theme::enabled() { wins.first().and_then(|&w| winrust_common::icon_theme::icon(&exe_of(w), "", size))
+        .or_else(|| PINS.with_borrow(|pins| pins.iter().find(|p| !icon.is_null() && p.icon == icon)
+            .and_then(|p| winrust_common::icon_theme::icon(&p.target, if p.file_manager { "folder" } else { "" }, size)))) } else { None };
+    let icon = replacement.unwrap_or(icon);
     if size <= 0 {
         return;
     }

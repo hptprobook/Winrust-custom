@@ -200,6 +200,7 @@ pub(crate) fn check_drag(
 mod cache;
 mod overlay;
 mod window;
+mod zones;
 
 pub(crate) use window::{edge_target, from, invalidate_monitors, moving, refresh_later, start, stop};
 #[cfg(test)]

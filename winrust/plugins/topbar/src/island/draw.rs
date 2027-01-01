@@ -17,7 +17,7 @@ pub(crate) fn resolve_island_opacity(bar_opacity: u8, island_opt: u32, is_mac: b
     match decode_island_opacity(island_opt) {
         Some(explicit) => explicit,
         None if is_mac => 100,
-        None => bar_opacity.clamp(40, 100),
+        None => bar_opacity.min(100),
     }
 }
 /// Converts an opacity percent (`0..=100`) to a byte alpha (`0..=255`).

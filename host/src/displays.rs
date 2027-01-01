@@ -3,9 +3,9 @@
 //! `settings.ini`, which is all an older version wrote.
 
 use crate::{
-    profiles::Screen,
+    screen::Screen,
     settings::{Background, Settings, Taskbar},
-    theme::MAX_TRANSPARENCY,
+    theme::{Glass, Surface},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -36,7 +36,7 @@ pub struct Choice {
     pub volume: u8,
     /// `None`, also for these two: the value in `settings.ini`, which is all an older version wrote.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub transparency: Option<u8>,
+    pub transparency: Option<Glass>,
     /// Hold the video while a game covers this display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pause: Option<bool>,
@@ -188,12 +188,17 @@ impl Displays {
         }
     }
 
-    pub fn set_transparency(&mut self, s: &mut Settings, monitors: &[Monitor], key: &str, value: u8) {
-        let value = value.min(MAX_TRANSPARENCY);
+    pub fn set_transparency(&mut self, s: &mut Settings, monitors: &[Monitor], key: &str, surface: Surface, value: u8) {
         match self.own(s, monitors, key) {
-            Some(own) => own.transparency = Some(value),
-            None => s.transparency = value,
+            Some(own) => own.transparency.get_or_insert(s.transparency).set(surface, value),
+            None => s.transparency.set(surface, value),
         }
+    }
+
+    /// Gives every display, also the unplugged ones, what `key` has.
+    pub fn transparency_to_all(&mut self, s: &mut Settings, key: &str) {
+        s.transparency = self.transparency(s, key);
+        self.entries.values_mut().for_each(|c| c.transparency = None);
     }
 
     pub fn set_pause(&mut self, s: &mut Settings, monitors: &[Monitor], key: &str, on: bool) {
@@ -209,8 +214,8 @@ impl Displays {
         self.entries.values_mut().for_each(|c| c.pause = None);
     }
 
-    pub fn transparency(&self, s: &Settings, key: &str) -> u8 {
-        self.effective(s, key).transparency.unwrap_or(s.transparency).min(MAX_TRANSPARENCY)
+    pub fn transparency(&self, s: &Settings, key: &str) -> Glass {
+        self.effective(s, key).transparency.unwrap_or(s.transparency)
     }
 
     pub fn pauses(&self, s: &Settings, key: &str) -> bool {
@@ -218,7 +223,7 @@ impl Displays {
     }
 
     /// The displays that are not as see-through as the shared value says.
-    pub fn see_through(&self, s: &Settings, monitors: &[Monitor]) -> Vec<(String, u8)> {
+    pub fn see_through(&self, s: &Settings, monitors: &[Monitor]) -> Vec<(String, Glass)> {
         monitors.iter().map(|m| (m.key.clone(), self.transparency(s, &m.key))).filter(|(_, t)| *t != s.transparency).collect()
     }
 
@@ -400,7 +405,7 @@ impl Displays {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profiles::Mode;
+    use crate::screen::Mode;
 
     fn screen(n: u32, id: &str, hz: u32) -> Screen {
         Screen {
@@ -409,7 +414,6 @@ mod tests {
             x: 0,
             y: 0,
             rotation: 1,
-            scaling: 1,
             mode: Mode { w: 1920, h: 1080, n: hz * 1000 - 40, d: 1000 },
         }
     }
@@ -516,38 +520,50 @@ mod tests {
     }
 
     #[test]
+    fn one_display_gives_its_transparency_to_all_and_old_files_still_read() {
+        let m = monitors(&[]);
+        let old = Displays::parse(Some(r#"{"entries":{"a":{"transparency":25}}}"#)).unwrap();
+        assert_eq!(old.entries["a"].transparency, Some(Glass::all(25)));
+        let mut s = Settings::default();
+        let mut d = old;
+        assert!(m.is_empty());
+        d.transparency_to_all(&mut s, "a");
+        assert_eq!((s.transparency, d.entries["a"].transparency), (Glass::all(25), None));
+    }
+
+    #[test]
     fn transparency_pause_and_volume_belong_to_one_display() {
         let (mut d, m) = (Displays::default(), two());
-        let mut s = Settings { windows_background: live("a.mp4"), transparency: 12, volume: 20, ..Settings::default() };
+        let mut s = Settings { windows_background: live("a.mp4"), transparency: Glass::all(12), volume: 20, ..Settings::default() };
         // a file written before these choices existed: the old shared values apply
         let old = Displays::parse(Some(r#"{"layout":"Each","entries":{"\\\\?\\display#a":{"volume":20}}}"#)).unwrap();
-        assert_eq!((old.transparency(&s, &m[0].key), old.pauses(&s, &m[0].key)), (12, true));
-        d.set_transparency(&mut s, &m, &m[1].key, 30);
+        assert_eq!((old.transparency(&s, &m[0].key).taskbar, old.pauses(&s, &m[0].key)), (12, true));
+        d.set_transparency(&mut s, &m, &m[1].key, Surface::Taskbar, 30);
         d.set_pause(&mut s, &m, &m[1].key, false);
         d.set_volume(&mut s, &m, &m[1].key, 60);
-        assert_eq!((d.transparency(&s, &m[0].key), d.pauses(&s, &m[0].key), d.effective(&s, &m[0].key).volume), (12, true, 20));
-        assert_eq!((s.transparency, s.pause_fullscreen, s.volume), (12, true, 20));
-        assert_eq!(d.see_through(&s, &m), vec![(m[1].key.clone(), 30)]);
+        assert_eq!((d.transparency(&s, &m[0].key).taskbar, d.pauses(&s, &m[0].key), d.effective(&s, &m[0].key).volume), (12, true, 20));
+        assert_eq!((s.transparency.taskbar, s.pause_fullscreen, s.volume), (12, true, 20));
+        assert_eq!(d.see_through(&s, &m), vec![(m[1].key.clone(), Glass { taskbar: 30, start: 12, panel: 12 })]);
         // saved, and found again after a reconnect under another number
         let back = Displays::parse(Some(&serde_json::to_string(&d).unwrap())).unwrap();
         let again = monitors(&[screen(7, r"\\?\display#b", 60)]);
-        assert_eq!((back.transparency(&s, &again[0].key), back.pauses(&s, &again[0].key)), (30, false));
+        assert_eq!((back.transparency(&s, &again[0].key).taskbar, back.pauses(&s, &again[0].key)), (30, false));
     }
 
     #[test]
     fn a_shared_layout_takes_the_selected_displays_values_and_each_gets_its_own_back() {
         let (mut d, m) = (Displays::default(), two());
-        let mut s = Settings { windows_background: live("a.mp4"), transparency: 12, ..Settings::default() };
-        d.set_transparency(&mut s, &m, &m[1].key, 30);
+        let mut s = Settings { windows_background: live("a.mp4"), transparency: Glass::all(12), ..Settings::default() };
+        d.set_transparency(&mut s, &m, &m[1].key, Surface::Taskbar, 30);
         d.set_pause(&mut s, &m, &m[1].key, false);
         d.set_layout(&mut s, Layout::Span, &m[1].key);
-        assert_eq!((s.transparency, s.pause_fullscreen), (30, false));
+        assert_eq!((s.transparency.taskbar, s.pause_fullscreen), (30, false));
         assert!(d.see_through(&s, &m).is_empty());
-        d.set_transparency(&mut s, &m, &m[0].key, 5);
-        assert_eq!(d.transparency(&s, &m[1].key), 5);
+        d.set_transparency(&mut s, &m, &m[0].key, Surface::Taskbar, 5);
+        assert_eq!(d.transparency(&s, &m[1].key).taskbar, 5);
         d.set_layout(&mut s, Layout::Each, &m[1].key);
-        assert_eq!((d.transparency(&s, &m[0].key), d.pauses(&s, &m[0].key)), (12, true));
-        assert_eq!((d.transparency(&s, &m[1].key), d.pauses(&s, &m[1].key)), (30, false));
+        assert_eq!((d.transparency(&s, &m[0].key).taskbar, d.pauses(&s, &m[0].key)), (12, true));
+        assert_eq!((d.transparency(&s, &m[1].key).taskbar, d.pauses(&s, &m[1].key)), (30, false));
         d.set_pause_all(&mut s, true);
         assert!(m.iter().all(|m| d.pauses(&s, &m.key)));
     }

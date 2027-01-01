@@ -17,7 +17,7 @@ for folder, flags in (("host", []), ("engine", ["-p", "frame-tools"]),
     # Use only installed registry sources. Never copy paths from tree output.
     for name, version in names:
         version = version.removeprefix("v")
-        if name.startswith("frame-") or name in ("winapril", "rust-glass", "winrust-picker", "winrust-common", "topbar", "rust-explorer"):
+        if name.startswith("frame-") or name in ("winapril", "rid-core", "rust-glass", "winrust-picker", "winrust-common", "topbar", "rust-explorer"):
             continue
         packages[name, version] = True
 

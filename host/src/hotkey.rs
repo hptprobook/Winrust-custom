@@ -247,6 +247,9 @@ fn winrust_keys(file: &str) -> Vec<(String, Key)> {
 /// Why `text` cannot become shortcut `index` of `texts`, before Windows is asked.
 pub fn check(index: usize, text: &str, texts: &[&str], winrust_file: Option<&str>) -> Result<(), Conflict> {
     let Some(key) = parse(text).map_err(|()| Conflict::Invalid(text.into()))? else { return Ok(()) };
+    if windows_history(key) {
+        return Err(Conflict::Invalid(text.into()));
+    }
     if texts.iter().enumerate().any(|(i, other)| i != index && parse(other) == Ok(Some(key))) {
         return Err(Conflict::Duplicate(text.into()));
     }
@@ -254,6 +257,11 @@ pub fn check(index: usize, text: &str, texts: &[&str], winrust_file: Option<&str
         Some((id, _)) => Err(Conflict::WinRust(text.into(), id)),
         None => Ok(()),
     }
+}
+
+/// Win+V is Windows' own clipboard history: WinApril never takes it.
+fn windows_history(key: Key) -> bool {
+    key.mods == WIN && key.vk == u32::from(b'V')
 }
 
 /// The keys to register (in the order given) and why some are left out.
@@ -266,6 +274,7 @@ pub fn resolve<const N: usize>(texts: [&str; N], winrust_file: Option<&str>) -> 
         match parse(text) {
             Err(()) => conflicts.push(Conflict::Invalid(text.into())),
             Ok(None) => {}
+            Ok(Some(key)) if windows_history(key) => conflicts.push(Conflict::Invalid(text.into())),
             Ok(Some(key)) => {
                 if keys.contains(&Some(key)) {
                     conflicts.push(Conflict::Duplicate(text.into()));

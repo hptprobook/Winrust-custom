@@ -29,6 +29,10 @@ struct Job { era: u32, px: i32, path: PathBuf, main: isize }
 /// Files and folders share the background Shell cache. Keep shortcut overlays; the namespace rows and home folder
 /// stay system icons rather than folder previews.
 pub(crate) fn thumb_path(dir: &Path, raw_name: &str, is_dir: bool, hdr: bool) -> Option<PathBuf> {
+    if winrust_common::icon_theme::enabled() && !hdr && !crate::is_special_row(raw_name) {
+        let role = if is_dir { "folder" } else if raw_name.to_ascii_lowercase().ends_with(".txt") { "document" } else { "" };
+        if let Some(path) = winrust_common::icon_theme::lookup(&dir.join(raw_name).to_string_lossy(),role) { return Some(path.with_extension("png")); }
+    }
     if crate::icons_only::on() || hdr || crate::is_special_row(raw_name) { return None; }
     let ext = Path::new(raw_name).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
     if !is_dir && matches!(ext.as_str(), "lnk" | "url") { return None; }

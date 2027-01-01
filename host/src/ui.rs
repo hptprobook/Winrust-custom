@@ -1,7 +1,9 @@
 //! What the settings window and the tray popup show: a list of items in logical pixels. Painting and input
 //! are in `win/panel.rs`; this half is plain data, so it is tested on any OS.
 
-pub mod gaming;
+mod downloads;
+pub use downloads::summary as download_summary;
+pub mod clipboard;
 mod library;
 mod overview;
 mod pages;
@@ -18,7 +20,7 @@ use crate::{
     capture::{MAX_THICKNESS, PEN_COLORS, TOOLS},
     settings::{Background, Settings, Taskbar},
     text::Lang,
-    theme::{ACCENTS, Accent, MAX_TRANSPARENCY, Mode},
+    theme::{ACCENTS, Accent, Glass, MAX_TRANSPARENCY, Mode, SURFACES, Surface},
 };
 
 pub const WIDTH: i32 = 1024;
@@ -33,7 +35,6 @@ pub enum Page {
     #[default]
     Overview,
     Wallpaper,
-    Gaming,
     Library,
     Capture,
     Shortcuts,
@@ -44,11 +45,16 @@ pub enum Page {
     Recovery,
     Toolbar,
     Update,
+    Devices,
+    Downloads,
+    Clipboard,
 }
 
-pub const PAGES: [(Page, &str, &str); 13] = [
+/// How many excluded programs the clipboard page can list.
+pub const EXCLUDED_SHOWN: usize = 12;
+
+pub const PAGES: [(Page, &str, &str); 15] = [
     (Page::Overview, "Tổng quan", "Overview"),
-    (Page::Gaming,"Màn hình game","Gaming Display"),
     (Page::Wallpaper, "Hình nền", "Wallpaper"),
     (Page::Library,"Thư viện hình nền","Wallpaper library"),
     (Page::Capture, "Chụp màn hình", "Screenshots"),
@@ -60,6 +66,9 @@ pub const PAGES: [(Page, &str, &str); 13] = [
     (Page::Recovery, "Khôi phục", "Recovery"),
     (Page::Toolbar, "Thanh công cụ chụp", "Capture toolbar"),
     (Page::Update, "Cập nhật", "Updates"),
+    (Page::Devices, "Pin thiết bị", "Device battery"),
+    (Page::Downloads, "Tải xuống", "Downloads"),
+    (Page::Clipboard, "Bộ nhớ tạm", "Clipboard"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,17 +83,25 @@ pub enum Switch {
     PauseDisplay,
     PauseBattery,
     PauseSaver,
+    Clipboard,
+    ClipboardSecrets,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
+    Downloads(crate::downloads::Action),
+    OpenDownloads,
+    Tools,
     Go(Page),
-    Display(crate::profiles::Action),
     Library(crate::library::Action),
     Accent(Accent),
     Mode,
     Language,
-    Transparency,
+    Transparency(Surface),
+    /// Give every display the chosen one's transparency.
+    TransparencyAll,
+    /// The wallpaper page's transparency part, or back from it.
+    GlassView(bool),
     Volume,
     Layout(Layout),
     /// Edit the display at this place in the list.
@@ -96,11 +113,21 @@ pub enum Cmd {
     Pause(Target),
     Flip(Switch),
     Capture(bool),
-    /// Wait for the next key press for shortcut 0..4.
+    /// Something pressed in the clipboard popup.
+    Clip(crate::clipboard::popup::Action),
+    ClipboardOpen,
+    ClipboardPause,
+    ClipboardClear,
+    ClipboardAdd,
+    /// Take the program at this place off the exclusion list.
+    ClipboardRemove(usize),
+    ClipboardDefaults,
+    /// Wait for the next key press for shortcut 0..5.
     EditKey(usize),
     ClearKey(usize),
     ResetKeys,
     OpenExplorer,
+    ManageApps,
     ShowDesktop,
     RestartParts,
     SettingsFile,
@@ -118,6 +145,8 @@ pub enum Cmd {
     /// Move it one place; true = later.
     ToolShift(usize, bool),
     ToolReset,
+    /// Show or hide the battery of the device at this place in the list.
+    DeviceShow(usize),
     OpenUpdate,
     CheckUpdate,
     UpdateNow,
@@ -135,13 +164,14 @@ pub enum Cmd {
     Pick(usize),
     ApplyPick,
     CancelPick,
-    ProfileMenu,
     Search,
     Appearance,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
+    /// A clipboard entry: two lines beside a picture slot.
+    Clip { on: bool, mark: &'static str },
     /// A line of the tray popup or of the search results.
     Nav { on: bool },
     /// A sidebar row with its icon.
@@ -255,7 +285,7 @@ impl UpdateView {
 /// What the pages show besides the settings.
 #[derive(Clone, Default)]
 pub struct View {
-    pub display:crate::profiles::DisplayView,
+    pub downloads:crate::downloads::View,
     pub library:crate::library::View,
     pub wall: Wall,
     pub settings: Settings,
@@ -270,10 +300,20 @@ pub struct View {
     pub editing_key: Option<usize>,
     pub update: UpdateView,
     pub popup: Popup,
+    /// Wireless devices with a battery, as last read.
+    pub devices: Vec<crate::battery::Device>,
+    /// The wallpaper page shows its transparency part.
+    pub glass: bool,
+    /// Battery saver is on: every background is solid.
+    pub saver: bool,
+    /// The bar is solid under a maximized window.
+    pub solid_when_maximized: bool,
     /// Which background the wallpaper page edits; Windows' when unset.
     pub layer: Option<Target>,
     /// The library file marked there, not yet applied.
     pub pick: Option<(usize, String)>,
+    /// Why the clipboard history cannot be used.
+    pub clipboard_problem: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -333,10 +373,11 @@ pub fn page_items(view: &View, page: Page) -> Vec<Item> {
     let mut b = Builder { lang: view.settings.language, items: Vec::new() };
     shell::frame(&mut b, view, page);
     match page {
+        Page::Downloads => downloads::page(&mut b, &view.downloads),
         Page::Overview => overview::page(&mut b, view),
-        Page::Gaming => gaming::page(&mut b, view),
         Page::Wallpaper => wallpaper::page(&mut b, view),
         Page::Library => library::page(&mut b, view),
+        Page::Clipboard => clipboard::page(&mut b, view),
         _ => pages::page(&mut b, view, page),
     }
     shell::popups(&mut b, view);
@@ -364,21 +405,31 @@ pub fn tray_items(view: &View) -> (Vec<Item>, i32) {
     let taskbar = if s.taskbar == Taskbar::WinApril { b.t("Dùng thanh tác vụ Windows", "Use the Windows taskbar") } else { b.t("Dùng thanh tác vụ WinApril", "Use the WinApril taskbar") };
     let mut rows = vec![
         (b.t("Bảng điều khiển", "Control panel"), Cmd::OpenPanel),
+        (downloads::summary(&view.downloads, s.language), Cmd::OpenDownloads),
         (b.t("Chụp một vùng", "Capture region"), Cmd::Capture(false)),
         (b.t("Chụp toàn màn hình", "Capture full screen"), Cmd::Capture(true)),
         ("Explorer".to_string(), Cmd::OpenExplorer),
-        (format!("{} #{}",b.t("Màn hình game","Apply display"),view.display.slot+1),Cmd::Display(crate::profiles::Action::Apply)),
-        (b.t("Khôi phục màn hình","Restore display"),Cmd::Display(crate::profiles::Action::Undo)),
+        (b.t("Quản lý ứng dụng", "Manage apps"), Cmd::ManageApps),
         (taskbar, Cmd::Flip(Switch::WinAprilShell)),
         (paused, Cmd::Pause(Target::Windows)),
         (format!("{}: {}", b.t("Sáng / tối", "Light / dark"), mode_name(s.mode, s.language)), Cmd::Mode),
         (b.t("Khôi phục giao diện Windows", "Restore the Windows desktop"), Cmd::Restore(false)),
         (b.t("Thoát", "Exit"), Cmd::Exit),
     ];
+    if s.clipboard {
+        let pause = if s.clipboard_paused { b.t("Tiếp tục lưu bộ nhớ tạm", "Resume clipboard history") } else { b.t("Tạm dừng lưu bộ nhớ tạm", "Pause clipboard history") };
+        rows.insert(3, (b.t("Lịch sử bộ nhớ tạm", "Clipboard history"), Cmd::ClipboardOpen));
+        rows.insert(4, (pause, Cmd::ClipboardPause));
+    }
     if let Some(version) = view.update.news() {
         rows.insert(0, (format!("● {} {version}", b.t("Cập nhật", "Update to")), Cmd::OpenUpdate));
     }
     let mut y = 46;
+    for d in view.devices.iter().filter(|d| !s.battery_hidden.contains(&d.name)).take(6) {
+        let charging = if d.charging { " ⚡" } else { "" };
+        b.push(16, y, TRAY_WIDTH - 32, 22, Kind::Text, format!("{}: {}{charging}", d.name, d.level()), String::new(), None);
+        y += 24;
+    }
     for (text, cmd) in rows {
         b.push(8, y, TRAY_WIDTH - 16, 36, Kind::Nav { on: false }, text, String::new(), Some(cmd));
         y += 38;

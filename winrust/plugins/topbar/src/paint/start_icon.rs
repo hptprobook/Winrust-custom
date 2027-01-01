@@ -253,6 +253,10 @@ unsafe fn load_cached(ico_req: i32) -> Cached {
 
 /// Draws the user's custom Start icon if available. Returns `false` so callers fall back to the theme logo.
 pub(crate) unsafe fn draw(dc: HDC, r: RECT, hover: f32, press: f32) -> bool {
+    let d = (r.right-r.left).min(r.bottom-r.top)*2/3;
+    if let Some(ic) = winrust_common::icon_theme::icon("", "window", d) {
+        return DrawIconEx(dc,(r.left+r.right-d)/2,(r.top+r.bottom-d)/2,ic,d,d,0,null_mut(),DI_NORMAL)!=0;
+    }
     let slot = (r.right - r.left).min(r.bottom - r.top);
     let scale = display_scale();
     let side = custom_box(slot, logo::navigation_px(r), scale, hover, press);

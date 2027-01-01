@@ -7,9 +7,8 @@ use winapril::{
     library::{self, Action},
     settings::Background,
     displays::Layout,
-    theme::Colors,
-    ui::{self, gaming, wallpaper::{layer_name, layout_name}, Cmd, Item, Kind, Page, Popup, Rect, Target, View},
-    profiles,
+    theme::{Colors, Surface},
+    ui::{self, wallpaper::{layer_name, layout_name}, Cmd, Item, Kind, Page, Popup, Rect, Target, View},
 };
 use std::{cell::RefCell, path::PathBuf, ptr::null_mut};
 use windows_sys::Win32::{
@@ -20,6 +19,8 @@ use windows_sys::Win32::{
 
 const CLASS: &str = "WinAprilPanel";
 const FADE: usize = 2;
+/// A dragged transparency slider reaches the parts about 30 times a second.
+const PREVIEW: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// What the host tells the windows to show.
@@ -46,6 +47,9 @@ struct Window {
     editing: Option<(usize, hotkey::Recorder)>,
     /// A slider being dragged, and its value so far.
     drag: Option<(Cmd, Rect, u8, u8)>,
+    preview_pending: bool,
+    /// The wallpaper page shows its transparency part.
+    glass: bool,
     /// A preview or library card pressed, and where: it may be dragged onto a display.
     carry: Option<(Cmd, i32, i32)>,
     opacity: u8,
@@ -187,7 +191,7 @@ fn create(slot: &'static Slot, state: State, tray: bool, page: Page) {
         let mut animate = 0i32;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut animate).cast(), 0);
         let opacity = if animate != 0 && state.colors.effects { 40 } else { 255 };
-        slot.set(Some(Window { hwnd, tray, page, items: Vec::new(), height, scale, hover: None, focus: None, editing: None, drag: None, carry: None, opacity, drawn: String::new(), video: None, popup: Popup::None, layer: Target::Windows, pick: None, swallow: false, state }));
+        slot.set(Some(Window { hwnd, tray, page, items: Vec::new(), height, scale, hover: None, focus: None, editing: None, drag: None, preview_pending: false, glass: false, carry: None, opacity, drawn: String::new(), video: None, popup: Popup::None, layer: Target::Windows, pick: None, swallow: false, state }));
         on(hwnd, Window::refresh);
         if !tray {
             DragAcceptFiles(hwnd, 1);
@@ -212,6 +216,7 @@ impl Window {
         }
         if page != self.page {
             (self.focus, self.hover, self.pick) = (None, None, None);
+            self.glass = false;
         }
         self.page = page;
         self.popup = Popup::None;
@@ -222,6 +227,7 @@ impl Window {
         view.editing_key = self.editing.map(|(index, _)| index);
         view.popup = self.popup.clone();
         view.layer = Some(self.layer);
+        view.glass = self.glass;
         if let Some((cmd, _, value, _)) = self.drag {
             match cmd {
                 Cmd::Volume => {
@@ -231,12 +237,13 @@ impl Window {
                     view.settings.volume = value;
                 }
                 Cmd::Thickness => view.settings.pen_thickness = value.max(1),
-                _ => {
+                Cmd::Transparency(surface) => {
                     if let Some(tile) = view.wall.monitors.get_mut(view.wall.selected) {
-                        tile.transparency = value;
+                        tile.transparency.set(surface, value);
                     }
-                    view.settings.transparency = value;
+                    view.settings.transparency.set(surface, value);
                 }
+                _ => {}
             }
         }
         if shows_library(self.page) {
@@ -266,6 +273,13 @@ impl Window {
         let display = sys::window_display(self.hwnd);
         if let Some((_, alpha)) = self.state.see_through.iter().find(|(device, _)| *device == display) {
             colors.alpha = *alpha;
+        }
+        // the panel's own slider shows here at once, when it is this display's
+        if let Some((Cmd::Transparency(Surface::Panel), _, value, _)) = self.drag
+            && colors.effects
+            && (view.wall.layout != Layout::Each || self.state.see_through.get(view.wall.selected).is_none_or(|(device, _)| *device == display))
+        {
+            colors.alpha = 100 - value.min(100);
         }
         let drawn = format!("{:?}{:?}{:?}{:?}{:?}", self.items, colors, self.hover, self.focus, preview);
         if drawn != self.drawn {
@@ -526,6 +540,13 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
         Cmd::Search => {
             on(hwnd, Window::open_search);
         }
+        Cmd::GlassView(glass) => {
+            on(hwnd, |w| {
+                w.glass = glass;
+                w.focus = None;
+                w.refresh();
+            });
+        }
         Cmd::Appearance => {
             on(hwnd, |w| {
                 w.popup = if w.popup == Popup::Appearance { Popup::None } else { Popup::Appearance };
@@ -577,13 +598,6 @@ fn run(hwnd: HWND, cmd: Cmd, value: Option<u8>) {
                 if let Some(choice) = sys::menu(hwnd, &layouts.map(|l| layout_name(l, lang))) {
                     super::command(Cmd::Layout(layouts[choice]), None);
                 }
-            }
-        }
-        Cmd::ProfileMenu => {
-            if let Some(lang) = on(hwnd, |w| w.state.view.settings.language)
-                && let Some(choice) = sys::menu(hwnd, &gaming::names(lang))
-            {
-                super::command(Cmd::Display(profiles::Action::Card(choice)), None);
             }
         }
         Cmd::Minimize => unsafe {
@@ -664,9 +678,32 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     w.hover = w.at(x, y);
                     w.refresh();
                 });
-                // the see-through amount shows while the slider moves
-                if let Some(Some((Cmd::Transparency, _, value, _))) = on(hwnd, |w| w.drag) {
-                    super::preview_transparency(value);
+                // the see-through amount shows while the slider moves; a timer already set is left to fire
+                if on(hwnd, |w| matches!(w.drag, Some((Cmd::Transparency(_), ..))) && !std::mem::replace(&mut w.preview_pending, true)) == Some(true) {
+                    SetTimer(hwnd, PREVIEW, 33, None);
+                }
+            }
+            WM_TIMER if wp == PREVIEW => {
+                KillTimer(hwnd, PREVIEW);
+                let drag = on(hwnd, |w| {
+                    w.preview_pending = false;
+                    w.drag
+                });
+                if let Some(Some((Cmd::Transparency(surface), _, value, _))) = drag {
+                    super::preview_transparency(surface, value);
+                }
+            }
+            // the drag was taken away (Alt+Tab, a system dialog): back to what is saved
+            WM_CAPTURECHANGED => {
+                let dropped = on(hwnd, |w| {
+                    let dragged = w.drag.take().is_some();
+                    if dragged {
+                        w.refresh();
+                    }
+                    dragged
+                });
+                if dropped == Some(true) {
+                    super::republish();
                 }
             }
             WM_MOUSELEAVE => {

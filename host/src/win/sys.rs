@@ -122,6 +122,14 @@ pub fn set_wallpaper(path: &str) -> bool {
 }
 
 pub fn pick_file(owner: HWND, title: &str, filter: &str) -> Option<String> {
+    pick_one(owner,title,filter,0)
+}
+
+pub fn shortcut(owner:HWND,title:&str)->Option<String>{
+    pick_one(owner,title,"Windows|*.lnk",OFN_NODEREFERENCELINKS)
+}
+
+fn pick_one(owner:HWND,title:&str,filter:&str,flags:u32)->Option<String>{
     // "Name|*.a;*.b" -> the double-zero terminated pairs the dialog wants
     let filter: Vec<u16> = filter.split('|').flat_map(|p| p.encode_utf16().chain([0])).chain([0]).collect();
     let title = wide(title);
@@ -134,7 +142,7 @@ pub fn pick_file(owner: HWND, title: &str, filter: &str) -> Option<String> {
         dialog.lpstrTitle = title.as_ptr();
         dialog.lpstrFile = file.as_mut_ptr();
         dialog.nMaxFile = file.len() as u32;
-        dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        dialog.Flags = flags | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if GetOpenFileNameW(&mut dialog) == 0 {
             return None;
         }
@@ -145,6 +153,14 @@ pub fn pick_file(owner: HWND, title: &str, filter: &str) -> Option<String> {
 
 /// Several files with Ctrl or Shift. Empty when cancelled; `Err` when the choice was too large.
 pub fn pick_files(owner: HWND, title: &str, filter: &str) -> Result<Vec<String>, ()> {
+    pick_many(owner, title, filter, 0)
+}
+
+pub fn pick_icon_targets(owner: HWND, title: &str, filter: &str) -> Result<Vec<String>, ()> {
+    pick_many(owner, title, filter, OFN_NODEREFERENCELINKS)
+}
+
+fn pick_many(owner: HWND, title: &str, filter: &str, flags:u32) -> Result<Vec<String>, ()> {
     let filter: Vec<u16> = filter.split('|').flat_map(|p| p.encode_utf16().chain([0])).chain([0]).collect();
     let title = wide(title);
     let mut files = vec![0u16; 1 << 18];
@@ -156,7 +172,7 @@ pub fn pick_files(owner: HWND, title: &str, filter: &str) -> Result<Vec<String>,
         dialog.lpstrTitle = title.as_ptr();
         dialog.lpstrFile = files.as_mut_ptr();
         dialog.nMaxFile = files.len() as u32;
-        dialog.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        dialog.Flags = flags | OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if GetOpenFileNameW(&mut dialog) == 0 {
             return if CommDlgExtendedError() == FNERR_BUFFERTOOSMALL { Err(()) } else { Ok(Vec::new()) };
         }
