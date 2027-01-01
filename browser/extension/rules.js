@@ -1,11 +1,11 @@
 // Shared by the worker, the popup and the options page.
 const HOST = 'org.winapril.downloads'
 // The same list as host/src/downloads/names.rs (a test compares them).
-const DANGEROUS = ['appinstaller','application','appref-ms','appx','appxbundle','bat','chm','cmd','com','cpl','diagcab','dll','docm','exe','gadget','hta','inf','jar','js','jse','lnk','msc','msi','msix','msixbundle','msp','pif','pptm','ps1','psm1','reg','scf','scr','settingcontent-ms','sys','url','vb','vbe','vbs','wsf','wsh','xlsm']
+const DANGEROUS = ['appinstaller','application','appref-ms','bat','chm','cmd','com','cpl','diagcab','dll','docm','gadget','hta','inf','jar','js','jse','lnk','msc','msp','pif','pptm','ps1','psm1','reg','scf','scr','settingcontent-ms','sys','url','vb','vbe','vbs','wsf','wsh','xlsm']
+// Chrome calls these 'file' until it has checked them.
+const INSTALLERS = ['appx','appxbundle','exe','msi','msix','msixbundle']
 const FILES = ['7z','aac','apk','avi','bin','bz2','csv','deb','dmg','doc','docx','epub','flac','gz','img','iso','m4a','m4v','mkv','mov','mp3','mp4','mpg','odp','ods','odt','ogg','pdf','pkg','ppt','pptx','rar','rpm','tar','tgz','torrent','wav','webm','wmv','xls','xlsx','xz','zip','zst']
 const MEDIA = ['mp4','webm','m3u8','mpd']
-const vi = chrome.i18n.getUILanguage().startsWith('vi')
-const t = (a, b) => vi ? a : b
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
 /** A public HTTP(S) link without a user name or password, or null. */
@@ -33,7 +33,7 @@ const sites = text => [...new Set(String(text || '').toLowerCase().split(/[\s,]+
 }).filter(Boolean))].slice(0, 200)
 const types = text => [...new Set(String(text || '').toLowerCase().split(/[\s,]+/).map(s => s.replace(/^\*?\./, '')).filter(s => /^[a-z0-9-]{1,20}$/.test(s)))].slice(0, 100)
 
-const DEFAULTS = {takeover: false, scope: 'all', sites: [], excludeSites: [], excludeTypes: []}
+const DEFAULTS = {takeover: true, scope: 'all', sites: [], excludeSites: [], excludeTypes: []}
 const settings = async () => ({...DEFAULTS, ...(await chrome.storage.local.get('settings')).settings})
 
 /** Why the browser keeps this download; '' when WinApril may take it over. There is no size limit. */
@@ -42,14 +42,15 @@ function keeps(item, choice, method) {
   if (item.incognito) return 'incognito'
   if (item.byExtensionId) return 'extension'
   if (item.state !== 'in_progress' || item.paused) return 'state'
-  if (item.danger !== 'safe' && item.danger !== 'accepted') return 'dangerous'
   const url = link(item.finalUrl || item.url)
   if (!url || !link(item.url)) return 'scheme'
-  // unknown means the request was not seen: it may have been a form post
-  if (method !== 'GET') return 'method'
+  // not seen (a download link, or a sleeping worker): WinApril must then get the very same size
+  if (method === 'POST' || (!method && !(item.totalBytes > 0))) return 'method'
   if (/^(text\/html|application\/xhtml)/i.test(item.mime || '')) return 'page'
   const names = [typeOf(item.filename), typeOf(urlName(url))]
   if (names.some(x => DANGEROUS.includes(x))) return 'dangerous'
+  const unchecked = item.danger === 'file' && names.some(x => INSTALLERS.includes(x))
+  if (item.danger !== 'safe' && item.danger !== 'accepted' && !unchecked) return 'dangerous'
   if (names.some(x => x === 'm3u8' || x === 'mpd')) return 'type'
   if (names.some(x => choice.excludeTypes.includes(x))) return 'excluded'
   const from = link(item.referrer)
@@ -61,29 +62,34 @@ function keeps(item, choice, method) {
 
 function explain(code) {
   const text = {
-    not_registered: t('Chưa kết nối: mở WinApril › Tải xuống › Trình duyệt, bấm Kết nối.', 'Not connected: open WinApril › Downloads › Browsers and press Connect.'),
-    forbidden: t('Cầu nối không nhận tiện ích này. Hãy nạp tiện ích từ thư mục của WinApril.', 'The bridge refuses this extension. Load it from WinApril’s folder.'),
-    no_answer: t('Cầu nối không phản hồi. Hãy cài lại hoặc kết nối lại.', 'The bridge did not answer. Reinstall or reconnect.'),
-    timeout: t('WinApril phản hồi quá chậm.', 'WinApril took too long to answer.'),
-    version: t('WinApril và tiện ích khác phiên bản: cập nhật rồi bấm ↻ tiện ích.', 'WinApril and the extension differ in version: update, then reload the extension.'),
-    app: t('Không mở được WinApril.', 'WinApril could not be started.'),
-    dangerous: t('Tệp chạy được: để trình duyệt tải.', 'Runnable file: the browser keeps it.'),
-    auth: t('Cần đăng nhập: để trình duyệt tải.', 'Sign-in needed: the browser keeps it.'),
-    html: t('Máy chủ trả về trang web, không phải tệp.', 'The server returned a web page, not a file.'),
-    size: t('Kích thước khác với trình duyệt nhận.', 'The size differs from what the browser got.'),
-    gone: t('Liên kết không còn hoặc đã hết hạn.', 'The link is gone or expired.'),
-    server: t('Máy chủ báo lỗi.', 'The server reported an error.'),
-    network: t('Lỗi mạng.', 'Network error.'),
-    redirect: t('Chuyển hướng không an toàn.', 'Unsafe redirect.'),
-    duplicate: t('Liên kết đã có trong hàng đợi.', 'The link is already queued.'),
-    full: t('Hàng đợi WinApril đã đầy.', 'The WinApril queue is full.'),
-    disk: t('WinApril không ghi được hàng đợi.', 'WinApril cannot write its queue.'),
-    protected: t('Nội dung được bảo vệ: không hỗ trợ.', 'Protected content: not supported.'),
-    unsupported: t('Không hỗ trợ (trực tiếp, mã hóa hoặc định dạng lạ).', 'Not supported (live, encrypted or unknown format).'),
-    type: t('Loại liên kết không được hỗ trợ.', 'This kind of link is not supported.'),
-    cancelled: t('Đã hủy trong WinApril.', 'Cancelled in WinApril.')
+    not_registered: 'Chưa kết nối: mở WinApril › Tải xuống › Trình duyệt, bấm Kết nối.',
+    forbidden: 'Cầu nối không nhận tiện ích này. Hãy nạp tiện ích từ thư mục của WinApril.',
+    no_answer: 'Cầu nối không phản hồi. Hãy cập nhật WinApril hoặc kết nối lại.',
+    timeout: 'WinApril phản hồi quá chậm.',
+    version: 'WinApril và tiện ích khác phiên bản: cập nhật rồi tải lại tiện ích.',
+    app: 'Không mở được WinApril.',
+    dangerous: 'Tệp script hoặc bị Chrome cảnh báo.',
+    auth: 'Máy chủ từ chối, kể cả khi gửi kèm đăng nhập.',
+    html: 'Máy chủ trả về trang web, không phải tệp.',
+    size: 'Kích thước khác với Chrome nhận.',
+    gone: 'Liên kết không còn hoặc đã hết hạn.',
+    server: 'Máy chủ báo lỗi.',
+    network: 'Lỗi mạng.',
+    redirect: 'Chuyển hướng không an toàn.',
+    duplicate: 'Liên kết đã có trong hàng đợi.',
+    full: 'Hàng đợi WinApril đã đầy.',
+    disk: 'WinApril không ghi được hàng đợi.',
+    protected: 'Nội dung được bảo vệ: không hỗ trợ.',
+    unsupported: 'Không hỗ trợ (trực tiếp, mã hóa hoặc định dạng lạ).',
+    type: 'Loại liên kết không được hỗ trợ.',
+    cancelled: 'Đã hủy trong WinApril.',
+    method: 'Tệp gửi qua biểu mẫu.',
+    scheme: 'Tệp được tạo ngay trong trang (blob:).',
+    page: 'Đây là một trang web.',
+    excluded: 'Bị loại trong Cài đặt.',
+    site: 'Trang này chưa được chọn trong Cài đặt.'
   }
-  return text[code] || t('Không thực hiện được.', 'It did not work.')
+  return text[code] || 'Không thực hiện được.'
 }
 
 async function native(message, ms = 20000) {

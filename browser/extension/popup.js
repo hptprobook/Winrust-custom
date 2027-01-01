@@ -6,81 +6,85 @@ function button(id, text, run) {
   b.disabled = false
   b.onclick = run
 }
-const originOf = u => u.protocol + '//' + u.hostname + '/*'
 const inPage = async (tabId, func) => (await chrome.scripting.executeScript({target: {tabId}, func}))[0]?.result || []
 
+function state(ok, text) {
+  el('state').dataset.ok = ok
+  el('state').textContent = text
+}
 async function connection() {
   const reply = await ping()
-  if (!reply.ok) return explain(reply.error)
-  if (reply.version !== chrome.runtime.getManifest().version) return explain('version')
-  return reply.app
-    ? t('Đã kết nối với WinApril.', 'Connected to WinApril.')
-    : t('Cầu nối tốt. WinApril đang đóng, sẽ tự mở khi có lượt tải.', 'Bridge ready. WinApril is closed and starts with a download.')
+  const mine = chrome.runtime.getManifest().version
+  if (reply.ok && reply.version === mine) return state(true, reply.app ? 'Đã kết nối' : 'Sẵn sàng, WinApril sẽ tự mở')
+  state(false, reply.ok || reply.error === 'version' ? 'Cần cập nhật WinApril' : 'Chưa kết nối')
+  el('warn').textContent = reply.ok
+    ? `WinApril đang là bản ${reply.version}, tiện ích là ${mine}. Cập nhật WinApril rồi tải lại tiện ích.`
+    : explain(reply.error)
+  el('warn').hidden = false
 }
 
-async function setSites(change) {
-  const {playerSites = []} = await chrome.storage.local.get('playerSites')
-  await chrome.storage.local.set({playerSites: change(playerSites)})
-  await chrome.runtime.sendMessage({type: 'sync'})
-}
-async function enable(tabId, origins) {
-  if (!await chrome.permissions.request({origins})) return
-  await setSites(list => [...new Set([...list, ...origins])])
-  await chrome.scripting.executeScript({target: {tabId, allFrames: true}, files: ['players.js']}).catch(() => {})
-  window.close()
+async function takeoverSwitch() {
+  const show = choice => {
+    el('takeover').checked = choice.takeover
+    el('takeover-note').textContent = choice.takeover
+      ? 'Lượt tải của Chrome được chuyển sang WinApril.'
+      : 'Đang tắt, Chrome tự tải.'
+    el('bypass').hidden = !choice.takeover
+  }
+  let choice = await settings()
+  button('bypass', 'Lượt kế tiếp để Chrome tải', async () => {
+    await chrome.storage.local.set({bypassUntil: Date.now() + 60000})
+    el('bypass').disabled = true
+    el('bypass').textContent = 'Bỏ qua một lượt trong 60 giây'
+  })
+  show(choice)
+  el('takeover').onchange = async () => {
+    choice = {...await settings(), takeover: el('takeover').checked}
+    await chrome.storage.local.set({settings: choice})
+    show(choice)
+  }
 }
 
 async function page() {
   const [tab] = await chrome.tabs.query({active: true, currentWindow: true})
   const site = link(tab?.url)
-  if (!site) { el('site').textContent = t('Trang này không hỗ trợ.', 'This page is not supported.'); return }
-  const origin = originOf(site)
-  const {playerSites = []} = await chrome.storage.local.get('playerSites')
-  const on = playerSites.includes(origin) && await chrome.permissions.contains({origins: [origin]})
-  el('site').textContent = site.hostname + ' · ' + (on
-    ? t('Đã bật nút tải video.', 'Video buttons are on.')
-    : t('Chưa bật nút tải video.', 'Video buttons are off.'))
-  button('toggle', on ? t('Tắt nút video ở trang này', 'Turn video buttons off here') : t('Bật nút video ở trang này', 'Turn video buttons on here'), async () => {
-    if (!on) return enable(tab.id, [origin])
-    await setSites(list => list.filter(o => o !== origin))
-    await chrome.tabs.sendMessage(tab.id, {disable: true}).catch(() => {})
-    window.close()
-  })
-  // players inside frames of other sites need those sites allowed too
-  const frames = await inPage(tab.id, () => [...document.querySelectorAll('iframe[src]')].map(f => f.src)).catch(() => [])
-  const others = [...new Set(frames.map(link).filter(Boolean).map(originOf))].filter(o => o !== origin && !playerSites.includes(o)).slice(0, 10)
-  if (on && others.length) button('frames', t('Cho phép khung nhúng: ', 'Allow embedded frames: ') + others.map(o => new URL(o.slice(0, -1)).hostname).join(', '), () => enable(tab.id, others))
-  button('collect', t('Tìm liên kết tệp trên trang', 'Find file links on this page'), async () => {
+  if (!site) return
+  el('site').textContent = 'Trang này · ' + site.hostname
+  el('here').hidden = false
+  const {playerOff = []} = await chrome.storage.local.get('playerOff')
+  el('video').checked = !playerOff.includes(site.hostname)
+  el('video').onchange = async () => {
+    const {playerOff = []} = await chrome.storage.local.get('playerOff')
+    const others = playerOff.filter(h => h !== site.hostname)
+    await chrome.storage.local.set({playerOff: el('video').checked ? others : [...others, site.hostname]})
+  }
+  button('collect', 'Tìm tệp trên trang này', async () => {
     const hrefs = await inPage(tab.id, () => [...document.querySelectorAll('a[href]')].map(a => a.href)).catch(() => [])
-    const found = [...new Set(hrefs.map(link).filter(u => u && FILES.includes(typeOf(urlName(u)))).map(u => u.href))].slice(0, 100)
+    const types = [...FILES, ...INSTALLERS]
+    const found = [...new Set(hrefs.map(link).filter(u => u && types.includes(typeOf(urlName(u)))).map(u => u.href))].slice(0, 100)
     el('collect').disabled = true
-    if (!found.length) { el('collect').textContent = t('Không thấy liên kết tệp', 'No file links found'); return }
-    button('send', t(`Gửi ${found.length} liên kết tới WinApril`, `Send ${found.length} links to WinApril`), async () => {
+    if (!found.length) { el('collect').textContent = 'Không thấy tệp nào'; return }
+    el('collect').hidden = true
+    button('send', `Gửi ${found.length} tệp tới WinApril`, async () => {
       el('send').disabled = true
       const reply = await native({v: 2, op: 'add', items: found.map(url => ({id: newId(), url}))})
       el('send').textContent = reply.ok
-        ? t(`Đã thêm ${reply.added}, đã có ${reply.duplicate}, bỏ ${reply.rejected}`, `Added ${reply.added}, already there ${reply.duplicate}, refused ${reply.rejected}`)
+        ? `Đã thêm ${reply.added}, đã có ${reply.duplicate}, bỏ ${reply.rejected}`
         : explain(reply.error)
     })
   })
 }
 
 async function start() {
-  el('options').textContent = t('Cài đặt và thêm nhiều liên kết', 'Settings and bulk links')
-  el('options').onclick = () => chrome.runtime.openOptionsPage()
-  const choice = await settings()
-  if (choice.takeover) button('bypass', t('Để trình duyệt tải lượt kế tiếp', 'Let the browser take the next download'), async () => {
-    await chrome.storage.local.set({bypassUntil: Date.now() + 60000})
-    el('bypass').disabled = true
-    el('bypass').textContent = t('Bỏ qua một lượt trong 60 giây', 'Skipping one download for 60 seconds')
-  })
-  const {recent = []} = await chrome.storage.local.get('recent')
-  for (const r of recent) {
-    const li = document.createElement('li')
-    li.textContent = (r.name ? r.name + ': ' : '') + explain(r.code)
-    el('recent').append(li)
+  el('options').onclick = el('many').onclick = () => chrome.runtime.openOptionsPage()
+  await takeoverSwitch()
+  const {last} = await chrome.storage.local.get('last')
+  // an old reason no longer explains anything
+  if (last && Date.now() - last.at < 24 * 3600 * 1000) {
+    el('last').textContent = `Vừa rồi Chrome tự tải ${last.name || 'một tệp'}: ${explain(last.code)}`
+    el('last').hidden = false
   }
-  connection().then(text => { el('state').textContent = text })
+  connection()
   await page()
 }
-start().catch(() => { el('site').textContent = t('Trang này không hỗ trợ.', 'This page is not supported.') })
+start()

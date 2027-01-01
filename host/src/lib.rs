@@ -4,6 +4,8 @@ pub mod battery;
 pub mod canvas;
 pub mod capture;
 pub mod clipboard;
+#[cfg(windows)]
+pub mod dpapi;
 pub mod displays;
 pub mod hotkey;
 pub mod original;

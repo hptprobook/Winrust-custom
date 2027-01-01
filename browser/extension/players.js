@@ -1,8 +1,13 @@
 ;(() => {
   if (globalThis.winAprilActive) return
   globalThis.winAprilActive = true
-  const vi = chrome.i18n.getUILanguage().startsWith('vi')
-  const t = (a, b) => vi ? a : b
+  // the site in the address bar, also inside a frame from elsewhere
+  let site = ''
+  try { site = new URL(location.ancestorOrigins?.[location.ancestorOrigins.length - 1] || location.href).hostname } catch {}
+  let off = false
+  const turned = list => { off = (list || []).includes(site) }
+  chrome.storage.local.get('playerOff').then(v => turned(v.playerOff))
+  chrome.storage.onChanged.addListener(changes => { if (changes.playerOff) turned(changes.playerOff.newValue) })
   const items = new Map()
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
   const parse = (src, kinds) => {
@@ -11,7 +16,7 @@
       return /^https?:$/.test(u.protocol) && !u.username && !u.password && kinds.test(u.pathname) ? u.href : null
     } catch { return null }
   }
-  const label = t('Tải bằng WinApril', 'Save with WinApril')
+  const label = 'Tải bằng WinApril'
   const short = url => { const u = new URL(url); return u.hostname + ' · ' + u.pathname.split('/').pop().slice(0, 40) }
 
   /** Playlists this frame has loaded, for a player whose own address is only a blob. */
@@ -57,35 +62,34 @@
 
   async function save(item, url, extra) {
     const id = item.id
-    if (!confirm(t('Bạn có quyền tải video này?', 'Do you have permission to save this video?') + '\n' + new URL(url).hostname)) return finish(item, label, true)
     item.busy = item.button.disabled = true
     const reply = await chrome.runtime.sendMessage({type: 'save', id, url, ...extra}).catch(() => null)
     if (item.id !== id) return
     if (reply?.ok) {
       item.saved = true
-      return finish(item, t('Đã xếp hàng trong WinApril', 'Queued in WinApril'), false)
+      return finish(item, 'Đã xếp hàng trong WinApril', false)
     }
     // the same ID again, so a lost answer cannot queue it twice
-    finish(item, reply?.error === 'protected' ? t('Nội dung được bảo vệ', 'Protected content')
-      : t('Chưa được · Thử lại', 'Not confirmed · Retry'), reply?.error !== 'protected')
+    finish(item, reply?.error === 'protected' ? 'Nội dung được bảo vệ'
+      : 'Chưa được · Thử lại', reply?.error !== 'protected')
   }
 
   async function take(item, url) {
     if (!/\.(m3u8|mpd)$/i.test(new URL(url).pathname)) return save(item, url)
     item.busy = item.button.disabled = true
-    item.button.textContent = t('Đang xem chất lượng…', 'Reading qualities…')
+    item.button.textContent = 'Đang xem chất lượng…'
     const id = item.id
     const reply = await chrome.runtime.sendMessage({type: 'probe', url}).catch(() => null)
     if (item.id !== id) return
     if (!reply?.ok) {
-      return finish(item, reply?.error === 'protected' ? t('Nội dung được bảo vệ', 'Protected content')
-        : reply?.error === 'unsupported' ? t('Không hỗ trợ (trực tiếp hoặc mã hóa)', 'Unsupported (live or encrypted)')
-        : t('Không đọc được · Thử lại', 'Could not read · Retry'), reply?.error !== 'protected' && reply?.error !== 'unsupported')
+      return finish(item, reply?.error === 'protected' ? 'Nội dung được bảo vệ'
+        : reply?.error === 'unsupported' ? 'Không hỗ trợ (trực tiếp hoặc mã hóa)'
+        : 'Không đọc được · Thử lại', reply?.error !== 'protected' && reply?.error !== 'unsupported')
     }
     const qualities = reply.qualities || []
     item.busy = false
     if (qualities.length < 2) return save(item, url)
-    finish(item, t('Chọn chất lượng:', 'Choose a quality:'), true)
+    finish(item, 'Chọn chất lượng:', true)
     choose(item, qualities.map(quality => ({text: quality, run: () => save(item, url, {quality, qualities})})))
   }
 
@@ -97,41 +101,39 @@
     // one blob player and one playlist can only belong together; anything else is asked
     const blobs = [...items.values()].filter(i => i.blob).length
     if (found.length === 1 && blobs === 1) return take(item, found[0])
-    if (!found.length) return finish(item, t('Không thấy tệp tải được', 'No downloadable file found'), true)
-    finish(item, t('Chọn nguồn video:', 'Choose the video source:'), true)
+    if (!found.length) return finish(item, 'Không thấy tệp tải được', true)
+    finish(item, 'Chọn nguồn video:', true)
     choose(item, found.map(url => ({text: short(url), run: () => take(item, url)})))
   }
 
   function update() {
     for (const [v, item] of items) if (!v.isConnected) { item.host.remove(); items.delete(v) }
+    let listed
     for (const v of document.querySelectorAll('video')) {
       const item = items.get(v) || attach(v)
       const r = v.getBoundingClientRect()
-      item.host.hidden = r.width < 160 || r.height < 90 || r.bottom < 30 || r.top > innerHeight
+      const small = r.width < 160 || r.height < 90 || r.bottom < 30 || r.top > innerHeight
       item.host.style.top = Math.max(0, r.top + 8) + 'px'
       item.host.style.left = Math.max(0, r.left + 8) + 'px'
       const src = v.currentSrc || v.src || v.querySelector?.('source')?.src || ''
       const locked = !!v.mediaKeys || !!item.encrypted
+      const blob = !locked && src.startsWith('blob:')
+      const url = locked ? null : parse(src, /\.(mp4|webm|m3u8|mpd)$/i)
+      // the script is on every page: show a button only where there is something to save
+      item.host.hidden = off || small || !(url || (blob && (listed ??= manifests()).length))
       if (item.src === src && item.protected === locked) continue
       item.src = src
       item.protected = locked
-      item.blob = !locked && src.startsWith('blob:')
-      item.url = locked ? null : parse(src, /\.(mp4|webm|m3u8|mpd)$/i)
+      item.blob = blob
+      item.url = url
       item.id = newId()
       item.busy = item.saved = false
       item.list.replaceChildren?.()
       item.button.disabled = !item.url && !item.blob
-      item.button.textContent = locked ? t('Nội dung được bảo vệ', 'Protected content')
-        : item.url || item.blob ? label : t('Không hỗ trợ', 'Unsupported')
+      item.button.textContent = locked ? 'Nội dung được bảo vệ'
+        : item.url || item.blob ? label : 'Không hỗ trợ'
     }
   }
-  const timer = setInterval(update, 500)
+  setInterval(update, 800)
   update()
-  chrome.runtime.onMessage.addListener(function off(msg) {
-    if (!msg.disable) return
-    clearInterval(timer)
-    for (const {host} of items.values()) host.remove()
-    chrome.runtime.onMessage.removeListener(off)
-    globalThis.winAprilActive = false
-  })
 })()

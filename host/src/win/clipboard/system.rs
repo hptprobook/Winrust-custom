@@ -2,11 +2,12 @@
 //! program a window belongs to.
 
 use super::super::sys::wide;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use winapril::clipboard::{MAX_FILES, MAX_RAW_IMAGE_BYTES, MAX_TEXT_UNITS, Seal, dib};
+use winapril::dpapi::crypt;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LocalFree},
-    Security::{Cryptography::*, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel},
+    Foundation::{CloseHandle, GlobalFree, HANDLE, HWND},
+    Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel},
     System::{DataExchange::*, Memory::*, Threading::*},
     UI::Shell::{DragQueryFileW, HDROP},
 };
@@ -22,24 +23,6 @@ const CLOUD: &str = "CanUploadToCloudClipboard";
 /// DPAPI: only this Windows account on this PC can read the result.
 #[derive(Clone, Copy)]
 pub struct Dpapi;
-
-fn crypt(data: &[u8], protect: bool) -> Option<Vec<u8>> {
-    let input = CRYPT_INTEGER_BLOB { cbData: data.len().try_into().ok()?, pbData: data.as_ptr() as *mut u8 };
-    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
-    unsafe {
-        let ok = if protect {
-            CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-        } else {
-            CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-        };
-        if ok == 0 || out.pbData.is_null() {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        LocalFree(out.pbData.cast());
-        Some(bytes)
-    }
-}
 
 impl Seal for Dpapi {
     fn seal(&self, plain: &[u8]) -> Option<Vec<u8>> {

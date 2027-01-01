@@ -1,10 +1,7 @@
 importScripts('rules.js')
 
-// --- failures the popup shows: a code and a file name, never a link
-async function note(code, name) {
-  const {recent = []} = await chrome.storage.local.get('recent')
-  await chrome.storage.local.set({recent: [{at: Date.now(), code, name: baseName(name).slice(0, 80)}, ...recent].slice(0, 5)})
-}
+// --- why the browser kept the last download: a code and a file name, never a link
+const note = (code, name) => chrome.storage.local.set({last: {at: Date.now(), code, name: baseName(name).slice(0, 80)}})
 async function badge(ok, tabId) {
   await chrome.action.setBadgeText({text: ok ? '✓' : '!', tabId})
   setTimeout(() => chrome.action.setBadgeText({text: '', tabId}).catch(() => {}), 4000)
@@ -91,20 +88,46 @@ async function reconcile() {
   }
 }
 
+// --- sign-in downloads: the cookies go along only after a fetch without them was refused
+const SIGNIN = ['auth', 'html', 'size', 'gone', 'server']
+async function session(url, referrer) {
+  const jar = new Map()
+  // the second list holds partitioned cookies; older browsers refuse the argument
+  for (const query of [{url}, {url, partitionKey: {topLevelSite: new URL(url).origin}}]) {
+    let found = []
+    try { found = await chrome.cookies.getAll(query) } catch {}
+    for (const c of found) jar.set(c.name + '\n' + c.path, c.name ? c.name + '=' + c.value : c.value)
+  }
+  const plain = text => /^[ -~]*$/.test(text)
+  const out = {cookie: [...jar.values()].filter(plain).join('; '), referrer: link(referrer)?.href || '', agent: globalThis.navigator?.userAgent || ''}
+  for (const [key, max] of [['cookie', 32768], ['referrer', 8192], ['agent', 512]]) if (!out[key] || out[key].length > max || !plain(out[key])) delete out[key]
+  return out
+}
+async function prepare(message, referrer) {
+  const reply = await native(message)
+  if (reply.ok || !SIGNIN.includes(reply.error)) return reply
+  return native({...message, ...await session(message.url, referrer)})
+}
+
 async function takeover(download) {
   const choice = await settings()
   const url = download.finalUrl || download.url
-  if (keeps(download, choice, methods.get(url))) return
+  const name = baseName(download.filename) || (link(url) ? urlName(link(url)) : '')
+  const kept = keeps(download, choice, methods.get(url))
+  if (kept) {
+    if (!['off', 'extension', 'state', 'incognito'].includes(kept)) await note(kept, name)
+    return
+  }
   const {bypassUntil = 0} = await chrome.storage.local.get('bypassUntil')
   if (bypassUntil > Date.now()) return chrome.storage.local.remove('bypassUntil')
-  const id = newId(), name = baseName(download.filename) || urlName(link(url))
+  const id = newId()
   let entry = {downloadId: download.id, state: 'preparing'}
   active.add(id)
   try {
     await journal(id, entry)
     await chrome.downloads.pause(download.id)
     const size = download.totalBytes > 0 ? download.totalBytes : -1
-    const reply = await native({v: 2, op: 'prepare', id, url, name: name.slice(0, 255), mime: (download.mime || '').slice(0, 200), size})
+    const reply = await prepare({v: 2, op: 'prepare', id, url, name: name.slice(0, 255), mime: (download.mime || '').slice(0, 200), size}, download.referrer)
     if (!reply.ok || reply.state !== 'held') {
       if (reply.error !== 'duplicate') await note(reply.error, name)
       return await giveBack(id, entry)
@@ -116,6 +139,7 @@ async function takeover(download) {
     await chrome.downloads.cancel(download.id)
     if (!ourCancel(await item(download.id))) return await giveBack(id, entry)
     await journal(id, entry = {...entry, state: 'committing'})
+    await chrome.storage.local.remove('last')
     await commit(id, entry)
   } catch {
     await settle(id, entry).catch(() => {})
@@ -128,33 +152,15 @@ function determining(download, suggest) {
   return true
 }
 
-// The two optional permissions: their events exist only after the user has allowed them.
-const listening = new Set()
-function listen() {
-  if (chrome.webRequest && !listening.has('web')) {
-    listening.add('web')
-    chrome.webRequest.onBeforeRequest.addListener(seen, {urls: ['http://*/*', 'https://*/*']})
-  }
-  if (chrome.downloads && !listening.has('downloads')) {
-    listening.add('downloads')
-    chrome.downloads.onDeterminingFilename.addListener(determining)
-  }
-}
+// Listeners are added at the top level, so that an event can start a sleeping worker.
+chrome.webRequest.onBeforeRequest.addListener(seen, {urls: ['http://*/*', 'https://*/*']})
+chrome.downloads.onDeterminingFilename.addListener(determining)
 
-// --- video buttons: only on sites the user enabled, in their permitted frames
-async function syncPlayers() {
-  const {playerSites = []} = await chrome.storage.local.get('playerSites')
-  const matches = []
-  for (const origin of playerSites) if (await chrome.permissions.contains({origins: [origin]})) matches.push(origin)
-  await chrome.scripting.unregisterContentScripts().catch(() => {})
-  if (matches.length) await chrome.scripting.registerContentScripts([{id: 'players', js: ['players.js'], matches, allFrames: true, runAt: 'document_idle'}])
-}
-
+// --- video buttons: on every site, except the ones turned off in the popup
 async function fromPage(msg, sender) {
-  const page = link(sender.url)
-  const {playerSites = []} = await chrome.storage.local.get('playerSites')
-  const origin = page && page.protocol + '//' + page.hostname + '/*'
-  if (!page || !playerSites.includes(origin) || !await chrome.permissions.contains({origins: [origin]})) return {ok: false, error: 'invalid'}
+  const page = link(sender.tab.url || sender.url)
+  const {playerOff = []} = await chrome.storage.local.get('playerOff')
+  if (!page || !link(sender.url) || playerOff.includes(page.hostname)) return {ok: false, error: 'invalid'}
   const url = link(msg.url)
   if (!url || !MEDIA.includes(typeOf(url.pathname))) return {ok: false, error: 'type'}
   if (msg.type === 'probe') {
@@ -169,40 +175,36 @@ async function fromPage(msg, sender) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-  if (sender.id !== chrome.runtime.id) return false
-  if (msg?.type === 'sync') {
-    // only this extension's own pages, never a content script
-    if (sender.tab && !sender.url?.startsWith('chrome-extension://')) return false
-    listen()
-    syncPlayers().then(() => reply(true), () => reply(false))
-    return true
-  }
-  if (!sender.tab || sender.tab.incognito) return false
+  if (sender.id !== chrome.runtime.id || !sender.tab || sender.tab.incognito) return false
   fromPage(msg, sender).then(reply, () => reply({ok: false}))
   return true
 })
 
+// --- right click: the same check as a takeover, so a sign-in file works here too
+async function save(url, referrer) {
+  const id = newId()
+  const add = () => native({v: 2, op: 'add', id, url: url.href})
+  if (['m3u8', 'mpd'].includes(typeOf(url.pathname))) return add()
+  const reply = await prepare({v: 2, op: 'prepare', id, url: url.href}, referrer)
+  return reply.ok ? native({v: 2, op: 'commit', id}) : reply
+}
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== 'winapril' || tab?.incognito) return
   const url = link(info.linkUrl || info.srcUrl)
-  const reply = url ? await native({v: 2, op: 'add', id: newId(), url: url.href}) : {ok: false, error: 'type'}
+  const reply = url ? await save(url, info.pageUrl) : {ok: false, error: 'type'}
   if (!reply.ok) await note(reply.error, url ? urlName(url) : '')
   await badge(reply.ok, tab?.id)
 })
-chrome.runtime.onInstalled.addListener(async () => {
+chrome.runtime.onInstalled.addListener(async details => {
   await chrome.contextMenus.removeAll()
-  chrome.contextMenus.create({id: 'winapril', title: t('Tải bằng WinApril', 'Download with WinApril'), contexts: ['link', 'video', 'audio', 'image']})
-  await syncPlayers()
+  chrome.contextMenus.create({id: 'winapril', title: 'Tải bằng WinApril', contexts: ['link', 'video', 'audio', 'image']})
+  // before 0.9.0 taking over was off until allowed, and saving the settings stored that "off"
+  if (details?.reason === 'update' && /^0\.[0-8]\./.test(details.previousVersion)) {
+    await chrome.storage.local.set({settings: {...await settings(), takeover: true}})
+    await chrome.storage.local.remove(['recent', 'playerSites'])
+    await chrome.scripting.unregisterContentScripts().catch(() => {})
+  }
   await ping()
 })
 chrome.runtime.onStartup.addListener(() => { ping(); reconcile() })
-chrome.permissions.onAdded.addListener(listen)
-chrome.permissions.onRemoved.addListener(() => {
-  // an event taken away is gone with its listeners
-  listening.clear()
-  listen()
-  syncPlayers()
-})
-
-listen()
 reconcile()

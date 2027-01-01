@@ -1,24 +1,25 @@
-<!doctype html><meta charset="utf-8"><title>WinApril Downloads</title><style>
-body{max-width:640px;margin:32px auto;padding:0 16px;font:15px/1.55 system-ui;color-scheme:light dark;background:Canvas;color:CanvasText}
-textarea,input[type=text]{display:block;width:100%;box-sizing:border-box;font:inherit;padding:8px;border-radius:6px;margin:4px 0 12px}
-button{padding:9px 14px;border-radius:6px;cursor:pointer;font:inherit}
-fieldset{border:1px solid GrayText;border-radius:8px;margin:0 0 20px;padding:12px 16px}
-label{display:block}
-:focus-visible{outline:2px solid Highlight;outline-offset:2px}
-</style><h1>WinApril Downloads</h1>
-<fieldset><legend id="t-take"></legend>
-<p id="t-explain"></p>
-<button id="takeover"></button>
-<p id="takeover-state" role="status"></p>
-<label><input type="radio" name="scope" value="all"> <span id="t-all"></span></label>
-<label><input type="radio" name="scope" value="selected"> <span id="t-selected"></span></label>
-<label><span id="t-sites"></span><textarea id="sites" rows="3"></textarea></label>
-<label><span id="t-exsites"></span><textarea id="excludeSites" rows="3"></textarea></label>
-<label><span id="t-extypes"></span><input type="text" id="excludeTypes"></label>
-<button id="save"></button> <span id="saved" role="status"></span>
-</fieldset>
-<fieldset><legend id="t-bulk"></legend>
-<label><span id="t-links"></span><textarea id="links" rows="8"></textarea></label>
-<button id="add"></button> <span id="added" role="status"></span>
-</fieldset>
+<!doctype html><meta charset="utf-8"><title>WinApril Downloads</title><link rel="stylesheet" href="ui.css">
+<body class="page">
+<h1><img src="icons/48.png" alt="" width="32" height="32">WinApril Downloads</h1>
+<div class="card">
+  <label class="row">
+    <span><b>Tải bằng WinApril</b><small>Kể cả tệp cần đăng nhập: cookie của trang đó được gửi sang WinApril, cất mã hóa trên máy và xóa khi tải xong hoặc hủy.</small></span>
+    <input type="checkbox" role="switch" id="takeover">
+  </label>
+  <div class="body">
+    <label><input type="radio" name="scope" value="all"> Mọi trang web</label>
+    <label><input type="radio" name="scope" value="selected"> Chỉ các trang đã chọn</label>
+    <label>Trang đã chọn (mỗi dòng một tên miền)<textarea id="sites" rows="3"></textarea></label>
+    <label>Không bao giờ chuyển từ các trang này<textarea id="excludeSites" rows="3"></textarea></label>
+    <label>Để Chrome tải các loại tệp này (vd. pdf, jpg)<input type="text" id="excludeTypes"></label>
+    <button id="save" class="primary">Lưu</button><span id="saved" role="status"></span>
+  </div>
+</div>
+<div class="card">
+  <h2>Thêm nhiều liên kết</h2>
+  <div class="body">
+    <label>Dán tối đa 100 liên kết, mỗi dòng một liên kết<textarea id="links" rows="8"></textarea></label>
+    <button id="add" class="primary">Thêm vào WinApril</button><span id="added" role="status"></span>
+  </div>
+</div>
 <script src="rules.js"></script><script src="options.js"></script>

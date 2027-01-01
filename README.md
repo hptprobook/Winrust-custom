@@ -2,7 +2,7 @@
 
 One Windows desktop app: WinRust taskbar and Start menu, frame-rust live wallpapers and
 Flameshot capture, run by one host with one tray icon. Vietnamese (default) and English.
-Version 0.8.0 (pre-release). Status: **0.8.0 is not yet checked on Windows or on any battery
+Version 0.9.0 (pre-release). Status: **0.9.0 is not yet checked on Windows or on any battery
 device**.
 
 Run `WinApril.exe` from the assembled folder (see `BUILD.md`). Explorer stays the
@@ -48,8 +48,8 @@ Windows shell. Autostart is off.
 - Downloads (Downloads page): a queue for HTTP(S) files and unencrypted HLS/DASH video, with
   pause, resume, a speed limit and a pill on the WinApril taskbar. New downloads are saved in
   `Downloads\WinApril`. The optional Chrome/Edge extension adds "Tải bằng WinApril" to the
-  right-click menu, sends links from a page or a pasted list, puts a button on video players and,
-  only after you allow it, takes over the browser's public downloads. Connect each browser under
+  right-click menu, sends links from a page or a pasted list, puts a button on video players and
+  takes over the browser's downloads, also files that need your sign-in. Connect each browser under
   Downloads > Browsers. Noticing copied file links is off by default. Details and limits:
   `docs/downloads-handoff.md`.
 - Audio mixer (taskbar speaker flyout): device and per-app controls. The default device changes for

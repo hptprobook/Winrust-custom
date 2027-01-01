@@ -1,5 +1,6 @@
 //! One length-prefixed JSON message from the extension, one reply. The browser starts a new process
 //! for each message. Replies never carry a link or a header.
+use super::session::Session;
 use super::*;
 use std::io::Read;
 
@@ -28,6 +29,10 @@ struct Request {
     qualities: Option<Vec<String>>,
     browser: Option<String>,
     extension: Option<String>,
+    /// With `prepare` only, after a fetch without them was refused.
+    cookie: Option<String>,
+    referrer: Option<String>,
+    agent: Option<String>,
 }
 
 /// What differs between the real host process and a test.
@@ -100,6 +105,7 @@ fn add(
     host: &Host,
     name: Option<&str>,
     held: bool,
+    session: Option<&str>,
 ) -> std::result::Result<bool, &'static str> {
     if !hex(&link.id) {
         return Err("invalid");
@@ -121,6 +127,7 @@ fn add(
             name,
             browser: true,
             held,
+            session,
         },
     )
     .map_err(|_| "conflict")?;
@@ -145,7 +152,7 @@ fn run(dir: &Path, host: &Host, r: Request) -> Outcome {
                 return Err("type");
             }
             let link = Link { id, url };
-            edit(dir, |q| Ok(add(q, &link, host, None, false))).map_err(io)??;
+            edit(dir, |q| Ok(add(q, &link, host, None, false, None))).map_err(io)??;
             ensure_app(dir, host);
             Ok(Reply::new())
         }
@@ -179,7 +186,7 @@ fn run(dir: &Path, host: &Host, r: Request) -> Outcome {
             let mut why = None;
             edit(dir, |q| {
                 for link in &items {
-                    match add(q, link, host, None, false) {
+                    match add(q, link, host, None, false, None) {
                         Ok(true) => duplicate += 1,
                         Ok(false) => {
                             added += 1;
@@ -238,12 +245,18 @@ fn run(dir: &Path, host: &Host, r: Request) -> Outcome {
                 (None, true) => return Err("duplicate"),
                 _ => {}
             }
-            transfer::probe(&u, r.mime.as_deref(), r.size.filter(|n| *n > 0))?;
+            let session = Session::new(r.cookie, r.referrer, r.agent)?;
+            transfer::probe(&u, r.mime.as_deref(), r.size.filter(|n| *n > 0), session.as_ref())?;
             // Only take a download over when something is there to finish it.
             if !ensure_app(dir, host) {
                 return Err("app");
             }
-            edit(dir, |q| Ok(add(q, &link, host, Some(&name), true))).map_err(io)??;
+            let sealed = match &session {
+                Some(s) => Some(s.seal().ok_or("disk")?),
+                None => None,
+            };
+            edit(dir, |q| Ok(add(q, &link, host, Some(&name), true, sealed.as_deref())))
+                .map_err(io)??;
             Ok(fields(json!({"state": "held"})))
         }
         "commit" | "abort" | "status" => {

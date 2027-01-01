@@ -1,7 +1,7 @@
 //! The browser protocol of version 2, against a synthetic server on this machine.
 use super::{tests::server, *};
 use serde_json::{Value, json};
-use std::{fs, sync::atomic::AtomicUsize, sync::atomic::Ordering::Relaxed, time::Duration};
+use std::{fs, sync::Mutex, sync::atomic::AtomicUsize, sync::atomic::Ordering::Relaxed, time::Duration};
 
 const ORIGIN: &str = "chrome-extension://jmcapeanjndnhoahhcdgknkklhlgedoo/";
 
@@ -51,10 +51,14 @@ fn files() -> (
         let mut out = match path.split('?').next().unwrap_or_default() {
             "/a.zip" => reply("200 OK", "", b"payload"),
             "/login" => reply("401 Unauthorized", "", b""),
+            "/mine" if request.to_ascii_lowercase().contains("\r\ncookie: sid=secret\r\n") => {
+                reply("200 OK", "", b"private")
+            }
+            "/mine" => reply("401 Unauthorized", "", b""),
             "/page" => reply("200 OK", "Content-Type: text/html\r\n", b"<html>"),
             "/run" => reply(
                 "200 OK",
-                "Content-Disposition: attachment; filename=\"x.exe\"\r\n",
+                "Content-Disposition: attachment; filename=\"x.cmd\"\r\n",
                 b"MZ",
             ),
             "/named" => reply(
@@ -94,7 +98,7 @@ fn many_links_are_added_once_and_runnable_ones_refused() {
     let out = d.path().join("out");
     let items = json!([
         {"id": id(1), "url": "https://example.test/a.zip?token=private"},
-        {"id": id(2), "url": "https://example.test/setup.EXE"},
+        {"id": id(2), "url": "https://example.test/setup.BAT"},
         {"id": id(3), "url": "file:///c:/x.zip"},
         {"id": id(4), "url": "https://user:pw@example.test/x.zip"},
     ]);
@@ -106,7 +110,7 @@ fn many_links_are_added_once_and_runnable_ones_refused() {
     let q = edit(d.path(), |q| Ok(q.clone())).unwrap();
     assert_eq!(q.jobs.len(), 1);
     assert_eq!(q.jobs[0].dir, out.to_string_lossy());
-    let bad = ask(d.path(), &out, json!({"v":2,"op":"add","id":id(5),"url":"https://example.test/a.msi"}));
+    let bad = ask(d.path(), &out, json!({"v":2,"op":"add","id":id(5),"url":"https://example.test/a.vbs"}));
     assert_eq!((&bad["ok"], &bad["error"]), (&json!(false), &json!("dangerous")));
 }
 
@@ -137,6 +141,53 @@ fn a_takeover_is_held_until_committed_and_can_be_given_back() {
     assert_eq!(ask(d.path(), &out, op("status", 3))["state"], "queued");
     stop.store(true, Relaxed);
     handle.join().unwrap();
+}
+
+#[test]
+fn a_sign_in_download_carries_the_cookie_until_it_is_done() {
+    let (url, stop, handle) = files();
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    let _app = running(d.path());
+    let mut prepare = json!({"v":2,"op":"prepare","id":id(1),"url":format!("{url}/mine"),"size":7});
+    assert_eq!(ask(d.path(), &out, prepare.clone())["error"], "auth");
+    prepare["cookie"] = "sid=secret\r\nX-Bad: 1".into();
+    assert_eq!(ask(d.path(), &out, prepare.clone())["error"], "invalid");
+    prepare["cookie"] = "sid=secret".into();
+    let held = ask(d.path(), &out, prepare);
+    assert_eq!(held["state"], "held", "{held}");
+    assert!(!held.to_string().contains("secret"));
+    let mut job = edit(d.path(), |q| Ok(q.jobs[0].clone())).unwrap();
+    assert!(!job.session.is_empty());
+    transfer::run(d.path(), &mut job, &Progress::new(0)).unwrap();
+    assert_eq!(fs::read(out.join(&job.name)).unwrap(), b"private");
+    discard_url(&mut job);
+    assert!(job.session.is_empty());
+    stop.store(true, Relaxed);
+    handle.join().unwrap();
+}
+
+#[test]
+fn cookies_stay_with_the_origin_they_were_read_for() {
+    let seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let (other, stop_other, other_handle) = server(move |request| {
+        log.lock().unwrap().push(request.to_ascii_lowercase());
+        reply("200 OK", "", b"elsewhere")
+    });
+    let target = format!("Location: {other}/f\r\n");
+    let (url, stop, handle) = server(move |_| reply("302 Found", &target, b""));
+    let s = session::Session::new(Some("sid=secret".into()), None, Some("Browser".into()))
+        .unwrap()
+        .unwrap();
+    transfer::probe(&Url::parse(&format!("{url}/x")).unwrap(), None, None, Some(&s)).unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty() && seen.iter().all(|r| r.contains("user-agent: browser") && !r.contains("secret")));
+    stop.store(true, Relaxed);
+    stop_other.store(true, Relaxed);
+    handle.join().unwrap();
+    other_handle.join().unwrap();
 }
 
 #[test]

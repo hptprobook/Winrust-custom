@@ -1,18 +1,22 @@
-<!doctype html><meta charset="utf-8"><title>WinApril Downloads</title><style>
-body{width:320px;margin:16px;font:14px/1.5 system-ui;color-scheme:light dark;background:Canvas;color:CanvasText}
-button{display:block;width:100%;margin-top:8px;padding:9px;border-radius:6px;cursor:pointer;font:inherit}
-button:focus-visible{outline:2px solid Highlight;outline-offset:2px}
-button:disabled{cursor:default;opacity:.6}
-p{margin:8px 0}
-ul{padding-left:18px;margin:8px 0}
-</style><strong>WinApril Downloads</strong>
-<p id="state" role="status">…</p>
-<p id="site"></p>
-<button id="toggle" hidden></button>
-<button id="frames" hidden></button>
-<button id="collect" hidden></button>
-<button id="send" hidden></button>
-<button id="bypass" hidden></button>
-<button id="options"></button>
-<ul id="recent"></ul>
+<!doctype html><meta charset="utf-8"><title>WinApril Downloads</title><link rel="stylesheet" href="ui.css">
+<body class="popup">
+<header>
+  <img src="icons/48.png" alt="" width="28" height="28">
+  <div><b>WinApril Downloads</b><small id="state" role="status">Đang kiểm tra…</small></div>
+  <button id="options" class="gear" aria-label="Cài đặt" title="Cài đặt"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg></button>
+</header>
+<p id="warn" class="warn" hidden></p>
+<label class="row">
+  <span><b>Tải bằng WinApril</b><small id="takeover-note"></small></span>
+  <input type="checkbox" role="switch" id="takeover">
+</label>
+<button id="bypass" class="act small" hidden></button>
+<section id="here" hidden>
+  <h2 id="site"></h2>
+  <label class="row"><span>Nút tải video trên trang này</span><input type="checkbox" role="switch" id="video"></label>
+</section>
+<button id="collect" class="act" hidden></button>
+<button id="send" class="act" hidden></button>
+<button id="many" class="act">Thêm nhiều liên kết</button>
+<p id="last" class="note" hidden></p>
 <script src="rules.js"></script><script src="popup.js"></script>

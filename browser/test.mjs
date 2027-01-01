@@ -11,14 +11,16 @@ const id = createHash('sha256').update(Buffer.from(manifest.key, 'base64')).dige
   .replace(/./g, d => String.fromCharCode(97 + parseInt(d, 16)))
 const tick = () => new Promise(resolve => setTimeout(resolve, 5))
 
-test('pinned identity, optional access and exact host registration', () => {
+test('pinned identity, access granted at install and exact host registration', () => {
   assert.equal(manifest.manifest_version, 3)
   assert.equal(manifest.incognito, 'not_allowed')
-  assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'nativeMessaging', 'storage', 'contextMenus'])
-  assert.deepEqual(manifest.optional_permissions, ['downloads', 'webRequest'])
-  assert.deepEqual(manifest.optional_host_permissions, ['https://*/*', 'http://*/*'])
-  assert.equal(manifest.host_permissions, undefined)
-  assert.equal(manifest.content_scripts, undefined)
+  assert.deepEqual(manifest.permissions, ['scripting', 'nativeMessaging', 'storage', 'contextMenus', 'downloads', 'webRequest', 'cookies'])
+  assert.deepEqual(manifest.host_permissions, ['https://*/*', 'http://*/*'])
+  assert.equal(manifest.optional_permissions, undefined)
+  assert.deepEqual(manifest.content_scripts.map(c => [c.js, c.all_frames]), [[['players.js'], true]])
+  for (const [size, path] of Object.entries(manifest.icons)) {
+    assert.equal(readFileSync(new URL('extension/' + path, import.meta.url)).readUInt32BE(16), Number(size))
+  }
   assert.deepEqual(native.allowed_origins, ['chrome-extension://' + id + '/'])
   assert.equal(native.path, 'WinAprilNative.exe')
   const installer = read('../installer/WinApril.iss')
@@ -39,21 +41,20 @@ test('the dangerous types are the same in the extension and the app', () => {
 })
 
 /** rules.js and worker.js against a fake browser and a fake host. */
-function harness({answers = {}, takeover = true, storage = {}} = {}) {
+function harness({answers = {}, takeover, storage = {}, cookies = []} = {}) {
   const events = {}
   const event = name => ({addListener: f => { events[name] = f }})
-  const store = {settings: {takeover}, ...storage}
+  const store = {...(takeover === undefined ? {} : {settings: {takeover}}), ...storage}
   const log = []
   const downloads = new Map()
-  const granted = new Set(['https://site.test/*'])
   const chrome = {
-    i18n: {getUILanguage: () => 'en'},
     runtime: {
       id, getManifest: () => manifest, onMessage: event('message'), onInstalled: event('installed'), onStartup: event('startup'),
       async sendNativeMessage(host, message) {
         assert.equal(host, native.name)
         log.push(message.op)
-        for (const key of Object.keys(message)) assert.ok(['v', 'op', 'id', 'url', 'name', 'mime', 'size', 'items', 'quality', 'qualities', 'browser', 'extension'].includes(key), key)
+        for (const key of Object.keys(message)) assert.ok(['v', 'op', 'id', 'url', 'name', 'mime', 'size', 'items', 'quality', 'qualities', 'browser', 'extension', 'cookie', 'referrer', 'agent'].includes(key), key)
+        if (message.cookie !== undefined) assert.equal(message.op, 'prepare')
         const answer = answers[message.op] ?? ({prepare: {ok: true, state: 'held'}, commit: {ok: true, state: 'queued'}, abort: {ok: true, state: 'missing'}}[message.op] || {ok: true})
         const value = typeof answer === 'function' ? await answer(message) : answer
         return {id: message.id ?? '', ...value}
@@ -77,8 +78,11 @@ function harness({answers = {}, takeover = true, storage = {}} = {}) {
     },
     webRequest: {onBeforeRequest: event('request')},
     contextMenus: {onClicked: event('menu'), async removeAll() {}, create: o => { log.push('menu ' + o.contexts.join()) }},
-    permissions: {contains: async ({origins}) => origins.every(o => granted.has(o)), onAdded: event('added'), onRemoved: event('removed')},
-    scripting: {async unregisterContentScripts() {}, async registerContentScripts(s) { log.push('players ' + s[0].matches.join()) }},
+    cookies: {async getAll(q) {
+      if (q.partitionKey) return cookies.filter(c => c.partitioned)
+      return cookies.filter(c => !c.partitioned && new URL(q.url).hostname === c.domain)
+    }},
+    scripting: {async unregisterContentScripts() { log.push('unregister') }},
     action: {async setBadgeText() {}}
   }
   const context = createContext({chrome, URL, crypto: webcrypto, setTimeout, clearTimeout, importScripts() {}, navigator: {userAgent: 'x Edg/1'}})
@@ -97,7 +101,7 @@ function harness({answers = {}, takeover = true, storage = {}} = {}) {
     await tick()
     assert.equal(suggested, 1)
   }
-  return {chrome, context, events, store, log, downloads, granted, item, determine, journal: () => Object.keys(store).filter(k => k.startsWith('j:'))}
+  return {chrome, context, events, store, log, downloads, item, determine, journal: () => Object.keys(store).filter(k => k.startsWith('j:'))}
 }
 const steps = log => log.filter(x => !['ping'].includes(x))
 
@@ -111,10 +115,10 @@ test('a public GET download of any size is cancelled only after WinApril holds i
 
 test('everything else stays with the browser', async () => {
   const cases = [
-    [{incognito: true}], [{byExtensionId: 'x'}], [{danger: 'file'}], [{paused: true}], [{state: 'complete'}],
+    [{incognito: true}], [{byExtensionId: 'x'}], [{danger: 'file'}], [{danger: 'url', filename: 'setup.exe'}], [{paused: true}], [{state: 'complete'}],
     [{finalUrl: 'blob:https://site.test/1'}], [{url: 'data:text/plain,1'}], [{finalUrl: 'https://u:p@site.test/a.zip'}],
-    [{filename: 'setup.exe'}], [{finalUrl: 'https://cdn.test/tool.msi'}], [{mime: 'text/html'}], [{finalUrl: 'https://cdn.test/v.m3u8'}],
-    [{}, 'POST'], [{}, null]
+    [{filename: 'run.bat'}], [{finalUrl: 'https://cdn.test/tool.vbs'}], [{mime: 'text/html'}], [{finalUrl: 'https://cdn.test/v.m3u8'}],
+    [{}, 'POST'], [{totalBytes: 0}, null], [{totalBytes: -1}, null]
   ]
   for (const [over, method = 'GET'] of cases) {
     const h = harness()
@@ -137,6 +141,52 @@ test('everything else stays with the browser', async () => {
   assert.deepEqual(steps(posted.log), [])
 })
 
+test('installers and requests the worker did not see are taken over too', async () => {
+  for (const [over, method] of [[{danger: 'file', filename: 'setup.exe', finalUrl: 'https://cdn.test/setup.exe'}, 'GET'], [{filename: 'tool.msi'}, 'GET'], [{}, null]]) {
+    const h = harness()
+    await h.determine(h.item(over), method)
+    assert.deepEqual(steps(h.log), ['pause', 'prepare', 'cancel', 'commit'], JSON.stringify([over, method]))
+  }
+})
+
+test('the sign-in of a site goes along only after it refused a fetch without it', async () => {
+  const cookies = [{domain: 'cdn.test', name: 'sid', value: 'one', path: '/'}, {domain: 'other.test', name: 'x', value: 'no', path: '/'},
+    {partitioned: true, name: 'chip', value: 'two', path: '/'}, {domain: 'cdn.test', name: 'odd', value: 'dấu', path: '/'}]
+  const sent = []
+  const h = harness({cookies, answers: {prepare: m => { sent.push(m); return sent.length === 1 ? {ok: false, error: 'auth'} : {ok: true, state: 'held'} }}})
+  await h.determine(h.item({referrer: 'https://site.test/page'}))
+  assert.deepEqual(steps(h.log), ['pause', 'prepare', 'prepare', 'cancel', 'commit'])
+  assert.equal(sent[0].cookie, undefined)
+  assert.equal(sent[1].id, sent[0].id)
+  assert.equal(sent[1].cookie, 'sid=one; chip=two')
+  assert.equal(sent[1].referrer, 'https://site.test/page')
+  assert.equal(sent[1].agent, 'x Edg/1')
+  assert.ok(!JSON.stringify(h.store).includes('sid=one'))
+  // a file that needs no sign-in never gets the cookies
+  const open = []
+  const plain = harness({cookies, answers: {prepare: m => { open.push(m); return {ok: true, state: 'held'} }}})
+  await plain.determine(plain.item())
+  assert.deepEqual(open.map(m => m.cookie), [undefined])
+})
+
+test('the popup learns why the browser kept a file, without its link', async () => {
+  const h = harness()
+  await h.determine(h.item({finalUrl: 'blob:https://site.test/1', filename: 'C:\\Downloads\\report.docx'}), null)
+  assert.equal(h.store.last.code, 'scheme')
+  assert.equal(h.store.last.name, 'report.docx')
+  assert.ok(!JSON.stringify(h.store.last).includes('site.test'))
+  await h.determine(h.item())
+  assert.equal(h.store.last, undefined)
+})
+
+test('an update from before 0.9.0 turns taking over on, and only then', async () => {
+  for (const [reason, previousVersion, takeover] of [['update', '0.8.0', true], ['update', '0.9.0', false], ['chrome_update', undefined, false]]) {
+    const h = harness({takeover: false})
+    await h.events.installed({reason, previousVersion})
+    assert.equal(h.store.settings.takeover, takeover, reason + previousVersion)
+  }
+})
+
 test('site and type choices', () => {
   const h = harness()
   const keeps = runInContext('keeps', h.context)
@@ -154,7 +204,8 @@ test('a refusal, a lost answer and a manual choice give the download back', asyn
   for (const answer of [{ok: false, error: 'auth'}, {ok: false, error: 'app'}, () => { throw Error('Native host has exited.') }]) {
     const h = harness({answers: {prepare: answer}})
     await h.determine(h.item())
-    assert.deepEqual(steps(h.log), ['pause', 'prepare', 'abort', 'resume'])
+    // a refusal that a sign-in could explain is asked a second time, with the cookies
+    assert.deepEqual(steps(h.log), ['pause', 'prepare', ...(answer.error === 'auth' ? ['prepare'] : []), 'abort', 'resume'])
     assert.equal(h.downloads.get(7).state, 'in_progress')
     assert.equal(h.journal().length, 0)
   }
@@ -196,48 +247,55 @@ test('lost acknowledgments and worker restarts neither lose nor double a file', 
   assert.ok(!no.log.some(x => x.startsWith('restart')))
 })
 
-test('the context menu, page messages and player sites', async () => {
-  let sent
-  const h = harness({answers: {add: m => { sent = m; return {ok: true} }, probe: {ok: true, qualities: ['720p', '360p']}}, storage: {playerSites: ['https://site.test/*', 'https://revoked.test/*']}})
-  await h.events.installed()
+test('the context menu and page messages', async () => {
+  const sent = []
+  const keep = m => { sent.push(m); return m.op === 'prepare' ? {ok: true, state: 'held'} : {ok: true} }
+  const h = harness({answers: {add: keep, prepare: keep, commit: keep, probe: {ok: true, qualities: ['720p', '360p']}}, storage: {playerOff: ['off.test']}})
+  await h.events.installed({reason: 'install'})
   assert.ok(h.log.includes('menu link,video,audio,image'))
-  assert.ok(h.log.includes('players https://site.test/*'))
   await h.events.menu({menuItemId: 'winapril', linkUrl: 'https://files.test/x.zip'}, {id: 1})
-  assert.equal(sent.url, 'https://files.test/x.zip')
-  assert.match(sent.id, /^[0-9a-f]{32}$/)
-  sent = undefined
+  assert.deepEqual(sent.map(m => m.op), ['prepare', 'commit'])
+  assert.equal(sent[0].url, 'https://files.test/x.zip')
+  assert.match(sent[0].id, /^[0-9a-f]{32}$/)
+  assert.equal(sent[1].id, sent[0].id)
+  sent.length = 0
+  await h.events.menu({menuItemId: 'winapril', linkUrl: 'https://files.test/v.m3u8'}, {id: 1})
+  assert.deepEqual(sent.map(m => m.op), ['add'])
+  sent.length = 0
   await h.events.menu({menuItemId: 'winapril', linkUrl: 'file:///c:/x'}, {id: 1})
   await h.events.menu({menuItemId: 'winapril', linkUrl: 'https://files.test/x.zip'}, {id: 1, incognito: true})
-  assert.equal(sent, undefined)
+  assert.deepEqual(sent, [])
   const send = (msg, sender) => new Promise(resolve => { if (!h.events.message(msg, sender, resolve)) resolve(false) })
   const frame = {id, tab: {id: 3}, frameId: 2, url: 'https://site.test/embed'}
   const msg = {type: 'save', id: 'a'.repeat(32), url: 'https://video.test/m.webm'}
   assert.equal((await send(msg, frame)).ok, true)
   assert.equal((await send({...msg, type: 'probe', url: 'https://video.test/m.mpd'}, frame)).qualities.length, 2)
   await send({...msg, url: 'https://video.test/m.m3u8', quality: '360p', qualities: ['720p', '360p']}, frame)
-  assert.equal(sent.quality, '360p')
-  sent = undefined
-  for (const [m, s] of [[msg, {...frame, url: 'https://revoked.test/'}], [msg, {...frame, url: 'https://other.test/'}], [msg, {...frame, id: 'x'}],
+  assert.equal(sent.at(-1).quality, '360p')
+  sent.length = 0
+  for (const [m, s] of [[msg, {...frame, tab: {id: 3, url: 'https://off.test/watch'}}], [msg, {...frame, url: 'about:blank'}], [msg, {...frame, id: 'x'}],
     [{...msg, url: 'https://video.test/v.exe'}, frame], [{...msg, url: 'blob:https://site.test/1'}, frame], [{...msg, id: 'short'}, frame], [{type: 'sync'}, frame]]) {
     const reply = await send(m, s)
     assert.ok(!reply || !reply.ok, JSON.stringify([m, s]))
   }
-  assert.equal(sent, undefined)
+  assert.deepEqual(sent, [])
 })
 
 /** players.js against a fake page. */
-function page(videos, resources, answer) {
+function page(videos, resources, answer, {off = [], href = 'https://site.test/watch'} = {}) {
   const sent = [], boxes = []
   const element = tag => {
     const e = {tag, style: {}, children: [], textContent: '', append(...c) { e.children.push(...c) }, replaceChildren() { e.children = [] }, remove() {},
-      attachShadow() { return {append: (button, list) => boxes.push({button, list})} }}
+      attachShadow() { return {append: (button, list) => boxes.push({host: e, button, list})} }}
     return e
   }
   const document = {querySelectorAll: () => videos, documentElement: {append() {}}, createElement: element}
-  const chrome = {i18n: {getUILanguage: () => 'vi'}, runtime: {onMessage: {addListener() {}}, sendMessage: async m => { sent.push(m); return answer(m, sent) }}}
+  const chrome = {runtime: {sendMessage: async m => { sent.push(m); return answer(m, sent) }},
+    storage: {local: {get: async () => ({playerOff: off})}, onChanged: {addListener() {}}}}
   const performance = {getEntriesByType: () => resources.map(name => ({name}))}
-  runInNewContext(read('extension/players.js'), {chrome, document, performance, innerHeight: 900, setInterval() {}, URL, crypto: webcrypto, confirm: () => true})
-  return {sent, boxes, press: async b => { await b.onclick({isTrusted: true}); await tick() }}
+  let update
+  runInNewContext(read('extension/players.js'), {chrome, document, performance, innerHeight: 900, setInterval(f) { update = f }, URL, crypto: webcrypto, location: {href}})
+  return {sent, boxes, update: () => update(), press: async b => { await b.onclick({isTrusted: true}); await tick() }}
 }
 const video = (currentSrc, extra = {}) => ({currentSrc, isConnected: true, mediaKeys: null, getBoundingClientRect: () => ({width: 320, height: 180, top: 0, left: 0, bottom: 180}), ...extra})
 
@@ -269,4 +327,15 @@ test('playlists: qualities are chosen, ambiguity is asked, protection is shown',
   await locked.press(locked.boxes[0].button)
   assert.equal(locked.boxes[0].button.disabled, true)
   assert.match(locked.boxes[0].button.textContent, /bảo vệ/)
+})
+
+test('a button shows only where there is something to save, and not on a site turned off', async () => {
+  const videos = () => [video('https://site.test/1.mp4'), video('blob:https://site.test/x'), video('https://site.test/3.webm', {mediaKeys: {}}), video('https://site.test/stream')]
+  const p = page(videos(), [], () => ({ok: true}))
+  assert.deepEqual(p.boxes.map(b => b.host.hidden), [false, true, true, true])
+  assert.deepEqual(page(videos(), ['https://site.test/a.m3u8'], () => ({ok: true})).boxes.map(b => b.host.hidden), [false, false, true, true])
+  const off = page(videos(), [], () => ({ok: true}), {off: ['site.test']})
+  await tick()
+  off.update()
+  assert.deepEqual(off.boxes.map(b => b.host.hidden), [true, true, true, true])
 })

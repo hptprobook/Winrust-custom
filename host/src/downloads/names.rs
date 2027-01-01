@@ -1,12 +1,13 @@
 //! File names and links that come from a server, a page or the clipboard. Nothing here is trusted.
 use super::*;
 
-/// Types that can run code. WinApril never takes them from the browser, which has its own checks.
+/// Scripts, shortcuts and system files: WinApril never takes them from the browser. Installers
+/// (exe, msi, appx, msix) are taken like any file, marked as from the Internet and never opened.
 /// The extension keeps the same list (`browser/extension/rules.js`, compared by `browser/test.mjs`).
 pub const DANGEROUS: &[&str] = &[
-    "appinstaller", "application", "appref-ms", "appx", "appxbundle", "bat", "chm", "cmd", "com",
-    "cpl", "diagcab", "dll", "docm", "exe", "gadget", "hta", "inf", "jar", "js", "jse", "lnk",
-    "msc", "msi", "msix", "msixbundle", "msp", "pif", "pptm", "ps1", "psm1", "reg", "scf", "scr",
+    "appinstaller", "application", "appref-ms", "bat", "chm", "cmd", "com",
+    "cpl", "diagcab", "dll", "docm", "gadget", "hta", "inf", "jar", "js", "jse", "lnk",
+    "msc", "msp", "pif", "pptm", "ps1", "psm1", "reg", "scf", "scr",
     "settingcontent-ms", "sys", "url", "vb", "vbe", "vbs", "wsf", "wsh", "xlsm",
 ];
 
@@ -177,7 +178,7 @@ mod tests {
         }
         let long = sanitize(&format!("{}.mp4", "ă".repeat(400)));
         assert!(long.ends_with(".mp4") && long.encode_utf16().count() <= 125);
-        assert!(dangerous("a.EXE") && !dangerous("a.zip"));
+        assert!(dangerous("a.BAT") && !dangerous("a.zip") && !dangerous("a.exe"));
         assert_eq!(numbered("a.zip", 2), "a (2).zip");
     }
     #[test]

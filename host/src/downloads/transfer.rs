@@ -1,3 +1,4 @@
+use super::session::{Session, dress};
 use super::*;
 use std::io::{self, Read};
 use ureq::{Agent, Body, http::Response};
@@ -67,8 +68,11 @@ fn refusal(status: u16) -> &'static str {
     }
 }
 pub(super) fn get(a: &Agent, u: &Url) -> std::result::Result<Answer, &'static str> {
-    let (u, r) = follow(u, |u| {
-        a.get(u.as_str())
+    get_as(a, u, None)
+}
+fn get_as(a: &Agent, asked: &Url, s: Option<&Session>) -> std::result::Result<Answer, &'static str> {
+    let (u, r) = follow(asked, |u| {
+        dress(a.get(u.as_str()), s, asked, u)
             .header("Accept-Encoding", "identity")
             .call()
     })?;
@@ -80,9 +84,9 @@ pub(super) fn get(a: &Agent, u: &Url) -> std::result::Result<Answer, &'static st
     }
     Ok((u, r))
 }
-fn head(a: &Agent, u: &Url) -> std::result::Result<Answer, &'static str> {
-    follow(u, |u| {
-        a.head(u.as_str())
+fn head(a: &Agent, asked: &Url, s: Option<&Session>) -> std::result::Result<Answer, &'static str> {
+    follow(asked, |u| {
+        dress(a.head(u.as_str()), s, asked, u)
             .header("Accept-Encoding", "identity")
             .call()
     })
@@ -90,18 +94,19 @@ fn head(a: &Agent, u: &Url) -> std::result::Result<Answer, &'static str> {
 fn html(r: &Response<Body>) -> bool {
     header(r, "content-type").is_some_and(|t| t.trim_start().starts_with("text/html"))
 }
-/// May WinApril fetch this on its own, without the browser's cookies, and get the same file?
+/// May WinApril fetch this on its own, with what `s` carries, and get the same file?
 /// Nothing of the body is kept.
 pub(super) fn probe(
     u: &Url,
     mime: Option<&str>,
     size: Option<i64>,
+    s: Option<&Session>,
 ) -> std::result::Result<(), &'static str> {
     let a = client();
-    let r = match head(&a, u) {
+    let r = match head(&a, u, s) {
         Ok((_, r)) if r.status() == 200 => r,
         // some servers refuse HEAD only
-        _ => get(&a, u)?.1,
+        _ => get_as(&a, u, s)?.1,
     };
     if html(&r) && !mime.is_some_and(|m| m.starts_with("text/html")) {
         return Err("html");
@@ -155,6 +160,7 @@ fn ranges(
     p: &Progress,
     total: u64,
     tag: &str,
+    s: Option<&Session>,
 ) -> Result<()> {
     let meta = path.join("validator");
     let key = serde_json::to_vec(&(fingerprint(asked.as_str()), tag, total))?;
@@ -186,8 +192,8 @@ fn ranges(
                     return Ok(());
                 }
                 p.check()?;
-                let r = a
-                    .get(u.as_str())
+                // `u` is where the redirects ended: the sign-in stays with the origin asked for
+                let r = dress(a.get(u.as_str()), s, asked, u)
                     .header("Accept-Encoding", "identity")
                     .header("If-Match", tag)
                     .header("Range", format!("bytes={start}-{end}"))
@@ -250,7 +256,9 @@ fn direct(
     p: &Progress,
 ) -> std::result::Result<(), &'static str> {
     p.check().map_err(|_| "stopped")?;
-    let probe = head(a, u).ok().filter(|(_, r)| r.status() == 200);
+    let session = Session::open(&j.session);
+    let s = session.as_ref();
+    let probe = head(a, u, s).ok().filter(|(_, r)| r.status() == 200);
     let tag = probe
         .as_ref()
         .and_then(|(_, r)| header(r, "etag"))
@@ -267,7 +275,7 @@ fn direct(
         accept(j, answer)?;
         p.total.store(total, Relaxed);
         // the piece key stays with the link that was asked for: signed targets change every time
-        ranges(a, u, last, path, p, total, tag).map_err(|_| "network")?;
+        ranges(a, u, last, path, p, total, tag, s).map_err(|_| "network")?;
         let mut buf = vec![0; 256 * 1024];
         for i in 0..4 {
             let mut part = File::open(path.join(i.to_string())).map_err(|_| "disk")?;
@@ -284,7 +292,7 @@ fn direct(
             return Err("network");
         }
     } else {
-        let (_, r) = get(a, u)?;
+        let (_, r) = get_as(a, u, s)?;
         accept(j, &r)?;
         let expected = header(&r, "content-length").and_then(|s| s.parse().ok());
         p.total.store(expected.unwrap_or(0), Relaxed);

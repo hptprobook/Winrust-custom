@@ -6,6 +6,7 @@ pub mod names;
 pub mod native;
 mod odm;
 pub mod seen;
+pub mod session;
 mod timeline;
 mod transfer;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,7 @@ fn fingerprint(url: &str) -> String {
     format!("{:x}", Sha256::digest(url.as_bytes()))
 }
 fn discard_url(j: &mut Job) {
+    j.session.clear();
     if !j.url.starts_with("sha256:") {
         j.url = format!("sha256:{}", fingerprint(&j.url));
     }
@@ -105,6 +107,9 @@ pub struct Job {
     /// Why it failed, as a short code.
     #[serde(default)]
     pub error: String,
+    /// The browser's sign-in for this link, sealed (`session.rs`); empty for a public one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    session: String,
 }
 impl Job {
     fn probe() -> Job {
@@ -119,6 +124,7 @@ struct Add<'a> {
     name: Option<&'a str>,
     browser: bool,
     held: bool,
+    session: Option<&'a str>,
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Queue {
@@ -211,6 +217,7 @@ impl Queue {
             named: options.name.is_some(),
             browser: options.browser,
             error: String::new(),
+            session: options.session.unwrap_or_default().into(),
         });
         Ok(id)
     }

@@ -1,4 +1,4 @@
-# WinApril Downloads (0.6.1)
+# WinApril Downloads (0.9.0)
 
 ## Use
 
@@ -22,21 +22,30 @@
   Not published in a store. Extension and app must be the same version.
 - A closed WinApril is started in the background when the extension sends an accepted link.
 - **Right-click** a link, image, video or audio > "Tải bằng WinApril".
-- **Popup**: connection state, last failures, video buttons per site (and for embedded frames),
-  find file links on the page, skip the next automatic download.
-- **Settings page**: automatic takeover (asks for the downloads and request permissions on all
-  sites), all or selected sites, excluded sites and file types, up to 100 pasted links.
-- **Video buttons**: direct MP4/WebM and finished HLS/DASH the page has loaded. Several sources ask
+- **Popup**: connection state, takeover switch, video buttons for this site, find file links on the
+  page, skip the next automatic download, and why Chrome kept the last file.
+- **Settings page**: takeover, all or selected sites, excluded sites and file types, up to 100
+  pasted links. The extension text is Vietnamese only.
+- **Access**: downloads, requests, cookies and all sites are granted at install. Takeover is on by
+  default; an update from before 0.9.0 turns it on once.
+- **Video buttons**: on every site unless turned off for it in the popup, and only over a player with
+  something to save: direct MP4/WebM and finished HLS/DASH the page has loaded. Several sources ask
   which one; several qualities ask which quality. Separate audio needs `ffmpeg.exe` beside
   WinApril.exe.
 
 ## Automatic takeover
 
-No size limit. Taken over only when all hold: allowed by you, not incognito, not started by an
-extension, Chrome rates it safe, HTTP(S) without user name, the request was seen to be a GET (a
-form post, also one that redirects, stays), not a page, not a runnable or playlist type, site and
-type filters pass. The app must then fetch the link without cookies or headers and get the same
-size; otherwise the browser keeps it.
+No size limit. Taken over only when all hold: switched on, not incognito, not started by an
+extension, HTTP(S) without user name, not seen to be a form post (a request the worker did not see
+needs a known size), not a page, not a script or playlist type, site and type filters pass, and
+Chrome rates it safe. Installers (exe, msi, appx, msix) are taken while Chrome has not checked them
+yet; one that Chrome warns about stays.
+
+The app first fetches the link without cookies or headers and must get the same size. When that is
+refused (sign-in, web page, other size, gone, server error) the extension asks once more with the
+cookies, referrer and user agent of that download. The app keeps them sealed with Windows DPAPI in
+the queue, sends the cookie only to the origin of the link, and drops them when the job is done or
+cancelled. Otherwise the browser keeps the file.
 
 Order: journal (no link) > pause > `prepare` (job held) > cancel in browser > verify cancelled >
 `commit`. A held job never starts by itself. Refusal or no answer: abort and resume the browser.
@@ -51,16 +60,18 @@ carry `ok`, `id`, `version` and an error code, never a link.
 
 ## Limits
 
-- Public links only: sign-in, cookie, POST, expiring single-use and header-protected downloads stay
-  in the browser. A server that gives a different file of the same size without cookies cannot be
-  told apart.
+- POST, `blob:`, single-use links and downloads protected by other headers stay in the browser.
+  Video buttons send no cookies. A server that gives a different file of the same size without
+  cookies cannot be told apart.
+- Installers leave Chrome before its malware scan. The Windows "from the Internet" mark stays, so
+  SmartScreen still checks them.
 - No DRM, encrypted or live streams, MSE capture, cross-origin media segments, HLS byte ranges or
   discontinuities, or protected music. A blob player works only when its playlist is an ordinary
   open file seen in that frame.
 - Up to five redirects; none from HTTPS to HTTP or from a public address to a local one (by literal
   address; a public name resolving to a private address is not detected). No proxy support.
-- The browser's safety verdict can still change after the takeover decision. Runnable types are
-  refused by both sides.
+- The browser's safety verdict can still change after the takeover decision. Script and shortcut
+  types are refused by both sides.
 - A cancel by the user in the instant between the last check and the extension's cancel cannot be
   told from the extension's own.
 - Direct downloads resume with four ranges only with a strong ETag and known length.
@@ -69,7 +80,7 @@ carry `ok`, `id`, `version` and an error code, never a link.
 - Uninstall removes registrations that point at the installed folder. Remove the unpacked
   extension in each browser yourself.
 
-## Checks (0.6.1)
+## Checks (0.9.0)
 
 Rust library tests with synthetic loopback servers and fake registry; Node tests with fake browser
 APIs; Windows x64 cross build. No browser, Windows, real registry or real clipboard test yet.
